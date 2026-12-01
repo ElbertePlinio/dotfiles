@@ -1,6 +1,6 @@
 ---
 name: codex
-description: Use to run an OpenAI model through the Codex CLI from Claude Code outside T3, such as a Sol review for sol-loop or the council's OpenAI seat.
+description: Use to run an OpenAI model through Codex from Claude Code outside T3, such as a Sol review for sol-loop or the council's OpenAI seat, or to run a browser or computer-use task, like reading a logged-in web console, in the Codex desktop app.
 ---
 
 Run every Codex task through `~/.claude/skills/codex/scripts/codex-run` with the brief on stdin, in the background with `run_in_background`, so the session wakes when it ends. The user's ChatGPT Plus limit is small, so run one Codex task at a time. `sol` is the pinned GPT-6.1 Sol (`gpt-6.1-sol`), for reviews. GPT-6.2 Sol files too many uncertain findings, so ask the user before moving the pin. Use `author` mode and `astra`, the pinned GPT-6 Astra, only when the user asks, because Opus writes the code and Astra costs about six times as much as Sol. Effort is low, medium, high, or xhigh; give a one-line reason for the model and effort.
@@ -14,3 +14,5 @@ Output goes to `~/.pickforge/codex-runs/<repo>/<mode>-<sha>-<time>/` unless you 
 To send repairs or a recheck to the same Codex session, pass `--resume <session-id>` with the same mode and model, the new `--rev`, and a brief that lists only the findings and what changed. A resumed review runs in a fresh worktree at the new revision.
 
 A nonzero exit or a `failed=` line is a run failure: read `stderr.log` and the error before retrying. Tell provider, auth, or quota errors apart from model defects, and do not switch models or raise effort because of them.
+
+Browser and computer-use tasks fail in `codex exec`, because only the Codex desktop app grants that access. Run them with `~/.claude/skills/codex/scripts/codex-desktop-run <prompt-file>` (or `-` for stdin), in the background. It opens `codex://new?prompt=...` to prefill a new thread, presses Return through System Events, and prints the final answer from the session rollout in `~/.codex/sessions/`. The app takes focus while it sends the prompt, and computer use may take it again. The script brings back the app the user was in when the run ends, so the user knows the Mac is free; if you stop a run early, bring that app back yourself. The thread uses the model and access shown in the app composer. Write the prompt as a complete brief: read-only limits, exact URLs, exact output paths for any files, and which browser to use when the user's browsers hold different accounts. Exit 2 means the thread did not start, and the error names a screenshot of the screen. Exit 3 means it timed out, and the thread may still run in the app.

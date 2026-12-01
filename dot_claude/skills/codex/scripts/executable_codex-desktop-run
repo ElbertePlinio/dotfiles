@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""Run one prompt in the Codex desktop app and print its final answer.
+
+The app prefills a new thread from codex://new?prompt=..., System Events
+presses Return to send it, and the answer is read from the session rollout
+in ~/.codex/sessions. The app takes focus while it sends the prompt and may take it
+again for computer use. The previous app comes back when the run ends.
+
+Usage: codex-desktop-run PROMPT_FILE [--timeout SECONDS] [--submit-wait SECONDS]
+       codex-desktop-run - < prompt.md
+Exit codes: 0 done, 2 send failed, 3 timed out, 4 bad input.
+"""
+
+import argparse
+import glob
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.parse
+import uuid
+
+SESSIONS = os.path.expanduser("~/.codex/sessions")
+APP = "ChatGPT"
+
+
+def osascript(*lines):
+    args = ["osascript"]
+    for line in lines:
+        args += ["-e", line]
+    return subprocess.run(args, capture_output=True, text=True)
+
+
+def frontmost_app():
+    r = osascript(
+        'tell application "System Events" to get name of first process whose frontmost is true'
+    )
+    return r.stdout.strip() or None
+
+
+def restore(app):
+    """Bring back the app the user was in, so they know the Mac is free again."""
+    if app and app != APP:
+        osascript(
+            f'tell application "System Events" to set frontmost of first process whose name is "{app}" to true'
+        )
+
+
+def rollouts_since(t0):
+    files = glob.glob(os.path.join(SESSIONS, "*", "*", "*", "*.jsonl"))
+    return [f for f in files if os.path.getmtime(f) >= t0]
+
+
+def find_rollout(marker, t0):
+    for f in rollouts_since(t0):
+        try:
+            with open(f, encoding="utf-8") as fh:
+                head = fh.read(400_000)
+        except OSError:
+            continue
+        if marker in head:
+            return f
+    return None
+
+
+def final_answer(path):
+    last = None
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            p = d.get("payload") or {}
+            if d.get("type") == "event_msg" and p.get("type") == "task_complete":
+                last = p.get("last_agent_message") or ""
+    return last
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
+    ap.add_argument("prompt_file", help="prompt file, or - for stdin")
+    ap.add_argument("--timeout", type=int, default=1800, help="seconds to wait for the answer")
+    ap.add_argument("--submit-wait", type=int, default=45, help="seconds to wait for the thread to start")
+    a = ap.parse_args()
+
+    prompt = sys.stdin.read() if a.prompt_file == "-" else open(a.prompt_file, encoding="utf-8").read()
+    prompt = prompt.strip()
+    if not prompt:
+        print("error: empty prompt", file=sys.stderr)
+        return 4
+
+    run_id = uuid.uuid4().hex[:12]
+    marker = f"codex-desktop-run:{run_id}"
+    body = f"{prompt}\n\n({marker})"
+    url = "codex://new?prompt=" + urllib.parse.quote(body, safe="")
+
+    previous = frontmost_app()
+    t0 = time.time() - 1
+    subprocess.run(["open", url], check=True)
+    time.sleep(3)
+    r = osascript(
+        f'tell application "{APP}" to activate',
+        "delay 0.6",
+        'tell application "System Events" to key code 36',
+    )
+    if r.returncode != 0:
+        restore(previous)
+        print(f"error: could not press Return: {r.stderr.strip()}", file=sys.stderr)
+        print("Give the terminal app Accessibility access in System Settings.", file=sys.stderr)
+        return 2
+
+    rollout = None
+    deadline = time.time() + a.submit_wait
+    while time.time() < deadline and rollout is None:
+        time.sleep(2)
+        rollout = find_rollout(marker, t0)
+    restore(previous)
+    if rollout is None:
+        shot = os.path.join(os.environ.get("TMPDIR", "/tmp"), f"codex-desktop-run-{run_id}.png")
+        subprocess.run(["screencapture", "-x", shot])
+        print(
+            "error: the thread did not start. A dialog may cover the composer, "
+            f"or the prompt is still waiting in the Codex window. Screenshot: {shot}",
+            file=sys.stderr,
+        )
+        return 2
+    print(f"rollout: {rollout}", file=sys.stderr)
+
+    deadline = time.time() + a.timeout
+    while time.time() < deadline:
+        answer = final_answer(rollout)
+        if answer is not None:
+            restore(previous)
+            print(answer)
+            return 0
+        time.sleep(5)
+    restore(previous)
+    print(f"error: no answer after {a.timeout}s; the thread may still run", file=sys.stderr)
+    return 3
+
+
+if __name__ == "__main__":
+    sys.exit(main())
