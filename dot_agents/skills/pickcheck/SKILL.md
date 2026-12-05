@@ -11,6 +11,8 @@ Each violation has a `status` against the merge base. `new`, `worsened`, and `un
 
 A repository that wants enforcement declares `pickcheck check --base <base branch> --fail-on new,worsened,unmatched` in its own CI or a repository-local `.git/hooks/pre-push`, using the base branch or the pushed range; the global Git hook dispatcher chains to that local hook. Never add the gate to the global dispatcher, where it would run in every unrelated repository.
 
+When the repository's `.pickcheck.json` sets `tests.budget.max_ratio`, also run `pickcheck tests --base origin/main --fail-on new,worsened` at the same boundary, with the same base. It measures test lines against source lines and fails when the change takes the ratio above the ceiling or makes an excess worse. To clear a `new` or `worsened` result, remove or fold tests that fail the keep bar in your global instructions, starting with the tests this change adds; never raise the ceiling to get green. A ratio that was above the ceiling before the change is existing debt: return it to its base value, not below the ceiling. If no such test exists, ask. If the binary has no `tests` command, report that.
+
 Only the binary supplies accepted measurements. Use `pickcheck check <file>` for a file and the reported `DETAILS` command for failures. Read [output interpretation](references/output.md) when interpreting detailed results or unsupported languages.
 
 Fix listed violations without suppressing, renaming, moving, or compressing code to escape the diff or hide branches; a renamed function counts as `new`. Never raise limits in `.pickcheck.json` to get green. Existing debt the change did not worsen is outside its scope.
