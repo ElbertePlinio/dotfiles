@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Render a report JSON file as a self-contained page, a PNG of it, or plain text.
 
-  render.py <report.json> [out.html]         write the page and print its path
-  render.py --png <report.json> [out.png]    also write a PNG of the page and print both paths
+  render.py <report.json>                    write <report>.html beside the report and print its path
+  render.py --png <report.json>              also write <report>.png and print both paths
   render.py --text <report.json>             print the report as text
   render.py --check <report.json>            check the report and its images, and write nothing
 
@@ -18,6 +18,7 @@ import os
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -711,46 +712,40 @@ def text_report(report):
 
 # --- Output -----------------------------------------------------------------
 
-def stats_of(path):
-    """Return the identity of a kept file, and of the link itself when the path is a link."""
-    found = []
-    for follow in (True, False):
-        try:
-            found.append(os.stat(str(path), follow_symlinks=follow))
-        except OSError:
-            pass
-    return found
+# A folder handle that needs only the right to enter the folder, where the system has one.
+FOLDER = os.O_DIRECTORY | getattr(os, "O_SEARCH", getattr(os, "O_PATH", os.O_RDONLY))
+
+
+def same(here, path):
+    try:
+        return os.path.samestat(here, os.stat(str(path)))
+    except OSError:
+        return False
 
 
 class Output:
-    """One output file, pinned to its folder.
+    """One output file in the folder of the report.
 
-    The folder is opened once. The check and the write both go through it, so they act on the same
-    folder even when a link on the way to it changes in between. The write goes to a new file in
-    that folder and then takes the name in one step: a half-written file never shows, and a link
-    at the name is replaced and not followed.
+    The folder is opened once, and the check and the write both go through that handle. The write
+    goes to a new file in the folder and then takes the name in one step, so a half-written file
+    never shows. The name must be free or hold a plain file from an earlier run: the run never
+    replaces the report, an image of the report, a link or a folder.
     """
 
-    def __init__(self, path, kept):
-        """Open the folder of path. Refuse a name that is one of the kept files or a hard link to one."""
-        self.path, self.name = path, path.name
+    def __init__(self, folder, name, kept):
+        self.path, self.name = Path(folder) / name, name
         try:
-            self.folder = os.open(str(path.parent), os.O_RDONLY | os.O_DIRECTORY)
+            self.folder = os.open(str(folder), FOLDER)
         except OSError as error:
-            raise ReportError(f"cannot write {path}: {error.strerror or error}")
+            raise ReportError(f"cannot write {self.path}: {error.strerror or error}")
         try:
-            here = os.stat(self.name, dir_fd=self.folder, follow_symlinks=False)
+            here = os.stat(name, dir_fd=self.folder, follow_symlinks=False)
         except OSError:
             return
-        if any(os.path.samestat(here, known) for entry in kept for known in stats_of(entry)):
+        if not stat.S_ISREG(here.st_mode) or any(same(here, entry) for entry in kept):
             os.close(self.folder)
-            raise ReportError(f"{path}: this output would replace the report or one of its images; "
-                              "give another output path")
-
-    def collides(self, other):
-        """Tell if both outputs take the same name in the same folder, whatever path leads there."""
-        same_folder = os.path.samestat(os.fstat(self.folder), os.fstat(other.folder))
-        return same_folder and self.name.casefold() == other.name.casefold()
+            raise ReportError(f"{self.path}: this name is taken by the report, one of its images, a link or a folder; "
+                              "rename the report file")
 
     def write(self, data):
         """Put data in place, once. The file gets the usual mode for a new file."""
@@ -1040,27 +1035,24 @@ JS = """
 # --- Command ----------------------------------------------------------------
 
 def write_outputs(args, report, base):
-    """Write the page, and the PNG when asked. Every check runs before the first write."""
-    # The page is built first, so a bad image stops the run before any output is opened.
+    """Write <report>.html, and <report>.png when asked, in the folder of the report."""
+    # The page is built first and both names are checked next, so no run stops after a partial write.
     content = render(report, base)
     kept = [args.report] + image_files(report, base)
-    page = Output(args.report.with_suffix(".html") if args.png or not args.out else args.out, kept)
-    png = Output(args.out or args.report.with_suffix(".png"), kept) if args.png else None
-    if png and png.collides(page):
-        raise ReportError(f"{png.path}: the PNG would replace the page; give another output path")
+    page = Output(base, args.report.with_suffix(".html").name, kept)
+    png = Output(base, args.report.with_suffix(".png").name, kept) if args.png else None
     page.write(content.encode("utf-8"))
-    print(page.path.resolve())
+    print(page.path)
     if png:
         png.write(png_bytes(render(report, base, args.theme), max(320, min(args.width, 1600))))
-        print(png.path.resolve())
+        print(png.path)
 
 
 def main():
     parser = argparse.ArgumentParser(description="Render a report JSON file as a page, a PNG or text.")
     parser.add_argument("report", type=Path, help="the report JSON file")
-    parser.add_argument("out", type=Path, nargs="?", help="output path; default is next to the report")
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--png", action="store_true", help="also write a PNG of the page")
+    mode.add_argument("--png", action="store_true", help="also write <report>.png")
     mode.add_argument("--text", action="store_true", help="print the report as text")
     mode.add_argument("--check", action="store_true", help="check the report and its images, and write nothing")
     parser.add_argument("--theme", choices=("dark", "light"), default="dark", help="PNG colors (default: dark)")

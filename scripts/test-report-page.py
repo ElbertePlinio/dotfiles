@@ -197,79 +197,73 @@ class ReportPageTest(unittest.TestCase):
             self.assertNotEqual(failed.returncode, 0)
             self.assertIn("render.py: cannot read", failed.stderr)
 
-    def test_command_never_writes_over_the_report_or_the_page(self):
-        with tempfile.TemporaryDirectory() as folder:
-            report = Path(folder) / "report.json"
-            text = json.dumps({"title": "t"})
-            report.write_text(text)
-            for args in ([str(report), str(report)], ["--png", str(report), str(report)],
-                         ["--png", str(report), str(report.with_suffix(".html"))]):
-                failed = subprocess.run([sys.executable, "-I", str(SOURCE)] + args, capture_output=True, text=True)
-                self.assertNotEqual(failed.returncode, 0, args)
-                self.assertIn("would replace", failed.stderr)
-            self.assertEqual(report.read_text(), text)
-            self.assertFalse(report.with_suffix(".html").exists())
-            # A hard link is another name of the report file.
-            twin = Path(folder) / "twin.html"
-            os.link(report, twin)
-            failed = subprocess.run([sys.executable, "-I", str(SOURCE), str(report), str(twin)],
-                                    capture_output=True, text=True)
-            self.assertIn("would replace", failed.stderr)
-            self.assertEqual(report.read_text(), text)
+    def run_in(self, folder, name, report, *flags):
+        path = Path(folder) / name
+        path.write_text(json.dumps(report))
+        return path, subprocess.run([sys.executable, "-I", str(SOURCE), *flags, str(path)], capture_output=True, text=True)
 
-    def test_command_never_writes_over_an_image_of_the_report(self):
+    def test_command_never_writes_over_the_report_or_its_images(self):
         with tempfile.TemporaryDirectory() as folder:
-            report, shot = Path(folder) / "report.json", Path(folder) / "report.png"
+            # A report whose own name is the page name.
+            path, failed = self.run_in(folder, "report.html", {"title": "t"})
+            self.assertIn("this name is taken", failed.stderr)
+            self.assertEqual(json.loads(path.read_text()), {"title": "t"})
+            # A page name that is a hard link to the report.
+            (Path(folder) / "linked.json").write_text("{}")
+            os.link(Path(folder) / "linked.json", Path(folder) / "linked.html")
+            path, failed = self.run_in(folder, "linked.json", {"title": "t"})
+            self.assertIn("this name is taken", failed.stderr)
+            self.assertEqual(json.loads((Path(folder) / "linked.html").read_text()), {"title": "t"})
+            # A PNG name that is an image of the report: nothing is written, not even the page.
+            shot = Path(folder) / "shots.png"
             shot.write_bytes(PNG)
-            item = {"title": "c", "images": [{"src": "report.png"}]}
-            report.write_text(json.dumps({"title": "t", "sections": [{"title": "s", "items": [item]}]}))
-            for args in (["--png", str(report)], [str(report), str(shot)]):
-                failed = subprocess.run([sys.executable, "-I", str(SOURCE)] + args, capture_output=True, text=True)
-                self.assertNotEqual(failed.returncode, 0, args)
-                self.assertIn("would replace the report or one of its images", failed.stderr)
+            item = {"title": "c", "images": [{"src": "shots.png"}]}
+            path, failed = self.run_in(folder, "shots.json", {"title": "t", "sections": [{"title": "s", "items": [item]}]},
+                                       "--png")
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertIn("this name is taken", failed.stderr)
             self.assertEqual(shot.read_bytes(), PNG)
+            self.assertFalse(path.with_suffix(".html").exists())
 
-    def test_output_replaces_a_link_and_does_not_write_through_it(self):
+    def test_output_never_replaces_a_link_or_a_folder(self):
         with tempfile.TemporaryDirectory() as folder:
-            shot, out = Path(folder) / "shot.png", Path(folder) / "out.html"
+            shot = Path(folder) / "shot.png"
             shot.write_bytes(PNG)
-            os.symlink(shot, out)
+            os.symlink(shot, Path(folder) / "report.html")
+            os.mkdir(Path(folder) / "other.html")
+            for name in ("report.json", "other.json"):
+                _, failed = self.run_in(folder, name, {"title": "t"})
+                self.assertIn("this name is taken", failed.stderr)
+            self.assertEqual((shot.read_bytes(), (Path(folder) / "report.html").is_symlink()), (PNG, True))
+
+    def test_output_takes_the_place_of_the_last_page_with_the_usual_mode(self):
+        with tempfile.TemporaryDirectory() as folder:
+            old = Path(folder) / "report.html"
+            old.write_text("the last page")
             before = os.umask(0o077)
             try:
-                module.Output(out, [shot]).write(b"page")
+                module.Output(folder, "report.html", []).write(b"page")
             finally:
                 os.umask(before)
-            self.assertEqual((shot.read_bytes(), out.read_bytes(), out.is_symlink()), (PNG, b"page", False))
-            self.assertEqual(out.stat().st_mode & 0o777, 0o600)
-            self.assertEqual(sorted(entry.name for entry in Path(folder).iterdir()), ["out.html", "shot.png"])
+            self.assertEqual((old.read_bytes(), old.stat().st_mode & 0o777), (b"page", 0o600))
+            self.assertEqual([entry.name for entry in Path(folder).iterdir()], ["report.html"])
             with self.assertRaisesRegex(module.ReportError, "cannot write"):
-                module.Output(Path(folder) / "none" / "out.html", [])
+                module.Output(Path(folder) / "none", "out.html", [])
 
-    def test_output_stays_in_its_folder_when_a_link_on_the_way_changes(self):
-        # Between the check and the write, a link in the output path turns to the folder of the report.
+    def test_output_stays_in_its_folder_when_a_link_to_it_changes(self):
+        # Between the check and the write, the path of the folder turns to another folder.
         with tempfile.TemporaryDirectory() as folder:
             first, second, link = Path(folder) / "first", Path(folder) / "second", Path(folder) / "link"
             first.mkdir()
             second.mkdir()
-            report = second / "report.json"
-            report.write_text("the report")
+            (second / "page.html").write_text("another file")
             link.symlink_to(first)
-            output = module.Output(link / "report.json", [report])
+            output = module.Output(link, "page.html", [])
             link.unlink()
             link.symlink_to(second)
             output.write(b"page")
-            self.assertEqual((report.read_text(), (first / "report.json").read_bytes()), ("the report", b"page"))
-
-    def test_two_paths_to_one_output_are_refused_before_any_write(self):
-        with tempfile.TemporaryDirectory() as folder:
-            report, link = Path(folder) / "report.json", Path(folder) / "link"
-            report.write_text(json.dumps({"title": "t"}))
-            link.symlink_to(folder)
-            failed = subprocess.run([sys.executable, "-I", str(SOURCE), "--png", str(report), str(link / "report.html")],
-                                    capture_output=True, text=True)
-            self.assertNotEqual(failed.returncode, 0)
-            self.assertIn("the PNG would replace the page", failed.stderr)
-            self.assertFalse(report.with_suffix(".html").exists())
+            self.assertEqual(((second / "page.html").read_text(), (first / "page.html").read_bytes()),
+                             ("another file", b"page"))
 
     def test_a_bad_report_leaves_the_last_page_as_it_was(self):
         with tempfile.TemporaryDirectory() as folder:
