@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Starts the official Bitwarden MCP server as the agents account. The bw CLI is already
+# logged in with that account's API key. The master password comes from the system
+# keyring, so no secret sits in a config file. Only my own Claude Code sessions use it.
+set -euo pipefail
+export PATH="$HOME/.local/bin:$PATH"
+bw=$(command -v bw || ls -1 "$HOME"/.nvm/versions/node/*/bin/bw 2>/dev/null | tail -n 1)
+[[ -x ${bw:-} ]] || { echo "bitwarden-mcp: the bw CLI is missing. Install it with: npm i -g @bitwarden/cli" >&2; exit 1; }
+"$bw" login --check --nointeraction >/dev/null 2>&1 || { echo "bitwarden-mcp: bw is not logged in. Run bw login --apikey as the agents account." >&2; exit 1; }
+BWPW=$(secret-tool lookup app bitwarden conta agents campo master | tr -d '\n') || true
+[[ -n $BWPW ]] || { echo "bitwarden-mcp: the keyring has no master password (app bitwarden conta agents campo master)." >&2; exit 1; }
+export BWPW
+BW_SESSION=$("$bw" unlock --passwordenv BWPW --raw --nointeraction)
+unset BWPW
+export BW_SESSION BW_CLI_PATH="$bw"
+exec npx -y @bitwarden/mcp-server@2026.7.0
