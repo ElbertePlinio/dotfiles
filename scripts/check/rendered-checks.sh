@@ -13,7 +13,8 @@ HARNESS=(
 )
 # Size ratchet: the shared policy shrank deliberately (2026-07); the budget stops
 # it regrowing. Raise only with an explicit decision, never to make a check pass.
-SHARED_MAX_BYTES=11150
+# 2026-12: raised from 11150 by decision, for the report-page rule.
+SHARED_MAX_BYTES=11360
 
 ADAPTER_BUDGETS=(
   'dot_claude/CLAUDE.md.tmpl|3800'
