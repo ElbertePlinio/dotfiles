@@ -230,16 +230,46 @@ class ReportPageTest(unittest.TestCase):
             self.assertEqual(shot.read_bytes(), PNG)
 
     def test_output_replaces_a_link_and_does_not_write_through_it(self):
-        # A link that appears at the output path after the checks must not lead the write to another file.
         with tempfile.TemporaryDirectory() as folder:
             shot, out = Path(folder) / "shot.png", Path(folder) / "out.html"
             shot.write_bytes(PNG)
             os.symlink(shot, out)
-            module.publish(out, b"page")
+            before = os.umask(0o077)
+            try:
+                module.Output(out, [shot]).write(b"page")
+            finally:
+                os.umask(before)
             self.assertEqual((shot.read_bytes(), out.read_bytes(), out.is_symlink()), (PNG, b"page", False))
+            self.assertEqual(out.stat().st_mode & 0o777, 0o600)
             self.assertEqual(sorted(entry.name for entry in Path(folder).iterdir()), ["out.html", "shot.png"])
             with self.assertRaisesRegex(module.ReportError, "cannot write"):
-                module.publish(Path(folder) / "none" / "out.html", b"page")
+                module.Output(Path(folder) / "none" / "out.html", [])
+
+    def test_output_stays_in_its_folder_when_a_link_on_the_way_changes(self):
+        # Between the check and the write, a link in the output path turns to the folder of the report.
+        with tempfile.TemporaryDirectory() as folder:
+            first, second, link = Path(folder) / "first", Path(folder) / "second", Path(folder) / "link"
+            first.mkdir()
+            second.mkdir()
+            report = second / "report.json"
+            report.write_text("the report")
+            link.symlink_to(first)
+            output = module.Output(link / "report.json", [report])
+            link.unlink()
+            link.symlink_to(second)
+            output.write(b"page")
+            self.assertEqual((report.read_text(), (first / "report.json").read_bytes()), ("the report", b"page"))
+
+    def test_two_paths_to_one_output_are_refused_before_any_write(self):
+        with tempfile.TemporaryDirectory() as folder:
+            report, link = Path(folder) / "report.json", Path(folder) / "link"
+            report.write_text(json.dumps({"title": "t"}))
+            link.symlink_to(folder)
+            failed = subprocess.run([sys.executable, "-I", str(SOURCE), "--png", str(report), str(link / "report.html")],
+                                    capture_output=True, text=True)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertIn("the PNG would replace the page", failed.stderr)
+            self.assertFalse(report.with_suffix(".html").exists())
 
     def test_a_bad_report_leaves_the_last_page_as_it_was(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -278,9 +308,7 @@ class ReportPageTest(unittest.TestCase):
         kept = module.find_chrome, module.chrome
         module.find_chrome, module.chrome = (lambda: "browser"), browser
         try:
-            with tempfile.TemporaryDirectory() as folder:
-                module.write_png("<html><body></body></html>", Path(folder) / "out.png", 760)
-                self.assertEqual((Path(folder) / "out.png").read_bytes(), PNG)
+            self.assertEqual(module.png_bytes("<html><body></body></html>", 760), PNG)
         finally:
             module.find_chrome, module.chrome = kept
         self.assertIn("--window-size=760,900", calls[1])

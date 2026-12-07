@@ -16,6 +16,7 @@ import html
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -710,23 +711,63 @@ def text_report(report):
 
 # --- Output -----------------------------------------------------------------
 
-def publish(out, data):
-    """Put data at out in one step, through a file beside it.
+def stats_of(path):
+    """Return the identity of a kept file, and of the link itself when the path is a link."""
+    found = []
+    for follow in (True, False):
+        try:
+            found.append(os.stat(str(path), follow_symlinks=follow))
+        except OSError:
+            pass
+    return found
 
-    A half-written file never shows. A link at out is replaced and not followed, so a write cannot
-    reach another file through it.
+
+class Output:
+    """One output file, pinned to its folder.
+
+    The folder is opened once. The check and the write both go through it, so they act on the same
+    folder even when a link on the way to it changes in between. The write goes to a new file in
+    that folder and then takes the name in one step: a half-written file never shows, and a link
+    at the name is replaced and not followed.
     """
-    staged = None
-    try:
-        handle, staged = tempfile.mkstemp(dir=str(out.parent or "."), prefix=out.name + ".", suffix=".part")
-        with os.fdopen(handle, "wb") as file:
-            file.write(data)
-        os.chmod(staged, 0o644)
-        os.replace(staged, str(out))
-    except OSError as error:
-        if staged and os.path.exists(staged):
-            os.unlink(staged)
-        raise ReportError(f"cannot write {out}: {error.strerror or error}")
+
+    def __init__(self, path, kept):
+        """Open the folder of path. Refuse a name that is one of the kept files or a hard link to one."""
+        self.path, self.name = path, path.name
+        try:
+            self.folder = os.open(str(path.parent), os.O_RDONLY | os.O_DIRECTORY)
+        except OSError as error:
+            raise ReportError(f"cannot write {path}: {error.strerror or error}")
+        try:
+            here = os.stat(self.name, dir_fd=self.folder, follow_symlinks=False)
+        except OSError:
+            return
+        if any(os.path.samestat(here, known) for entry in kept for known in stats_of(entry)):
+            os.close(self.folder)
+            raise ReportError(f"{path}: this output would replace the report or one of its images; "
+                              "give another output path")
+
+    def collides(self, other):
+        """Tell if both outputs take the same name in the same folder, whatever path leads there."""
+        same_folder = os.path.samestat(os.fstat(self.folder), os.fstat(other.folder))
+        return same_folder and self.name.casefold() == other.name.casefold()
+
+    def write(self, data):
+        """Put data in place, once. The file gets the usual mode for a new file."""
+        staged = f".report-page-{os.getpid()}-{secrets.token_hex(4)}.part"
+        try:
+            handle = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666, dir_fd=self.folder)
+            try:
+                with os.fdopen(handle, "wb") as file:
+                    file.write(data)
+                os.replace(staged, self.name, src_dir_fd=self.folder, dst_dir_fd=self.folder)
+            except OSError:
+                os.unlink(staged, dir_fd=self.folder)
+                raise
+        except OSError as error:
+            raise ReportError(f"cannot write {self.path}: {error.strerror or error}")
+        finally:
+            os.close(self.folder)
 
 
 # --- PNG --------------------------------------------------------------------
@@ -753,8 +794,8 @@ def chrome(binary, page, *args):
         raise ReportError(f"--png: the browser failed ({error})")
 
 
-def write_png(page_html, out, width):
-    """Write a 2x PNG of the whole page. The page is measured first, so nothing is cut off."""
+def png_bytes(page_html, width):
+    """Return a 2x PNG of the whole page. The page is measured first, so nothing is cut off."""
     binary = find_chrome()
     with tempfile.TemporaryDirectory() as folder:
         page = Path(folder) / "page.html"
@@ -767,9 +808,10 @@ def write_png(page_html, out, width):
         staged = Path(folder) / "page.png"
         chrome(binary, page, f"--window-size={width},{height}", "--force-device-scale-factor=2",
                f"--screenshot={staged}")
-        if not staged.is_file() or image_type(staged.read_bytes()[:16]) != "image/png":
+        data = staged.read_bytes() if staged.is_file() else b""
+        if image_type(data) != "image/png":
             raise ReportError("--png: the browser did not write the image")
-        publish(out, staged.read_bytes())
+        return data
 
 
 # --- Styles and script ------------------------------------------------------
@@ -997,27 +1039,20 @@ JS = """
 
 # --- Command ----------------------------------------------------------------
 
-def same_file(one, other):
-    """Tell if two paths name one file, by another spelling, a symbolic link or a hard link."""
-    try:
-        return one.samefile(other)
-    except OSError:
-        # One of them does not exist or cannot be followed, so only the same spelling can match.
-        return os.path.abspath(str(one)) == os.path.abspath(str(other))
-
-
-def out_paths(args, images):
-    """Return the page path and the PNG path. Refuse a path that would replace the report, an image or the page."""
-    page = args.report.with_suffix(".html") if args.png or not args.out else args.out
-    png = (args.out or args.report.with_suffix(".png")) if args.png else None
-    outputs = [path for path in (page, png) if path]
-    for out in outputs:
-        if any(same_file(out, kept) for kept in [args.report] + images):
-            raise ReportError(f"{out}: this output would replace the report or one of its images; "
-                              "give another output path")
-    if len(outputs) == 2 and same_file(page, png):
-        raise ReportError(f"{png}: the PNG would replace the page; give another output path")
-    return page, png
+def write_outputs(args, report, base):
+    """Write the page, and the PNG when asked. Every check runs before the first write."""
+    # The page is built first, so a bad image stops the run before any output is opened.
+    content = render(report, base)
+    kept = [args.report] + image_files(report, base)
+    page = Output(args.report.with_suffix(".html") if args.png or not args.out else args.out, kept)
+    png = Output(args.out or args.report.with_suffix(".png"), kept) if args.png else None
+    if png and png.collides(page):
+        raise ReportError(f"{png.path}: the PNG would replace the page; give another output path")
+    page.write(content.encode("utf-8"))
+    print(page.path.resolve())
+    if png:
+        png.write(png_bytes(render(report, base, args.theme), max(320, min(args.width, 1600))))
+        print(png.path.resolve())
 
 
 def main():
@@ -1044,14 +1079,7 @@ def main():
         elif args.text:
             sys.stdout.write(text_report(report))
         else:
-            # The page is built first, so a bad image stops the run before any path is compared or written.
-            content = render(report, base)
-            page, png = out_paths(args, image_files(report, base))
-            publish(page, content.encode("utf-8"))
-            print(page.resolve())
-            if png:
-                write_png(render(report, base, args.theme), png, max(320, min(args.width, 1600)))
-                print(png.resolve())
+            write_outputs(args, report, base)
     except ReportError as error:
         sys.exit("render.py: " + str(error).replace("\n", "\nrender.py: "))
 
