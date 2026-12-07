@@ -131,6 +131,12 @@ else
   err "device-pass report renderer tests failed"
   cat "$TMP/device-pass-report.log" >&2
 fi
+if python3 "$ROOT/scripts/test-report-page.py" >"$TMP/report-page.log" 2>&1; then
+  pass "report-page escapes report text, keeps paste text exact, and names every schema problem"
+else
+  err "report-page renderer tests failed"
+  cat "$TMP/report-page.log" >&2
+fi
 check_agent_hook_policy
 check_managed_workflow_mode
 check_doctor_sources

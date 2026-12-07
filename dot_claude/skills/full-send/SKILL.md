@@ -17,7 +17,7 @@ Steps.
 4. File the PR with the file-pr skill, after a rebase on the latest default branch.
 5. Babysit it with the babysit-pr skill. Fix real findings and CI failures. Prove each fix and give it a fresh review round on the fix diff before you push.
 6. Merge when the merge gate passes.
-7. Report the PR link, the merge commit, your proof, the review verdict, and each decision you made for the user.
+7. Report the PR link, the merge commit, your proof, the review verdict, and each decision you made for the user. In T3 Code, show this report with the report-page skill.
 
 Stay active from step 1 to step 7. If you end your turn while checks or bots are pending, nothing wakes you, unless a watcher from babysit-pr runs. If you stop before the merge, unwatch first.
 

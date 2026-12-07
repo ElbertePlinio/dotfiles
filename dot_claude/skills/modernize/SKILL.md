@@ -24,4 +24,4 @@ Rebase. For MODERNIZE:
 5. Run the focused checks for the touched area, and tell real failures apart from old or infrastructure failures.
 6. Push with the lease. If the lease fails, fetch and reassess instead of overwriting.
 
-Report. Lead with MODERNIZE, REWORK, or CLOSE and the reason. Then give the meaningful base changes, the design conflicts or their absence, the push result, the checks and their results, and the decision left, with the PR link. Separate facts from judgment, and say what you could not verify.
+Report. Lead with MODERNIZE, REWORK, or CLOSE and the reason. Then give the meaningful base changes, the design conflicts or their absence, the push result, the checks and their results, and the decision left, with the PR link. Separate facts from judgment, and say what you could not verify. In T3 Code, show this report with the report-page skill, with the disposition as the verdict.
