@@ -25,4 +25,4 @@ Council review, <N> rounds:
 | GPT-6.1 Sol | 7/10 | 9/10 |
 ```
 
-Without a PR, or where the PR may not hold it, put the same table in the final reply.
+Without a PR, or where the PR may not hold it, put the same table in the final reply. In T3 Code, show the result with the report-page skill: the score table, one card per finding, and both sides of each disputed point.

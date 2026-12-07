@@ -13,7 +13,8 @@ HARNESS=(
 )
 # Size ratchet: the shared policy shrank deliberately (2026-07); the budget stops
 # it regrowing. Raise only with an explicit decision, never to make a check pass.
-SHARED_MAX_BYTES=11150
+# 2026-12: raised from 11150 by decision, for the report-page rule.
+SHARED_MAX_BYTES=11360
 
 ADAPTER_BUDGETS=(
   'dot_claude/CLAUDE.md.tmpl|3800'
@@ -130,6 +131,12 @@ if python3 "$ROOT/scripts/test-device-pass-report.py" >"$TMP/device-pass-report.
 else
   err "device-pass report renderer tests failed"
   cat "$TMP/device-pass-report.log" >&2
+fi
+if python3 "$ROOT/scripts/test-report-page.py" >"$TMP/report-page.log" 2>&1; then
+  pass "report-page escapes report text, keeps paste text exact, and names every schema problem"
+else
+  err "report-page renderer tests failed"
+  cat "$TMP/report-page.log" >&2
 fi
 check_agent_hook_policy
 check_managed_workflow_mode
