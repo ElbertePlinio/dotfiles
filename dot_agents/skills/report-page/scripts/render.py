@@ -1036,6 +1036,14 @@ JS = """
 
 # --- Command ----------------------------------------------------------------
 
+def real_folder(path):
+    """Return the folder a path leads to. A path that cannot be followed stops the run: no guess."""
+    try:
+        return path.resolve(strict=True)
+    except (OSError, RuntimeError) as error:
+        raise ReportError(f"cannot follow {path}: {getattr(error, 'strerror', None) or error}")
+
+
 def write_outputs(args, report, base):
     """Write <report>.html, and <report>.png when asked, beside the report path as it was given.
 
@@ -1045,7 +1053,7 @@ def write_outputs(args, report, base):
     # The page is built first and both names are checked next, so no run stops after a partial write.
     content = render(report, base)
     kept = [args.report] + image_files(report, base)
-    folder = os.path.realpath(str(args.report.parent))
+    folder = real_folder(args.report.parent)
     page = Output(folder, args.report.with_suffix(".html").name, kept)
     png = Output(folder, args.report.with_suffix(".png").name, kept) if args.png else None
     page.write(content.encode("utf-8"))
@@ -1071,7 +1079,7 @@ def main():
         except (OSError, ValueError) as error:
             raise ReportError(f"cannot read {args.report}: {error}")
         validate(report)
-        base = args.report.resolve().parent
+        base = real_folder(args.report).parent
         if args.check:
             render(report, base)
             print("ok")

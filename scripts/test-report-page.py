@@ -280,6 +280,12 @@ class ReportPageTest(unittest.TestCase):
                     module.Output(folder, "report.html", [])
             finally:
                 module.os.stat = kept
+            # A folder path that cannot be followed is an error too, not a guess at the folder.
+            (Path(folder) / "loop").symlink_to("loop")
+            with self.assertRaisesRegex(module.ReportError, "cannot follow"):
+                module.real_folder(Path(folder) / "loop" / "..")
+            with self.assertRaisesRegex(module.ReportError, "cannot follow"):
+                module.real_folder(Path(folder) / "none")
 
     def test_a_bad_report_leaves_the_last_page_as_it_was(self):
         with tempfile.TemporaryDirectory() as folder:
