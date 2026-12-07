@@ -99,8 +99,9 @@ def scalar_problems(value, spec, path):
         return [] if value in TONES else [f"{path}: unknown tone {value!r}; use one of {', '.join(TONES)}"]
     kinds = {STR: (str, int, float), BOOL: (bool,), INT: (int,)}[spec]
     ok = isinstance(value, kinds) and (spec == BOOL or not isinstance(value, bool))
-    if ok and isinstance(value, str) and unkept(value):
-        return [f"{path}: holds {unkept(value)}, which a page cannot keep; remove it"]
+    bad = unkept(value) if ok and isinstance(value, str) else None
+    if bad:
+        return [f"{path}: holds {bad}, which a page cannot keep; remove it"]
     return [] if ok else [f"{path}: must be {'a ' if spec == INT else ''}{spec}"]
 
 
@@ -707,6 +708,27 @@ def text_report(report):
     return "\n".join(line for line in out if line) + "\n"
 
 
+# --- Output -----------------------------------------------------------------
+
+def publish(out, data):
+    """Put data at out in one step, through a file beside it.
+
+    A half-written file never shows. A link at out is replaced and not followed, so a write cannot
+    reach another file through it.
+    """
+    staged = None
+    try:
+        handle, staged = tempfile.mkstemp(dir=str(out.parent or "."), prefix=out.name + ".", suffix=".part")
+        with os.fdopen(handle, "wb") as file:
+            file.write(data)
+        os.chmod(staged, 0o644)
+        os.replace(staged, str(out))
+    except OSError as error:
+        if staged and os.path.exists(staged):
+            os.unlink(staged)
+        raise ReportError(f"cannot write {out}: {error.strerror or error}")
+
+
 # --- PNG --------------------------------------------------------------------
 
 MEASURE = ("<script>addEventListener('load',function(){document.body.dataset.height="
@@ -747,7 +769,7 @@ def write_png(page_html, out, width):
                f"--screenshot={staged}")
         if not staged.is_file() or image_type(staged.read_bytes()[:16]) != "image/png":
             raise ReportError("--png: the browser did not write the image")
-        shutil.move(str(staged), str(out))
+        publish(out, staged.read_bytes())
 
 
 # --- Styles and script ------------------------------------------------------
@@ -980,7 +1002,8 @@ def same_file(one, other):
     try:
         return one.samefile(other)
     except OSError:
-        return one.resolve() == other.resolve()
+        # One of them does not exist or cannot be followed, so only the same spelling can match.
+        return os.path.abspath(str(one)) == os.path.abspath(str(other))
 
 
 def out_paths(args, images):
@@ -1021,8 +1044,10 @@ def main():
         elif args.text:
             sys.stdout.write(text_report(report))
         else:
+            # The page is built first, so a bad image stops the run before any path is compared or written.
+            content = render(report, base)
             page, png = out_paths(args, image_files(report, base))
-            page.write_text(render(report, base), encoding="utf-8")
+            publish(page, content.encode("utf-8"))
             print(page.resolve())
             if png:
                 write_png(render(report, base, args.theme), png, max(320, min(args.width, 1600)))

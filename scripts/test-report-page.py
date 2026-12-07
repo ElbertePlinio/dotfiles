@@ -229,6 +229,18 @@ class ReportPageTest(unittest.TestCase):
                 self.assertIn("would replace the report or one of its images", failed.stderr)
             self.assertEqual(shot.read_bytes(), PNG)
 
+    def test_output_replaces_a_link_and_does_not_write_through_it(self):
+        # A link that appears at the output path after the checks must not lead the write to another file.
+        with tempfile.TemporaryDirectory() as folder:
+            shot, out = Path(folder) / "shot.png", Path(folder) / "out.html"
+            shot.write_bytes(PNG)
+            os.symlink(shot, out)
+            module.publish(out, b"page")
+            self.assertEqual((shot.read_bytes(), out.read_bytes(), out.is_symlink()), (PNG, b"page", False))
+            self.assertEqual(sorted(entry.name for entry in Path(folder).iterdir()), ["out.html", "shot.png"])
+            with self.assertRaisesRegex(module.ReportError, "cannot write"):
+                module.publish(Path(folder) / "none" / "out.html", b"page")
+
     def test_a_bad_report_leaves_the_last_page_as_it_was(self):
         with tempfile.TemporaryDirectory() as folder:
             report, old = Path(folder) / "report.json", Path(folder) / "report.html"
