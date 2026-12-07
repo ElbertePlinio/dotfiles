@@ -4,7 +4,7 @@
   render.py <report.json> [out.html]         write the page and print its path
   render.py --png <report.json> [out.png]    also write a PNG of the page and print both paths
   render.py --text <report.json>             print the report as text
-  render.py --check <report.json>            validate only
+  render.py --check <report.json>            check the report and its images, and write nothing
 
 The schema is in references/schema.md. Runs on Python 3.9 with the standard library.
 """
@@ -88,6 +88,8 @@ def scalar_problems(value, spec, path):
         return [] if value in TONES else [f"{path}: unknown tone {value!r}; use one of {', '.join(TONES)}"]
     kinds = {STR: (str, int, float), BOOL: (bool,), INT: (int,)}[spec]
     ok = isinstance(value, kinds) and (spec == BOOL or not isinstance(value, bool))
+    if ok and isinstance(value, str) and "\0" in value:
+        return [f"{path}: holds a NUL character, which a page cannot keep; remove it"]
     return [] if ok else [f"{path}: must be {'a ' if spec == INT else ''}{spec}"]
 
 
@@ -143,7 +145,7 @@ def stat_problems(stat, path):
 
 
 def need_problems(need, path):
-    pick, options = need.get("recommended"), need.get("options") or []
+    pick, options = need.get("recommended"), need.get("options", [])
     if not whole(pick) or not isinstance(options, list) or 0 <= pick < len(options):
         return []
     return [f"{path}.recommended: must be the position of an option, from 0"]
@@ -374,7 +376,8 @@ def images_html(images, base):
 def fact_html(fact):
     value, text = inline(fact.get("value")), fact.get("value", "")
     if web(fact.get("link")):
-        value = f'<a href="{esc(fact["link"])}">{value}</a>'
+        # The value is plain text here: a link inside it would nest in this link and take the click.
+        value = f'<a href="{esc(fact["link"])}">{esc(text)}</a>'
         value += copy_button(text, fact.get("label"), "copy-btn small") if fact.get("copy") else ""
     elif fact.get("copy"):
         value = (f'<button type="button" class="fact-copy" data-copy data-text="{attr(text)}" '
@@ -948,12 +951,20 @@ JS = """
 
 # --- Command ----------------------------------------------------------------
 
+def same_file(one, other):
+    """Tell if two paths name one file, by another spelling, a symbolic link or a hard link."""
+    try:
+        return one.samefile(other)
+    except OSError:
+        return one.resolve() == other.resolve()
+
+
 def out_paths(args):
     """Return the page path and the PNG path, and refuse a path that would replace another file of the run."""
     page = args.report.with_suffix(".html") if args.png or not args.out else args.out
     png = (args.out or args.report.with_suffix(".png")) if args.png else None
-    used = [path.resolve() for path in (args.report, page, png) if path]
-    if len(set(used)) < len(used):
+    used = [path for path in (args.report, page, png) if path]
+    if any(same_file(one, other) for n, one in enumerate(used) for other in used[n + 1:]):
         raise ReportError("the output path would replace the report or the page; give another output path")
     return page, png
 
@@ -965,7 +976,7 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--png", action="store_true", help="also write a PNG of the page")
     mode.add_argument("--text", action="store_true", help="print the report as text")
-    mode.add_argument("--check", action="store_true", help="validate the report and stop")
+    mode.add_argument("--check", action="store_true", help="check the report and its images, and write nothing")
     parser.add_argument("--theme", choices=("dark", "light"), default="dark", help="PNG colors (default: dark)")
     parser.add_argument("--width", type=int, default=760, help="PNG width in CSS pixels (default: 760)")
     args = parser.parse_args()
@@ -975,12 +986,13 @@ def main():
         except (OSError, ValueError) as error:
             raise ReportError(f"cannot read {args.report}: {error}")
         validate(report)
+        base = args.report.resolve().parent
         if args.check:
+            render(report, base)
             print("ok")
         elif args.text:
             sys.stdout.write(text_report(report))
         else:
-            base = args.report.resolve().parent
             page, png = out_paths(args)
             page.write_text(render(report, base), encoding="utf-8")
             print(page.resolve())

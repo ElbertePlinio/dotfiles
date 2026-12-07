@@ -4,6 +4,7 @@ sys.dont_write_bytecode = True
 import hashlib
 import importlib.util
 import json
+import os
 import re
 import subprocess
 import tempfile
@@ -105,6 +106,12 @@ class ReportPageTest(unittest.TestCase):
                  {"label": "PR", "value": raw, "copy": True, "link": "https://example.com/pr"}]
         self.assertEqual(seen_in(page({"title": "t", "needs": [need], "facts": facts})).copies, [raw] * 4)
 
+    def test_a_fact_link_holds_no_second_link(self):
+        fact = {"label": "Run", "value": "https://example.com/shown", "link": "https://example.com/target"}
+        body = page({"title": "t", "facts": [fact]})
+        self.assertIn('<a href="https://example.com/target">https://example.com/shown</a>', body)
+        self.assertEqual(seen_in(body.split("<body>", 1)[1]).links, ["https://example.com/target"])
+
     def test_where_links_to_the_pull_request_line_or_the_file(self):
         item = {"title": "c", "where": "lib/a.dart:230"}
         section = {"title": "s", "items": [item]}
@@ -131,15 +138,18 @@ class ReportPageTest(unittest.TestCase):
         # One report holds shape problems and value problems, and the error names all of them.
         report = {"title": "t", "verdit": {}, "sections": [{"items": [{"title": "c", "tone": "danger", "copy": "text"}]}],
                   "stats": [{"label": "x"}, {"label": "y", "progress": [3, 2]}, {"label": "z", "progress": ["1", 2]}, 5],
-                  "needs": [{"title": "n", "options": ["a"], "recommended": 4}, {"title": "m", "recommended": "0"}]}
+                  "needs": [{"title": "n", "options": ["a"], "recommended": 4}, {"title": "m", "recommended": "0"},
+                            {"title": "o", "options": {}, "recommended": 0, "text": "a\0b"}]}
         with self.assertRaises(module.ReportError) as raised:
             module.validate(report)
         for part in ("unknown key 'verdit'", "report.sections[0]: missing 'title'", "unknown tone 'danger'",
                      "report.sections[0].items[0].copy: must be a list",
                      "report.stats[0]: needs 'value' or 'progress'", "report.stats[1].progress: must be [done, total]",
                      "report.stats[2].progress[0]: must be a whole number", "report.stats[3]: must be an object",
-                     "report.needs[0].recommended: must be the position", "report.needs[1].recommended: must be a whole"):
+                     "report.needs[0].recommended: must be the position", "report.needs[1].recommended: must be a whole",
+                     "report.needs[2].options: must be a list", "report.needs[2].text: holds a NUL character"):
             self.assertIn(part, str(raised.exception))
+        self.assertNotIn("report.needs[2].recommended", str(raised.exception))
         for wrong in ([], "text", {"title": "t", "stats": {}, "needs": 3}):
             with self.assertRaises(module.ReportError):
                 module.validate(wrong)
@@ -195,6 +205,27 @@ class ReportPageTest(unittest.TestCase):
                 self.assertIn("would replace", failed.stderr)
             self.assertEqual(report.read_text(), text)
             self.assertFalse(report.with_suffix(".html").exists())
+            # A hard link is another name of the report file.
+            twin = Path(folder) / "twin.html"
+            os.link(report, twin)
+            failed = subprocess.run([sys.executable, "-I", str(SOURCE), str(report), str(twin)],
+                                    capture_output=True, text=True)
+            self.assertIn("would replace", failed.stderr)
+            self.assertEqual(report.read_text(), text)
+
+    def test_check_finds_image_problems_and_writes_nothing(self):
+        with tempfile.TemporaryDirectory() as folder:
+            report = Path(folder) / "report.json"
+            for src in ("https://example.com/shot.png", "missing.png"):
+                report.write_text(json.dumps({"title": "t", "sections": [{"title": "s", "images": [{"src": src}]}]}))
+                failed = subprocess.run([sys.executable, "-I", str(SOURCE), "--check", str(report)],
+                                        capture_output=True, text=True)
+                self.assertNotEqual(failed.returncode, 0, src)
+                self.assertIn(f"render.py: image {src}", failed.stderr)
+            report.write_text(json.dumps({"title": "t"}))
+            done = subprocess.run([sys.executable, "-I", str(SOURCE), "--check", str(report)], capture_output=True, text=True)
+            self.assertEqual(done.stdout.strip(), "ok")
+            self.assertEqual([entry.name for entry in Path(folder).iterdir()], ["report.json"])
 
     def test_png_height_comes_from_the_page_and_not_from_report_text(self):
         calls = []
