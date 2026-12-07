@@ -250,20 +250,36 @@ class ReportPageTest(unittest.TestCase):
             with self.assertRaisesRegex(module.ReportError, "cannot write"):
                 module.Output(Path(folder) / "none", "out.html", [])
 
-    def test_output_stays_in_its_folder_when_a_link_to_it_changes(self):
-        # Between the check and the write, the path of the folder turns to another folder.
+    def test_a_report_opened_through_a_link_gets_its_page_beside_the_link(self):
         with tempfile.TemporaryDirectory() as folder:
-            first, second, link = Path(folder) / "first", Path(folder) / "second", Path(folder) / "link"
-            first.mkdir()
-            second.mkdir()
-            (second / "page.html").write_text("another file")
-            link.symlink_to(first)
-            output = module.Output(link, "page.html", [])
-            link.unlink()
-            link.symlink_to(second)
-            output.write(b"page")
-            self.assertEqual(((second / "page.html").read_text(), (first / "page.html").read_bytes()),
-                             ("another file", b"page"))
+            given, real = Path(folder) / "given", Path(folder) / "real"
+            given.mkdir()
+            real.mkdir()
+            (real / "shot.png").write_bytes(PNG)
+            (real / "report.json").write_text(json.dumps(
+                {"title": "t", "sections": [{"title": "s", "images": [{"src": "shot.png"}]}]}))
+            (given / "alias.json").symlink_to(real / "report.json")
+            done = subprocess.run([sys.executable, "-I", str(SOURCE), str(given / "alias.json")],
+                                  capture_output=True, text=True)
+            self.assertEqual(done.stdout.strip(), str(given.resolve() / "alias.html"))
+            self.assertIn("data:image/png;base64,", (given / "alias.html").read_text())
+            self.assertEqual(sorted(entry.name for entry in real.iterdir()), ["report.json", "shot.png"])
+
+    def test_a_name_that_cannot_be_checked_is_not_free(self):
+        with tempfile.TemporaryDirectory() as folder:
+            kept = module.os.stat
+
+            def denied(path, **options):
+                if "dir_fd" in options:
+                    raise PermissionError(13, "Permission denied")
+                return kept(path, **options)
+
+            module.os.stat = denied
+            try:
+                with self.assertRaisesRegex(module.ReportError, "cannot check .*: Permission denied"):
+                    module.Output(folder, "report.html", [])
+            finally:
+                module.os.stat = kept
 
     def test_a_bad_report_leaves_the_last_page_as_it_was(self):
         with tempfile.TemporaryDirectory() as folder:

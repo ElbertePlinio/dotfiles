@@ -716,13 +716,6 @@ def text_report(report):
 FOLDER = os.O_DIRECTORY | getattr(os, "O_SEARCH", getattr(os, "O_PATH", os.O_RDONLY))
 
 
-def same(here, path):
-    try:
-        return os.path.samestat(here, os.stat(str(path)))
-    except OSError:
-        return False
-
-
 class Output:
     """One output file in the folder of the report.
 
@@ -739,13 +732,22 @@ class Output:
         except OSError as error:
             raise ReportError(f"cannot write {self.path}: {error.strerror or error}")
         try:
-            here = os.stat(name, dir_fd=self.folder, follow_symlinks=False)
-        except OSError:
-            return
-        if not stat.S_ISREG(here.st_mode) or any(same(here, entry) for entry in kept):
+            taken = self.taken(kept)
+        except OSError as error:
+            os.close(self.folder)
+            raise ReportError(f"cannot check {self.path}: {error.strerror or error}")
+        if taken:
             os.close(self.folder)
             raise ReportError(f"{self.path}: this name is taken by the report, one of its images, a link or a folder; "
                               "rename the report file")
+
+    def taken(self, kept):
+        """Tell if the name holds something the run must not replace. Only a missing name is free."""
+        try:
+            here = os.stat(self.name, dir_fd=self.folder, follow_symlinks=False)
+        except FileNotFoundError:
+            return False
+        return not stat.S_ISREG(here.st_mode) or any(os.path.samestat(here, os.stat(str(entry))) for entry in kept)
 
     def write(self, data):
         """Put data in place, once. The file gets the usual mode for a new file."""
@@ -1035,12 +1037,17 @@ JS = """
 # --- Command ----------------------------------------------------------------
 
 def write_outputs(args, report, base):
-    """Write <report>.html, and <report>.png when asked, in the folder of the report."""
+    """Write <report>.html, and <report>.png when asked, beside the report path as it was given.
+
+    A report opened through a link gets its outputs beside the link. Its images are still found
+    from the folder of the file the link leads to.
+    """
     # The page is built first and both names are checked next, so no run stops after a partial write.
     content = render(report, base)
     kept = [args.report] + image_files(report, base)
-    page = Output(base, args.report.with_suffix(".html").name, kept)
-    png = Output(base, args.report.with_suffix(".png").name, kept) if args.png else None
+    folder = os.path.realpath(str(args.report.parent))
+    page = Output(folder, args.report.with_suffix(".html").name, kept)
+    png = Output(folder, args.report.with_suffix(".png").name, kept) if args.png else None
     page.write(content.encode("utf-8"))
     print(page.path)
     if png:
