@@ -83,13 +83,24 @@ REPORT = obj(
 )
 
 
+def unkept(text):
+    """Name what a page or a file cannot keep in this text, or return nothing."""
+    if "\0" in text:
+        return "a NUL character"
+    try:
+        text.encode("utf-8")
+    except UnicodeError:
+        return "half of a character pair (a lone surrogate escape)"
+    return None
+
+
 def scalar_problems(value, spec, path):
     if spec == TONE:
         return [] if value in TONES else [f"{path}: unknown tone {value!r}; use one of {', '.join(TONES)}"]
     kinds = {STR: (str, int, float), BOOL: (bool,), INT: (int,)}[spec]
     ok = isinstance(value, kinds) and (spec == BOOL or not isinstance(value, bool))
-    if ok and isinstance(value, str) and "\0" in value:
-        return [f"{path}: holds a NUL character, which a page cannot keep; remove it"]
+    if ok and isinstance(value, str) and unkept(value):
+        return [f"{path}: holds {unkept(value)}, which a page cannot keep; remove it"]
     return [] if ok else [f"{path}: must be {'a ' if spec == INT else ''}{spec}"]
 
 
@@ -103,7 +114,9 @@ def either_problems(value, spec, path):
     results = [problems(value, option, path) for option in spec[1]]
     if any(not found for found in results):
         return []
-    return results[-1] if isinstance(value, dict) else [f"{path}: must be text or an object"]
+    if isinstance(value, dict):
+        return results[-1]
+    return results[0] if isinstance(value, str) else [f"{path}: must be text or an object"]
 
 
 def object_problems(value, spec, path):
@@ -274,16 +287,25 @@ def image_type(data):
     return None
 
 
-def image_src(src, base):
-    """Return a src the page can load with no network: a data URL as is, a local file as a data URL."""
+def image_path(src, base):
+    """Return the local file of an image. A page that loads an image from elsewhere can lose it."""
     src = str(src)
-    if src.startswith("data:image/"):
-        return src
-    if re.match(r"[a-z][a-z0-9+.-]*://", src, re.I):
-        raise ReportError(f"image {src}: must be a local file; download it first")
+    if re.match(r"data:|[a-z][a-z0-9+.-]*://", src, re.I):
+        raise ReportError(f"image {src[:80]}: must be a local file; save it first")
     path = Path(os.path.expanduser(src))
-    if not path.is_absolute():
-        path = base / path
+    return path if path.is_absolute() else base / path
+
+
+def image_files(report, base):
+    """Return the local file of every image in the report."""
+    holders = list(report.get("sections") or [])
+    holders += [item for section in holders for item in section.get("items") or []]
+    return [image_path(image["src"], base) for holder in holders for image in holder.get("images") or []]
+
+
+def image_src(src, base):
+    """Return the image file as a data URL, so the page needs no other file."""
+    src, path = str(src), image_path(src, base)
     try:
         if path.stat().st_size > MAX_IMAGE_BYTES:
             raise ReportError(f"image {src}: larger than {MAX_IMAGE_BYTES // (1024 * 1024)} MB; use a smaller image")
@@ -374,14 +396,16 @@ def images_html(images, base):
 
 
 def fact_html(fact):
-    value, text = inline(fact.get("value")), fact.get("value", "")
+    text = fact.get("value", "")
     if web(fact.get("link")):
         # The value is plain text here: a link inside it would nest in this link and take the click.
         value = f'<a href="{esc(fact["link"])}">{esc(text)}</a>'
         value += copy_button(text, fact.get("label"), "copy-btn small") if fact.get("copy") else ""
     elif fact.get("copy"):
         value = (f'<button type="button" class="fact-copy" data-copy data-text="{attr(text)}" '
-                 f'title="Copy">{value}</button>')
+                 f'title="Copy">{inline(text)}</button>')
+    else:
+        value = inline(text)
     cls = wrap(' class="t-{}"', fact.get("tone"), tone)
     return f'<div><dt>{inline(fact.get("label"))}</dt><dd{cls}>{value}</dd></div>'
 
@@ -959,13 +983,17 @@ def same_file(one, other):
         return one.resolve() == other.resolve()
 
 
-def out_paths(args):
-    """Return the page path and the PNG path, and refuse a path that would replace another file of the run."""
+def out_paths(args, images):
+    """Return the page path and the PNG path. Refuse a path that would replace the report, an image or the page."""
     page = args.report.with_suffix(".html") if args.png or not args.out else args.out
     png = (args.out or args.report.with_suffix(".png")) if args.png else None
-    used = [path for path in (args.report, page, png) if path]
-    if any(same_file(one, other) for n, one in enumerate(used) for other in used[n + 1:]):
-        raise ReportError("the output path would replace the report or the page; give another output path")
+    outputs = [path for path in (page, png) if path]
+    for out in outputs:
+        if any(same_file(out, kept) for kept in [args.report] + images):
+            raise ReportError(f"{out}: this output would replace the report or one of its images; "
+                              "give another output path")
+    if len(outputs) == 2 and same_file(page, png):
+        raise ReportError(f"{png}: the PNG would replace the page; give another output path")
     return page, png
 
 
@@ -993,7 +1021,7 @@ def main():
         elif args.text:
             sys.stdout.write(text_report(report))
         else:
-            page, png = out_paths(args)
+            page, png = out_paths(args, image_files(report, base))
             page.write_text(render(report, base), encoding="utf-8")
             print(page.resolve())
             if png:

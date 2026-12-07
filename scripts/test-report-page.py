@@ -139,7 +139,8 @@ class ReportPageTest(unittest.TestCase):
         report = {"title": "t", "verdit": {}, "sections": [{"items": [{"title": "c", "tone": "danger", "copy": "text"}]}],
                   "stats": [{"label": "x"}, {"label": "y", "progress": [3, 2]}, {"label": "z", "progress": ["1", 2]}, 5],
                   "needs": [{"title": "n", "options": ["a"], "recommended": 4}, {"title": "m", "recommended": "0"},
-                            {"title": "o", "options": {}, "recommended": 0, "text": "a\0b"}]}
+                            {"title": "o", "options": {}, "recommended": 0, "text": "a\0b"},
+                            {"title": "p", "options": ["a\0b", "\ud83d"], "copy": [{"text": "\ud83d"}]}]}
         with self.assertRaises(module.ReportError) as raised:
             module.validate(report)
         for part in ("unknown key 'verdit'", "report.sections[0]: missing 'title'", "unknown tone 'danger'",
@@ -147,7 +148,9 @@ class ReportPageTest(unittest.TestCase):
                      "report.stats[0]: needs 'value' or 'progress'", "report.stats[1].progress: must be [done, total]",
                      "report.stats[2].progress[0]: must be a whole number", "report.stats[3]: must be an object",
                      "report.needs[0].recommended: must be the position", "report.needs[1].recommended: must be a whole",
-                     "report.needs[2].options: must be a list", "report.needs[2].text: holds a NUL character"):
+                     "report.needs[2].options: must be a list", "report.needs[2].text: holds a NUL character",
+                     "report.needs[3].options[0]: holds a NUL character", "report.needs[3].options[1]: holds half",
+                     "report.needs[3].copy[0].text: holds half of a character pair"):
             self.assertIn(part, str(raised.exception))
         self.assertNotIn("report.needs[2].recommended", str(raised.exception))
         for wrong in ([], "text", {"title": "t", "stats": {}, "needs": 3}):
@@ -165,9 +168,10 @@ class ReportPageTest(unittest.TestCase):
             with self.assertRaisesRegex(module.ReportError, "not a PNG"):
                 page({"title": "t", "sections": [section]}, base)
             # A page that loads an image from the network loses it offline.
-            section["images"][0]["src"] = "https://example.com/shot.png"
-            with self.assertRaisesRegex(module.ReportError, "must be a local file"):
-                page({"title": "t", "sections": [section]}, base)
+            for src in ("https://example.com/shot.png", "data:image/png;base64,AAAA"):
+                section["images"][0]["src"] = src
+                with self.assertRaisesRegex(module.ReportError, "must be a local file"):
+                    page({"title": "t", "sections": [section]}, base)
 
     def test_text_form_holds_the_decisions_and_the_drafts(self):
         report = {"title": "PR #1", "verdict": {"label": "Approve"}, "pr_url": "https://github.com/o/r/pull/1",
@@ -212,6 +216,28 @@ class ReportPageTest(unittest.TestCase):
                                     capture_output=True, text=True)
             self.assertIn("would replace", failed.stderr)
             self.assertEqual(report.read_text(), text)
+
+    def test_command_never_writes_over_an_image_of_the_report(self):
+        with tempfile.TemporaryDirectory() as folder:
+            report, shot = Path(folder) / "report.json", Path(folder) / "report.png"
+            shot.write_bytes(PNG)
+            item = {"title": "c", "images": [{"src": "report.png"}]}
+            report.write_text(json.dumps({"title": "t", "sections": [{"title": "s", "items": [item]}]}))
+            for args in (["--png", str(report)], [str(report), str(shot)]):
+                failed = subprocess.run([sys.executable, "-I", str(SOURCE)] + args, capture_output=True, text=True)
+                self.assertNotEqual(failed.returncode, 0, args)
+                self.assertIn("would replace the report or one of its images", failed.stderr)
+            self.assertEqual(shot.read_bytes(), PNG)
+
+    def test_a_bad_report_leaves_the_last_page_as_it_was(self):
+        with tempfile.TemporaryDirectory() as folder:
+            report, old = Path(folder) / "report.json", Path(folder) / "report.html"
+            old.write_text("the last page")
+            report.write_text('{"title": "t", "summary": "\\ud83d"}')
+            failed = subprocess.run([sys.executable, "-I", str(SOURCE), str(report)], capture_output=True, text=True)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertIn("report.summary: holds half of a character pair", failed.stderr)
+            self.assertEqual(old.read_text(), "the last page")
 
     def test_check_finds_image_problems_and_writes_nothing(self):
         with tempfile.TemporaryDirectory() as folder:
