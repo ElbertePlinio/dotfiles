@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Frees disk space by removing caches and work files that tools rebuild on demand.
-# Published canais-dark episodes keep their text, quadros/, clipes/, audio/ and light AV1 copies of final/.
-# Published Berteckle videos lose their masters at once. After 14 quiet days, their sources go to the HD and to Google Drive.
+# Published canais-dark episodes keep their text, montage times, quadros/, clipes/, audio/ and light AV1 copies of final/.
+# Published Berteckle videos lose their masters at once. After 2 quiet days, their sources go to Google Drive.
+# Unpublished Berteckle videos keep only their two newest render versions and drop shorts .mov files that a final replaced.
 # Usage: liberar-espaco [--dry-run] [--quiet]
 set -uo pipefail
 
@@ -11,7 +12,7 @@ for arg in "$@"; do
   case $arg in
     --dry-run) DRY=1 ;;
     --quiet) QUIET=1 ;;
-    -h|--help) sed -n 2,5p "$0" | sed 's/^# //'; exit 0 ;;
+    -h|--help) sed -n 2,6p "$0" | sed 's/^# //'; exit 0 ;;
     *) echo "liberar-espaco: unknown option $arg" >&2; exit 2 ;;
   esac
 done
@@ -22,13 +23,13 @@ CANAIS=${CANAIS_DARK_DIR:-$HOME/Projects/Personal/canais-dark}
 BERTECKLE=${BERTECKLE_DIR:-$HOME/Projects/Personal/berteckle}
 # Days a published episode or video stays untouched before its work files go and its videos turn light.
 LEVE_DIAS=${LIBERAR_ESPACO_LEVE_DIAS:-14}
-# The HD that keeps the sources of published videos. Below HD_LIMITE_GB free GB, the run sends a notification.
-HD=${LIBERAR_ESPACO_HD:-/run/media/dev/Social Media}
-HD_LIMITE_GB=${LIBERAR_ESPACO_HD_LIMITE_GB:-100}
-# The rclone remote and folder that keep the second copy of Berteckle sources.
+# Days a published Berteckle video stays untouched before its derived media goes and its sources are archived.
+BERTECKLE_DIAS=${LIBERAR_ESPACO_BERTECKLE_DIAS:-2}
+# The rclone remote and folder that keep the archive of Berteckle sources.
 DRIVE=${LIBERAR_ESPACO_DRIVE:-gdrive:Arquivo}
 # Days between the first archive check and the second one that allows the SSD copy to go.
-CONFERIR_DIAS=${LIBERAR_ESPACO_CONFERIR_DIAS:-7}
+# With 1, the second check runs on the first run of the next day.
+CONFERIR_DIAS=${LIBERAR_ESPACO_CONFERIR_DIAS:-1}
 LOG_DIR=${XDG_STATE_HOME:-$HOME/.local/state}/liberar-espaco
 mkdir -p "$LOG_DIR"
 exec 9> "$LOG_DIR/lock"
@@ -40,10 +41,7 @@ LOG="$LOG_DIR/$(date +%F).log"
 livre_gb() { df -BG --output=avail "${1:-/}" | tail -1 | tr -dc 0-9; }
 say() { echo "$@" >> "$LOG"; [ "$QUIET" = 1 ] || echo "$@"; }
 avisar() { say "  AVISO: $1"; command -v notify-send >/dev/null && notify-send -u critical "liberar-espaco" "$1"; }
-hd_gravavel() { findmnt -no OPTIONS "$HD" 2>/dev/null | grep -q '^rw'; }
 drive_ok() { command -v rclone >/dev/null && rclone lsf "${DRIVE%%:*}:" --max-depth 1 >/dev/null 2>&1; }
-HD_OK=0
-hd_gravavel && HD_OK=1
 DRIVE_OK=0
 drive_ok && DRIVE_OK=1
 TMPD=$(mktemp -d)
@@ -63,6 +61,20 @@ parado() { [ -z "$(find "$1" -mmin -$(( $2 * 1440 )) -print -quit 2>/dev/null)" 
 # Same, but ignores text files, which metric and comment routines keep editing.
 midia_parada() {
   [ -z "$(find "$1" -type f -mmin -$(( $2 * 1440 )) ! -name '*.md' ! -name '*.yaml' ! -name '*.json' ! -name '*.txt' ! -name '*.md5' -print -quit 2>/dev/null)" ]
+}
+
+# True when ffprobe reads a video stream and a duration and the last second decodes, so an empty, cut,
+# broken or audio-only export never counts.
+video_ok() {
+  [ -f "$1" ] && [ ! -L "$1" ] && [ -s "$1" ] || return 1
+  [ "$(ffprobe -v error -select_streams v:0 -show_entries stream=codec_type -of csv=p=0 "$1" 2>/dev/null | head -1)" = video ] &&
+    [[ $(ffprobe -v error -show_entries format=duration -of csv=p=0 "$1" 2>/dev/null) =~ ^[0-9]+(\.[0-9]+)?$ ]] &&
+    ffmpeg -nostdin -v error -sseof -1 -i "$1" -f null - >/dev/null 2>&1
+}
+# True only when git says the Berteckle path is untracked. A git error counts as tracked.
+nao_rastreado() {
+  git -C "$BERTECKLE" --literal-pathspecs ls-files --error-unmatch -- "$1" >/dev/null 2>&1
+  [ $? = 1 ]
 }
 
 # Replaces a video with a light AV1 copy made on the GPU: 1080p at most, about 0.04 bits per pixel,
@@ -135,6 +147,20 @@ for d in "$HOME/Videos/CacheClip"/*; do
   [ -e "$d" ] && parado "$d" "$LEVE_DIAS" && apagar "$d"
 done
 
+# Resolve renders into ~/Videos, and the agent moves the file it keeps to the video's renders/.
+# An entry goes when its name starts with the number of a published video and it is 2 days quiet.
+say "Renders do Resolve em ~/Videos/berteckle-renders de vídeos publicados, parados há 2 dias:"
+for d in "$HOME/Videos/berteckle-renders"/*; do
+  [ -e "$d" ] || continue
+  [[ $(basename "$d") =~ ^([0-9]{3})- ]] || continue
+  n=${BASH_REMATCH[1]}
+  publicado=0
+  for y in "$BERTECKLE/videos/$n"-*/video.yaml; do
+    grep -qE "^status: *[\"']?published[\"']?[[:space:]]*(#.*)?\$" "$y" 2>/dev/null && publicado=1
+  done
+  [ "$publicado" = 1 ] && parado "$d" 2 && apagar "$d"
+done
+
 say "Clipes e Whisper do canais-dark sem uso há 30 dias:"
 if [ -d "$HOME/.cache/canais-dark" ]; then
   n=$(find "$HOME/.cache/canais-dark/clipes" "$HOME/.cache/canais-dark/whisper" -type f -mtime +30 2>/dev/null | wc -l)
@@ -148,13 +174,25 @@ for d in "$CANAIS"/test/*; do
   [ -e "$d" ] && parado "$d" 30 && apagar "$d"
 done
 
-say "tmp/ de episódios publicados, medidos ou descartados, parados há 2 dias:"
+# The day-7 retention analysis (src/retencao.ts) reads the montage times, so they move to montagem/ before
+# tmp/ goes. A copy that fails keeps tmp/ on the SSD.
+guardar_montagem() {
+  local ep=$1 f rel
+  while IFS= read -r -d '' f; do
+    rel=${f#"$ep/tmp/"}
+    [ "$DRY" = 1 ] && continue
+    mkdir -p "$ep/montagem/${rel%/*}" && cp -p -- "$f" "$ep/montagem/$rel" || return 1
+  done < <(find "$ep/tmp" -mindepth 2 -maxdepth 2 -type f \( -name palavras.json -o -name cta.json -o -name short.json -o -name flagrante.json \) -print0)
+}
+
+say "tmp/ de episódios publicados, medidos ou descartados, parados há 2 dias, com os tempos em montagem/:"
 for ep in "$CANAIS"/episodios/*/*/; do
+  ep=${ep%/}
   [ -d "$ep/tmp" ] || continue
   status=$(grep -m1 '^status:' "$ep/episodio.yaml" 2>/dev/null | awk '{print $2}')
-  case $status in
-    publicado|medido|descartado) parado "$ep/tmp" 2 && apagar "${ep%/}/tmp" ;;
-  esac
+  case $status in publicado|medido|descartado) ;; *) continue ;; esac
+  parado "$ep/tmp" 2 || continue
+  if guardar_montagem "$ep"; then apagar "$ep/tmp"; else avisar "não consegui guardar os tempos de $ep/tmp, ele fica"; fi
 done
 
 # Episode 000 holds a series' shared scenes, such as the Lá em Casa CTA, so it never takes part.
@@ -210,14 +248,71 @@ confere() {
   rclone checksum md5 "$TMPD/confere" "$2/$3" --one-way -q >> "$LOG" 2>&1
 }
 
+# Runs only on Berteckle videos that are not published, because the archive below handles published ones.
+# It touches only files that git ignores and that are 2 days quiet.
+# In renders/ and renders/shorts/, a file named <name>-v<N>[-<tag>].<ext> goes when two newer versions with the
+# same name, tag and extension exist, and both are non-empty and 2 days quiet. A .mov in a renders/shorts/
+# subfolder is an intermediate of a short. It goes when a newer mp4 in renders/shorts/ has its name without -v<N>.
+if [ -d "$BERTECKLE/.git" ]; then
+  say "Berteckle não publicados: versões antigas de render e .mov intermediários de shorts, parados há 2 dias:"
+  # A video takes part only when its video.yaml has a status line that does not mention published, in any case.
+  declare -A rascunho_v=()
+  for y in "$BERTECKLE"/videos/*/video.yaml; do
+    grep -qE '^status:' "$y" 2>/dev/null || continue
+    grep -qiE '^status:.*published' "$y" && continue
+    rascunho_v[${y#"$BERTECKLE"/}]=1
+  done
+  # A path with a tab or a newline could break the tab-separated list, so it never takes part.
+  git -C "$BERTECKLE" ls-files -z --others --ignored --exclude-standard -- videos |
+    while IFS= read -r -d '' p; do
+      [[ $p == *$'\t'* || $p == *$'\n'* ]] && continue
+      [[ $p =~ ^(videos/[^/]+)/ && -n ${rascunho_v[${BASH_REMATCH[1]}/video.yaml]:-} ]] && printf '%s\0' "$p"
+    done > "$TMPD/soltos"
+  while IFS= read -r -d '' p; do
+    [[ $p =~ ^(videos/[^/]+/renders/(shorts/)?[^/]+)-v([0-9]+)(-[^/.]+)?\.(mp4|mov|mkv)$ ]] || continue
+    chave="${BASH_REMATCH[1]}|${BASH_REMATCH[4]}|${BASH_REMATCH[5]}" num=$((10#${BASH_REMATCH[3]}))
+    firme=0
+    parado "$BERTECKLE/$p" 2 && video_ok "$BERTECKLE/$p" && firme=1
+    printf '%s\t%s\t%s\t%s\n' "$chave" "$num" "$firme" "$p"
+  done < "$TMPD/soltos" > "$TMPD/versoes"
+  # For each name, a and b are the newest and second newest version numbers among firm files.
+  awk -F'\t' '{ k[NR] = $1; n[NR] = $2 + 0; p[NR] = $4
+      if ($3 != 1) next
+      if (n[NR] > a[$1] + 0) { b[$1] = a[$1]; a[$1] = n[NR] } else if (n[NR] < a[$1] + 0 && n[NR] > b[$1] + 0) b[$1] = n[NR] }
+    END { for (i = 1; i <= NR; i++) if (n[i] < b[k[i]] + 0) print p[i] }' "$TMPD/versoes" |
+  while IFS= read -r p; do
+    nao_rastreado "$p" || continue
+    [ -f "$BERTECKLE/$p" ] && parado "$BERTECKLE/$p" 2 && apagar "$BERTECKLE/$p"
+  done
+  while IFS= read -r -d '' p; do
+    [[ $p =~ ^(videos/[^/]+/renders/shorts)/[^/]+/.+\.mov$ ]] || continue
+    shorts="$BERTECKLE/${BASH_REMATCH[1]}"
+    f="$BERTECKLE/$p"
+    [ -f "$f" ] && parado "$f" 2 || continue
+    nome=$(basename "$p" .mov)
+    [[ $nome =~ ^(.+)-v[0-9]+(-.*)?$ ]] && nome=${BASH_REMATCH[1]}
+    # A one-word name such as 020 or youtube would match every final, so only s<N> or a dashed name takes part.
+    [[ $nome == *-* || $nome =~ ^s[0-9]+$ ]] || continue
+    # The final must hold the short name as whole dash-separated words, as 011-s1-list-youtube.mp4 holds s1-list.
+    # It must be newer than the .mov, 2 days quiet and pass video_ok, so an export in progress or a broken one
+    # never counts.
+    for m in "$shorts"/*.mp4; do
+      b=$(basename "$m" .mp4)
+      [[ $b == "$nome" || $b == "$nome"-* || $b == *-"$nome" || $b == *-"$nome"-* ]] || continue
+      [ "$m" -nt "$f" ] && parado "$m" 2 && video_ok "$m" || continue
+      nao_rastreado "$p" || break
+      apagar "$f"; break
+    done
+  done < "$TMPD/soltos"
+fi
+
 # A published Berteckle video loses its -master files at once, because the posted mp4 files replace them.
-# After LEVE_DIAS quiet days, derived media goes. Sources and posted videos are copied to the HD and to
-# Google Drive and checked by md5, which writes arquivo.md5 and arquivo.txt in the video folder.
-# CONFERIR_DIAS later, a second check against both copies lets the sources leave the SSD. Posted videos
-# stay on the SSD as light copies. Without a writable HD or a working Drive, the sources stay on the SSD.
+# After BERTECKLE_DIAS quiet days, derived media goes. Sources and posted videos are copied to Google Drive
+# and checked by md5, which writes arquivo.md5 and arquivo.txt in the video folder.
+# CONFERIR_DIAS later, a second check against the Drive copy lets the sources leave the SSD. Posted videos
+# stay on the SSD as light copies. Without a working Drive, the sources stay on the SSD.
 if [ -d "$BERTECKLE/.git" ]; then
   say "Vídeos publicados do Berteckle:"
-  [ "$HD_OK" = 1 ] || say "  HD $HD não está gravável, as fontes ficam no SSD"
   [ "$DRIVE_OK" = 1 ] || say "  Drive $DRIVE não responde, as fontes ficam no SSD"
   esperando=0
   for v in "$BERTECKLE"/videos/*/; do
@@ -225,7 +320,7 @@ if [ -d "$BERTECKLE/.git" ]; then
     grep -qE '^status: *published *(#.*)?$' "$v/video.yaml" 2>/dev/null || continue
     rel=${v#"$BERTECKLE"/}
     quieto=0
-    midia_parada "$v" "$LEVE_DIAS" && quieto=1
+    midia_parada "$v" "$BERTECKLE_DIAS" && quieto=1
     : > "$TMPD/fontes"
     while IFS= read -r -d '' p; do
       [ -L "$BERTECKLE/$p" ] && continue
@@ -240,19 +335,17 @@ if [ -d "$BERTECKLE/.git" ]; then
     estado="$v/arquivo.txt"
     if ! [ -f "$estado" ]; then
       [ "$quieto" = 1 ] && [ -s "$TMPD/fontes" ] || continue
-      say "  $rel: $(wc -l < "$TMPD/fontes") arquivos, $(sed "s|^|$BERTECKLE/|" "$TMPD/fontes" | xargs -r -d '\n' du -b 2>/dev/null | awk '{s += $1} END {printf "%.1f GB", s/1e9}') para o HD e o Drive"
+      say "  $rel: $(wc -l < "$TMPD/fontes") arquivos, $(sed "s|^|$BERTECKLE/|" "$TMPD/fontes" | xargs -r -d '\n' du -b 2>/dev/null | awk '{s += $1} END {printf "%.1f GB", s/1e9}') para o Drive"
       [ "$DRY" = 1 ] && continue
-      [ "$HD_OK" = 1 ] && [ "$DRIVE_OK" = 1 ] || { esperando=$((esperando + 1)); continue; }
+      [ "$DRIVE_OK" = 1 ] || { esperando=$((esperando + 1)); continue; }
       (cd "$BERTECKLE" && rclone md5sum . --files-from-raw "$TMPD/fontes" > "$TMPD/md5") || { avisar "$rel: md5 local falhou"; continue; }
-      rsync -rt --ignore-existing --no-perms --no-owner --no-group --files-from="$TMPD/fontes" "$BERTECKLE/" "$HD/Berteckle/" ||
-        { avisar "$rel: cópia para o HD falhou"; continue; }
       rclone copy "$BERTECKLE" "$DRIVE/Berteckle" --files-from-raw "$TMPD/fontes" --ignore-existing --drive-stop-on-upload-limit -q ||
         { avisar "$rel: envio ao Drive parou, tenta de novo na próxima execução"; continue; }
-      if confere "$TMPD/md5" "$HD/Berteckle" "$rel" && confere "$TMPD/md5" "$DRIVE/Berteckle" "$rel"; then
+      if confere "$TMPD/md5" "$DRIVE/Berteckle" "$rel"; then
         cp "$TMPD/md5" "$v/.arquivo.md5.tmp" && mv -f "$v/.arquivo.md5.tmp" "$v/arquivo.md5" &&
-          printf 'arquivado: %s\nhd: %s/Berteckle\ndrive: %s/Berteckle\n' "$(date +%F)" "$HD" "$DRIVE" > "$estado.tmp" &&
+          printf 'arquivado: %s\ndrive: %s/Berteckle\n' "$(date +%F)" "$DRIVE" > "$estado.tmp" &&
           mv -f "$estado.tmp" "$estado" || { avisar "$rel: não consegui gravar o estado do arquivo"; continue; }
-        say "  $rel: arquivado e conferido no HD e no Drive"
+        say "  $rel: arquivado e conferido no Drive"
       else
         avisar "$rel: a conferência do arquivo falhou, nada saiu do SSD. Detalhes em $LOG"
       fi
@@ -262,10 +355,12 @@ if [ -d "$BERTECKLE/.git" ]; then
       quando=$(sed -n 's/^arquivado: *//p' "$estado")
       [ -n "$quando" ] && date -d "$quando" >/dev/null 2>&1 || { avisar "$rel: $estado não tem uma data de arquivo válida"; continue; }
       [ "$(date -d "$quando + $CONFERIR_DIAS days" +%s)" -le "$(date +%s)" ] || continue
+      # A video that someone opened again after the archive keeps its sources until it is quiet again.
+      [ "$quieto" = 1 ] || continue
       if [ "$DRY" = 1 ]; then say "  $rel: segunda conferência pendente"; continue; fi
-      [ "$HD_OK" = 1 ] && [ "$DRIVE_OK" = 1 ] || { esperando=$((esperando + 1)); continue; }
+      [ "$DRIVE_OK" = 1 ] || { esperando=$((esperando + 1)); continue; }
       say "  $rel: segunda conferência"
-      if confere "$v/arquivo.md5" "$HD/Berteckle" "$rel" && confere "$v/arquivo.md5" "$DRIVE/Berteckle" "$rel"; then
+      if confere "$v/arquivo.md5" "$DRIVE/Berteckle" "$rel"; then
         # Each source is checked against the manifest right before it goes, so a file that changed after
         # the archive stays. A file already gone left on an earlier run, so an interrupted run resumes.
         falta=0
@@ -301,7 +396,7 @@ if [ -d "$BERTECKLE/.git" ]; then
         novos_sem_copia || falta=1
         if [ "$falta" = 0 ]; then
           echo "limpo: $(date +%F)" >> "$estado"
-          say "  $rel: fontes saíram do SSD, ficam no HD e no Drive"
+          say "  $rel: fontes saíram do SSD, ficam no Drive"
         else
           say "  $rel: limpeza incompleta, tenta de novo na próxima execução"
         fi
@@ -310,7 +405,7 @@ if [ -d "$BERTECKLE/.git" ]; then
       fi
     fi
   done
-  [ "$esperando" = 0 ] || avisar "$esperando vídeos do Berteckle esperam arquivo. Destrave o HD $HD e confira o rclone em $DRIVE"
+  [ "$esperando" = 0 ] || avisar "$esperando vídeos do Berteckle esperam arquivo. Confira o rclone em $DRIVE"
 fi
 
 if [ "$DRY" = 0 ]; then
@@ -329,9 +424,5 @@ say "Livre depois: ${depois} GB"
 if [ "$depois" -lt "$LIMITE_GB" ] && command -v notify-send >/dev/null; then
   notify-send -u critical "Disco com ${depois} GB livres" \
     "A limpeza automática não basta. Peça a um agente para revisar jogos, Downloads e masters de vídeo."
-fi
-if [ "$HD_OK" = 1 ] && [ "$(livre_gb "$HD")" -lt "$HD_LIMITE_GB" ] && command -v notify-send >/dev/null; then
-  notify-send -u critical "HD Social Media com $(livre_gb "$HD") GB livres" \
-    "Peça a um agente para limpar a mídia dos vídeos publicados no HD."
 fi
 exit 0
