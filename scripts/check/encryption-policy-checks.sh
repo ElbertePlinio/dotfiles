@@ -1,4 +1,5 @@
-# Encryption policy. age encryption exists here for credentials, nothing else.
+# Encryption policy. age encryption exists here for credentials and private
+# personal data, nothing else.
 #
 # Blanket `chezmoi add --encrypt` over whole directories once left 719 of 1148
 # tracked files as opaque blobs in a public repo while only 6 held secrets. That
@@ -13,6 +14,7 @@
 # Source globs allowed to be encrypted, each with the reason it must stay so.
 ENCRYPTION_ALLOWED_SOURCES=(
   '.secrets.json.age|static API keys shared by readable target templates'
+  'dot_local/share/private_voz/*|private voice samples and profiles for the my-voice skill in a public repo'
 )
 
 # Rendered target basenames that must never be committed in plaintext.
