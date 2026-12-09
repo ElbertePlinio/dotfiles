@@ -1,7 +1,7 @@
 ---
 name: final-reviewer
 description: Final review of routine code PRs.
-model: claude-fable-5-1
+model: fable
 effort: medium
 tools: Read, Grep, Glob
 skills:

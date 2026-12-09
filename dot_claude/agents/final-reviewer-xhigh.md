@@ -1,7 +1,7 @@
 ---
 name: final-reviewer-xhigh
 description: Final review at xhigh effort, used when a workflow such as kickoff explicitly requests it.
-model: claude-fable-5-1
+model: fable
 effort: xhigh
 tools: Read, Grep, Glob
 skills:

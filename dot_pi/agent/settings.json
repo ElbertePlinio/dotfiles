@@ -14,15 +14,17 @@
     "npm:@narumitw/pi-goal"
   ],
   "enabledModels": [
-    "anthropic/claude-fable-5-1",
+    "anthropic/claude-fable-5-2",
     "anthropic/claude-opus-5-5",
     "deepseek-official/deepseek-v4-flash",
     "opencode-go/glm-5.3-flash",
-    "opencode-go/kimi-k3",
+    "opencode-go/kimi-k3.1-pro",
     "openai-codex/gpt-6.1-sol",
     "openai-codex/gpt-6-astra",
     "xai/grok-4.7"
   ],
   "hideThinkingBlock": true,
-  "theme": "pickforge-ember"
+  "theme": "pickforge-ember",
+  "collapseChangelog": true,
+  "quietStartup": true
 }

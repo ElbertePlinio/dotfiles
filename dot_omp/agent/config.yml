@@ -8,10 +8,10 @@ theme:
 setupVersion: 1
 enabledModels:
   - openai-codex/gpt-6-astra
-  - anthropic/claude-fable-5-1
+  - anthropic/claude-fable-5-2
   - anthropic/claude-opus-5-5
-  - xai-oauth/grok-4.6
-  - opencode-go/kimi-k3
+  - xai-oauth/grok-4.7
+  - opencode-go/kimi-k3.1-pro
   - opencode-go/glm-5.3-flash
 modelRoles:
   default: openai-codex/gpt-6-astra:medium

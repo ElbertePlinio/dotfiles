@@ -1,7 +1,7 @@
 ---
 name: final-reviewer-high
 description: Final review of substantive code PRs involving architecture, security, or complex behavior.
-model: claude-fable-5-1
+model: fable
 effort: high
 tools: Read, Grep, Glob
 skills:

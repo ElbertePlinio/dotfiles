@@ -48,9 +48,9 @@ if [[ "$MODE" == live ]]; then
 
   if [[ ! -e "$GROK_CONFIG_LIVE" ]]; then
     err "live Grok config missing: $GROK_CONFIG_LIVE"
-  elif grep -Fxq 'default = "grok-4.6"' "$GROK_CONFIG_LIVE" \
-    && ! grep -Fq 'grok-4.5' "$GROK_CONFIG_LIVE"; then
-    pass 'live Grok config defaults to Grok 4.6'
+  elif grep -Fxq 'default = "grok-4.7"' "$GROK_CONFIG_LIVE" \
+    && ! grep -Eq 'grok-4\.[56]' "$GROK_CONFIG_LIVE"; then
+    pass 'live Grok config defaults to Grok 4.7'
   else
     err 'live Grok config default or effort is stale'
   fi

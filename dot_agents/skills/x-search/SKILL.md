@@ -8,7 +8,7 @@ Use a live native X search tool when available. For one public post's text, try 
 For threads, reactions, Articles, or failed direct retrieval without a native tool, use Grok:
 
 ```sh
-grok --prompt-file <scratchpad>/x-<topic>.md --model grok-4.6 --reasoning-effort <effort> \
+grok --prompt-file <scratchpad>/x-<topic>.md --model grok-4.7 --reasoning-effort <effort> \
   --deny "Write(*)" --deny "Edit(*)" > <scratchpad>/x-<topic>-out.md 2>&1
 ```
 
