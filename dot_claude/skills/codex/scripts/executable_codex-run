@@ -60,16 +60,12 @@ else
 fi
 
 # Resolve the slug in the workdir, where a mise shim may pick a different Codex version.
-# Sol follows the newest version. Astra stays pinned for cost, with a notice when a newer one exists.
+# Sol stays pinned for review noise and Astra for cost, with a notice when a newer one exists.
 latest_model() { (cd "$workdir" && "$HOME/.local/bin/latest-model" "$1"); }
-if [[ "$model" == sol ]]; then
-  slug=$(latest_model sol)
-else
-  slug=gpt-6-astra
-  newest=$(latest_model astra 2>/dev/null || true)
-  [[ -z "$newest" || "$newest" == "$slug" ]] \
-    || echo "codex-run: $newest is newer than the pinned $slug; ask the user before changing the pin" >&2
-fi
+if [[ "$model" == sol ]]; then slug=gpt-6.1-sol; else slug=gpt-6-astra; fi
+newest=$(latest_model "$model" 2>/dev/null || true)
+[[ -z "$newest" || "$newest" == "$slug" ]] \
+  || echo "codex-run: $newest is newer than the pinned $slug; ask the user before changing the pin" >&2
 
 args=(--json -m "$slug" -c "model_reasoning_effort=$effort" -c mcp_servers.pickforge-lanes.enabled=false
   --dangerously-bypass-approvals-and-sandbox -o "$out/last-message.md")
