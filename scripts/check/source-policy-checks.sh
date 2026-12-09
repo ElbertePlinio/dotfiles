@@ -5,16 +5,16 @@ if [[ -f dot_grok/AGENTS.md.tmpl ]]; then
     && err 'Grok adapter links to or reuses Codex' || pass 'Grok adapter not Codex-linked'
 fi
 
-if grep -Fxq '  - xai-oauth/grok-4.6' dot_omp/agent/config.yml \
-  && ! grep -Fq 'grok-4.5' dot_omp/agent/config.yml; then
-  pass 'OMP source selects Grok 4.6 and retires Grok 4.5'
+if grep -Fxq '  - xai-oauth/grok-4.7' dot_omp/agent/config.yml \
+  && ! grep -Eq 'grok-4\.[56]' dot_omp/agent/config.yml; then
+  pass 'OMP source selects Grok 4.7 and retires Grok 4.5 and 4.6'
 else
-  err 'OMP source does not cleanly replace Grok 4.5 with Grok 4.6'
+  err 'OMP source does not cleanly replace older Grok with Grok 4.7'
 fi
 
-if grep -Fxq 'default = "grok-4.6"' dot_grok/config.toml \
-  && ! grep -Fq 'grok-4.5' dot_grok/config.toml; then
-  pass 'Grok source defaults to Grok 4.6'
+if grep -Fxq 'default = "grok-4.7"' dot_grok/config.toml \
+  && ! grep -Eq 'grok-4\.[56]' dot_grok/config.toml; then
+  pass 'Grok source defaults to Grok 4.7'
 else
   err 'Grok source default or effort is stale'
 fi
@@ -69,7 +69,7 @@ if pi_settings="$(chezmoi "${SRC[@]}" cat "$HOME/.pi/agent/settings.json")"; the
       and (.enabledModels | any(. == "openai-codex/gpt-6.1-sol"))
       and (.enabledModels | any(. == "xai/grok-4.7"))
       and (.enabledModels | all(. != "xai/grok-4.5" and . != "xai/grok-4.6"))
-      and (.enabledModels | any(. == "opencode-go/kimi-k3"))
+      and (.enabledModels | any(. == "opencode-go/kimi-k3.1-pro"))
       and (.enabledModels | any(. == "opencode-go/glm-5.3-flash"))
       and (.enabledModels | all(. != "opencode-go/ox-alpha-free"))
       and (.enabledModels | all(. != "ollama/kimi-k3:cloud"))' >/dev/null <<<"$pi_settings" \

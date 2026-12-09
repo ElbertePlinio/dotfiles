@@ -1,9 +1,9 @@
 ---
 name: zen-browser
-description: Use when the user asks you to do something in their own Zen browser, such as a logged-in dashboard, download or form, on their Hyprland desktop.
+description: Use only when the user names their Zen browser or the browser on their PC, such as for a logged-in dashboard, download or form, on their Hyprland desktop. Other browser work uses a Pickforge lab desktop session.
 ---
 
-Drive the user's real, logged-in Zen window on Hyprland. Do not use Playwright, a fresh profile, or Pickforge's desktop lab; those lack the user's sessions. Work only in pages the user named or the task needs.
+Drive the user's real, logged-in Zen window on Hyprland. Use it only when the user names Zen or their PC browser. For other browser work, use a `pickforge-lab` desktop session with plain Chrome on a profile under `~/.pickforge/lab/profiles/`. Do not use Playwright here. Work only in pages the user named or the task needs.
 
 1. Find Zen with `hyprctl clients -j | jq '.[] | select(.class=="zen") | {address, at, size, workspace: .workspace.id}'`.
 2. Focus it: `hyprctl dispatch 'hl.dsp.focus({workspace = N})'`, then `hyprctl dispatch 'hl.dsp.focus({window = "address:0x..."})'`. Older Hyprland uses `hyprctl dispatch workspace N` and `focuswindow address:0x...`.

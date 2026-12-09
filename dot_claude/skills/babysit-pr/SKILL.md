@@ -11,11 +11,11 @@ Checks. Tell real failures apart from infrastructure flakes. Rerun a flaky job o
 
 Reviews. Assess every unresolved thread and every comment since the latest push against the current source, and skip what you already answered. Check every bot finding against the source before you change code. Fix real findings. If the repo has `.macroscope/check-run-agents/*.md`, read those rules before you answer Macroscope. Greptile and Macroscope gate the merge when the repo uses them. CodeRabbit is advisory, so never wait for it or hold a merge for it. Keep the PR at the size the goal needs. Decline unneeded tests, guards for edge cases that do not matter, extra compatibility, and small performance costs, and list them as follow-ups. Prefer the fix that deletes or narrows code.
 
-Replies. Answer review bots on the PR and resolve their threads after the reply posts. Replies to people stay drafts in your report for the user to send. Start every reply with this note, using the verified model name or, without one, the harness name:
+Replies. Answer review bots on the PR and resolve their threads after the reply posts. Replies to people stay drafts in your report for the user to send. Start every reply with this note, in the user's repos and in other projects. Use the short name of the verified model, such as Opus 5.5, or, without one, the harness name:
 
 ```md
 > [!NOTE]
-> 🤖 <model> responding on behalf of <user>
+> 🤖 <model> responding on behalf of Elberte
 
 Reply text starts here.
 ```
