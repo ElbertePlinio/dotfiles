@@ -3,3 +3,13 @@
 #
 
 [[ -f ~/.bashrc ]] && . ~/.bashrc
+
+# ASCII BOAT SHELL INTEGRATION START boat
+if [ -d "$HOME/.ascii/bin" ]; then
+  case ":$PATH:" in
+    *":$HOME/.ascii/bin:"*) ;;
+    *) PATH="$HOME/.ascii/bin:$PATH" ;;
+  esac
+  export PATH
+fi
+# ASCII BOAT SHELL INTEGRATION END boat
