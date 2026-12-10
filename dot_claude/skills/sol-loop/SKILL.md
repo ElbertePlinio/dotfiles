@@ -13,7 +13,7 @@ Route. Send each round to the chosen reviewer. A Fable or Opus reviewer runs as 
 
 Budget. Run three rounds at most. Round one reviews the whole change; later rounds check only changed code and open findings. Allow five rounds only for the risk areas above, while a blocker or should stays open with evidence. Stop early when a round returns only nits. Run one reviewer at a time.
 
-Scope. Run `git status --short` first. Never stash, discard, or include unrelated changes. Fetch, then take the base from `git merge-base HEAD origin/<base>`. The change runs from the base to the working tree and includes untracked files. Use the same diff command in every round. Run the covering checks before round one and put their results in the brief. Do not edit scoped files while a round runs. A timeout, an error, or no reply is not approval.
+Scope. Run `git status --short` first. Never stash, discard, or include unrelated changes. Fetch, then take the base from `git merge-base HEAD origin/<base>`. The change runs from the base to the working tree and includes untracked files. Use the same diff command in every round. Run the covering checks before round one and put their results in the brief. When the repo has a lesson store, run the review-lessons recall step and its check first, and name the lesson files in the brief. Do not edit scoped files while a round runs. A timeout, an error, or no reply is not approval.
 
 Brief. A delegated child has no history, so every brief stands alone:
 
@@ -21,6 +21,7 @@ Brief. A delegated child has no history, so every brief stands alone:
 Review only. Do not edit, commit, push, comment, or start subagents.
 Repo: <path>  Base: <sha>  Intent: <one or two sentences>  Out of scope: <items>
 Checks: <commands and results>
+Lessons: <lesson files from review-lessons route, or none>. Flag code that breaks one.
 Diff: git diff <base> [<sha>] [-- <paths>], plus untracked files from git status --short.
 Read callers and surrounding code. Find bugs, broken callers, and gaps against the intent.
 Ignore style unless it hides a bug. Flag code, tests, or guards the intent does not need.
@@ -38,6 +39,6 @@ Answers. Check every finding and its severity yourself, and judge severity by co
 
 Next round. Start one only while budget remains and a blocker or should is open, or behavior code changed after an approval. Send the round-one brief again with the ledger (fixed, disputed, declined, with evidence), the same base diff, and the change since the last round. Ask the reviewer to check only open ids and changed code, and to mark each old id resolved or still open with a reason.
 
-Stop. Agreement is APPROVE on the current behavior diff, with no open blocker or should and no concern of your own. When an item stays disputed after two replies, or the budget ends, write both sides in two or three lines each. Under full-send or kickoff, settle it yourself when the evidence is clear, and ask the user only when the answer changes the product. The end of the budget is not approval.
+Stop. Agreement is APPROVE on the current behavior diff, with no open blocker or should and no concern of your own. When an item stays disputed after two replies, or the budget ends, write both sides in two or three lines each. Under full-send or kickoff, settle it yourself when the evidence is clear, and ask the user only when the answer changes the product. The end of the budget is not approval. When the loop ends, capture lessons from the ledger with the review-lessons skill.
 
 Do not push during the loop. When you file or update the PR in a project where your global instructions allow model names, add this line to the description with the true verdict: `Reviewed with sol-loop: <N> rounds with <model>. Sol verdict: <approved | not approved, see below>`. Report the rounds, the model, what review changed, the diff size before and after, the fixed and declined findings with reasons, and whether you pushed. In T3 Code, show this report with the report-page skill, with the ledger as one card per finding id.

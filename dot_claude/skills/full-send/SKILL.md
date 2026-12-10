@@ -11,7 +11,7 @@ Grant. A full-send request lets you merge the PR when the merge gate passes, and
 
 Steps.
 
-1. Finish the change with the smallest change that works. Fix the case that happened, not every case that could. On the default branch, branch first in `~/Projects/.worktrees/<repo>/<branch>`.
+1. Finish the change with the smallest change that works. Fix the case that happened, not every case that could. On the default branch, branch first in `~/Projects/.worktrees/<repo>/<branch>`. Load the repo's lessons with the review-lessons recall step before you edit.
 2. Prove it, as the proof paragraph describes.
 3. Review it with the sol-loop skill, or with the council skill when the change carries a risk your global instructions send to council. While a review round runs, run the repo's checks and PickCheck, because they do not edit files.
 4. File the PR with the file-pr skill, after a rebase on the latest default branch.
