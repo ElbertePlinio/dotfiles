@@ -9,7 +9,10 @@ if len(sys.argv) != 3:
 root = Path(sys.argv[1]).resolve()
 manifest_path = Path(sys.argv[2]).resolve()
 manifest = json.loads(manifest_path.read_text())
-supported = {"claude", "codex", "grok", "pi", "omp"}
+all_harnesses = set(manifest.get("harnesses", {}).keys())
+harness_scoped_skills = {
+    "kickoff-codex": {"codex"},
+}
 canonical_root = root / manifest["canonical_source"]
 policy = (root / ".chezmoitemplates/agents-shared.md").read_text()
 canonical_names = set()
@@ -26,13 +29,21 @@ required = (policy_tokens - non_skill_hyphen_tokens) | protected_portable_skills
 for name in sorted(required):
     if name not in canonical_names:
         raise SystemExit(f"required portable skill {name} has no canonical source")
+
+for name in sorted(canonical_names):
+    expected = harness_scoped_skills.get(name, all_harnesses)
     targets = set(manifest.get("skills", {}).get(name, []))
-    if targets != supported:
-        raise SystemExit(f"required portable skill {name} must target all supported harnesses; got {sorted(targets)}")
+    if targets != expected:
+        missing = sorted(expected - targets)
+        extra = sorted(targets - expected)
+        raise SystemExit(
+            f"portable skill {name} targets mismatch (missing={missing}, extra={extra}); "
+            "run scripts/sync-skill-links.py"
+        )
 
 seen = {}
 source_roots = {canonical_root}
-for pattern in ("dot_*/skills", "dot_*/*/skills"):
+for pattern in ("dot_*/skills", "dot_*/*/skills", "private_dot_*/skills", "private_dot_*/*/skills"):
     source_roots.update(path for path in root.glob(pattern) if path.is_dir())
 for source_root in source_roots:
     if not source_root.exists():

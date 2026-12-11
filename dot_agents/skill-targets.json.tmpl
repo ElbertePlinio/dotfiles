@@ -5,12 +5,15 @@
   deployed registry from those links for agent-doctor and the checks.
 */ -}}
 {{- $harnesses := dict
+  "antigravity" (dict "skills_root" "~/.gemini/config/skills" "source_root" "dot_gemini/config/skills" "discovery" "symlink" "relative_prefix" "../../../.agents/skills")
   "claude" (dict "skills_root" "~/.claude/skills" "source_root" "dot_claude/skills" "discovery" "symlink" "relative_prefix" "../../.agents/skills")
   "codex" (dict "skills_root" "~/.agents/skills" "source_root" "dot_agents/skills" "discovery" "canonical" "relative_prefix" nil)
+  "copilot" (dict "skills_root" "~/.copilot/skills" "source_root" "private_dot_copilot/skills" "discovery" "symlink" "relative_prefix" "../../.agents/skills")
+  "cursor" (dict "skills_root" "~/.cursor/skills" "source_root" "dot_cursor/skills" "discovery" "symlink" "relative_prefix" "../../.agents/skills")
   "grok" (dict "skills_root" "~/.grok/skills" "source_root" "dot_grok/skills" "discovery" "symlink" "relative_prefix" "../../.agents/skills")
-  "pi" (dict "skills_root" "~/.pi/agent/skills" "source_root" "dot_pi/agent/skills" "discovery" "symlink" "relative_prefix" "../../../.agents/skills")
-  "omp" (dict "skills_root" "~/.omp/agent/skills" "source_root" "dot_omp/agent/skills" "discovery" "symlink" "relative_prefix" "../../../.agents/skills")
   "hermes" (dict "skills_root" "~/.hermes/skills" "source_root" "dot_hermes/skills" "discovery" "symlink" "relative_prefix" "../../.agents/skills")
+  "omp" (dict "skills_root" "~/.omp/agent/skills" "source_root" "dot_omp/agent/skills" "discovery" "symlink" "relative_prefix" "../../../.agents/skills")
+  "pi" (dict "skills_root" "~/.pi/agent/skills" "source_root" "dot_pi/agent/skills" "discovery" "symlink" "relative_prefix" "../../../.agents/skills")
 -}}
 {{- $skills := dict -}}
 {{- range $skill_file := glob (joinPath .chezmoi.sourceDir "dot_agents/skills/*/SKILL.md") -}}
