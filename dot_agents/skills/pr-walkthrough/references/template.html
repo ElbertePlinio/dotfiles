@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<!-- Guided PR review template. Replace every {{...}}. data-root is the PR worktree path (with a trailing slash) that the
+     "copy zed" buttons prepend to each excerpt's path. Keep dark mode. Each <section> with a .mark button counts toward progress.
+     Code excerpts go in <script type="text/x-go" data-loc="path:line"> blocks (raw text, no escaping); the page highlights them.
+     Copy .need cards (classes: need, need w = gap, need m = minor/nit) and stop sections as needed. -->
+<html lang="{{LANG}}" data-root="{{WORKTREE}}/">
+<head>
+<meta charset="utf-8">
+<title>{{TITLE}}</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+:root{color-scheme:dark;--bg:#111214;--card:#1a1b1e;--soft:#202125;--ink:#e6e4df;--mute:#9a9893;--line:#2e3035;--accent:#7aa2ff;--ok:#4cc38a;--warn:#f0a43a;--bad:#ff6b5e;--code:#151619;--locbar:#24262b;--kw:#c792ea;--str:#a5d6a7;--com:#7c7f87;--fn:#82aaff;--accent-s:#1d2740;--warn-s:#2e2416;--ok-s:#16291f;--bad-s:#33191a}
+*{box-sizing:border-box}
+body{margin:0;font:15px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif;color:var(--ink);background:var(--bg)}
+.wrap{display:grid;grid-template-columns:240px 1fr;max-width:1240px;margin:0 auto}
+nav{position:sticky;top:0;align-self:start;overflow:auto;padding:22px 14px;border-right:1px solid var(--line)}
+nav a{display:flex;gap:8px;align-items:center;color:var(--ink);text-decoration:none;padding:5px 8px;border-radius:6px;font-size:13.5px}
+nav a:hover{background:var(--soft)}
+nav a .dot{width:9px;height:9px;border-radius:50%;border:1.5px solid var(--mute);flex:none}
+nav a.done .dot{background:var(--ok);border-color:var(--ok)}
+nav .grp{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--mute);margin:16px 8px 4px}
+.bar{height:6px;background:var(--line);border-radius:3px;margin:6px 8px 2px;overflow:hidden}
+.bar i{display:block;height:100%;background:var(--ok);width:0;transition:width .3s}
+.prog{font-size:12px;color:var(--mute);margin:0 8px}
+main{padding:28px 36px 120px;min-width:0}
+h1{font-size:24px;margin:0 0 6px}
+h2{font-size:19px;margin:0 0 4px}
+h3{font-size:14px;margin:18px 0 6px;color:var(--mute);text-transform:uppercase;letter-spacing:.05em}
+.lead{color:var(--mute);margin:0 0 20px;max-width:760px}
+section{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:22px 24px;margin:0 0 18px;scroll-margin-top:16px}
+section p{max-width:780px}
+.tag{display:inline-block;font-size:11.5px;padding:1px 8px;border-radius:10px;margin-right:6px;font-weight:600}
+.t-dec{background:var(--accent-s);color:var(--accent)}.t-warn{background:var(--warn-s);color:var(--warn)}.t-ok{background:var(--ok-s);color:var(--ok)}.t-bad{background:var(--bad-s);color:var(--bad)}.t-mute{background:var(--soft);color:var(--mute)}
+.need{border-left:3px solid var(--accent);padding:10px 14px;margin:10px 0;background:var(--accent-s);border-radius:0 8px 8px 0}
+.need.w{border-color:var(--warn);background:var(--warn-s)}.need.m{border-color:var(--line);background:var(--soft)}
+.need b{display:block;margin-bottom:2px}
+.code{position:relative;margin:10px 0}
+.code .loc{display:flex;justify-content:space-between;font:12px ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--mute);background:var(--locbar);padding:5px 10px;border-radius:8px 8px 0 0}
+.code .loc button{font:inherit;border:0;background:none;color:var(--accent);cursor:pointer;padding:0}
+pre{margin:0;background:var(--code);padding:12px 14px;border-radius:0 0 8px 8px;overflow:auto;font:12.8px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace}
+pre.solo{border-radius:8px}
+.k{color:var(--kw);font-weight:600}.s{color:var(--str)}.c{color:var(--com);font-style:italic}.f{color:var(--fn)}
+.go{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:10px;margin:8px 0}
+.go div{border:1px solid var(--line);border-radius:8px;padding:10px 12px;background:var(--soft);font-size:14px}
+.go div b{display:block;font-family:ui-monospace,monospace;font-size:12.5px;color:var(--kw);margin-bottom:3px}
+details{border:1px solid var(--line);border-radius:8px;margin:8px 0;background:var(--soft)}
+details summary{cursor:pointer;padding:8px 12px;font-weight:600;font-size:14px}
+details > div{padding:0 14px 12px}
+details.q summary::before{content:var(--ql,"Question  ");color:var(--accent);font-weight:700}
+details.x summary::before{content:var(--xl,"Experiment  ");color:var(--warn);font-weight:700}
+.out{background:#0b0c0d;color:#d8d6d0;border:1px solid var(--line);border-radius:8px;padding:10px 12px;font:12.3px/1.45 ui-monospace,monospace;white-space:pre-wrap;margin:6px 0}
+.out .fail{color:#ff8a7a}.out .pass{color:#7fd6a0}
+.cmd{display:flex;gap:8px;align-items:center;background:var(--code);border-radius:8px;padding:7px 10px;font:12.5px ui-monospace,monospace;margin:6px 0;overflow:auto}
+.cmd span{flex:1;white-space:pre}
+.cmd button,.mark{font:12px system-ui;color:var(--ink);border:1px solid var(--line);background:var(--soft);border-radius:6px;padding:3px 9px;cursor:pointer}
+.mark{float:right;margin-top:-2px}
+.mark.on{background:var(--ok);color:#0b0c0d;border-color:var(--ok)}
+code{font:12.8px ui-monospace,monospace;background:var(--code);padding:1px 5px;border-radius:4px}
+table{border-collapse:collapse;width:100%;font-size:14px;margin:8px 0}
+td,th{border-bottom:1px solid var(--line);padding:7px 8px;text-align:left;vertical-align:top}
+th{font-size:12px;color:var(--mute);text-transform:uppercase;letter-spacing:.04em}
+.flow{display:grid;grid-template-columns:1fr 28px 1.15fr 28px 1fr 28px 1fr;align-items:stretch;gap:0;margin:14px 0 6px}
+.box{border:1.5px solid var(--line);border-radius:10px;padding:10px 12px;background:var(--soft);font-size:13px}
+.box b{display:block;font-size:13.5px;margin-bottom:4px}
+.box code{font-size:11.5px}
+.arr{display:flex;align-items:center;justify-content:center;color:var(--mute);font-size:20px}
+.gates{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:10px 0}
+.gates div{border-radius:8px;padding:10px 12px;font-size:13.5px;background:var(--bad-s);border:1px solid #4a2426}
+.gates div:nth-child(2){background:var(--warn-s);border-color:#4a3a20}.gates div:nth-child(3){background:var(--ok-s);border-color:#21402f}
+.sm{font-size:13px;color:var(--mute)}
+.thumbs{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px}
+.thumbs a{display:block;border:1px solid var(--line);border-radius:6px;overflow:hidden;font-size:11.5px;color:var(--mute);text-decoration:none;background:var(--soft)}
+.thumbs img{width:100%;height:90px;object-fit:cover;display:block}
+.thumbs a span{display:block;padding:3px 6px}
+.sm-state{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin:8px 0;font:12.5px ui-monospace,monospace}
+.sm-state span{border:1.5px solid var(--line);border-radius:14px;padding:3px 10px;background:var(--soft)}
+.sm-state i{color:var(--mute);font-style:normal}
+html.embed body{background:transparent}html.embed section{background:var(--card)}html.embed main{padding:0}html.embed section{color:var(--ink)}
+@media (max-width:900px){.wrap{grid-template-columns:1fr}nav{display:none}main{padding:16px}.flow{grid-template-columns:1fr}.arr{transform:rotate(90deg)}.gates{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<div class="wrap">
+<nav id="nav">
+  <div class="grp">Progress</div>
+  <div class="bar"><i id="bar"></i></div>
+  <div class="prog" id="prog"></div>
+  <div class="grp">Start</div>
+  <a href="#map" data-s="map"><span class="dot"></span>{{MAP_LABEL}}</a>
+  <a href="#decide" data-s="decide"><span class="dot"></span>{{DECIDE_LABEL}}</a>
+  <a href="#lab" data-s="lab"><span class="dot"></span>{{LAB_LABEL}}</a>
+  <div class="grp">Tour</div>
+  <a href="#p1" data-s="p1"><span class="dot"></span>1. {{STOP_TITLE}}</a>
+  <div class="grp">End</div>
+  <a href="#evid" data-s="evid"><span class="dot"></span>{{EVIDENCE_LABEL}}</a>
+  <a href="#glossary" data-s="glossary"><span class="dot"></span>{{GLOSSARY_LABEL}}</a>
+</nav>
+<main>
+<h1>{{TITLE}}</h1>
+<p class="lead">{{BRANCH, HEAD, SIZE, HOW TO READ THE PAGE}}</p>
+
+<section id="map">
+<button class="mark" data-m="map"></button>
+<h2>{{MAP_LABEL}}</h2>
+<p>{{WHAT THE PR DOES, IN PLAIN WORDS}}</p>
+<div class="flow">
+  <div class="box"><b>{{SOURCE}}</b>{{...}}</div><div class="arr">→</div>
+  <div class="box"><b>{{TRANSPORT}}</b>{{...}}</div><div class="arr">→</div>
+  <div class="box"><b>{{CORE}}</b>{{...}}</div><div class="arr">→</div>
+  <div class="box"><b>{{OUTPUT}}</b>{{...}}</div>
+</div>
+<p>{{THE INVARIANT THAT GUIDES THE CODE}}</p>
+<div class="gates"><div><b>{{BEFORE}}</b><br>{{...}}</div><div><b>{{DURING}}</b><br>{{...}}</div><div><b>{{AFTER}}</b><br>{{...}}</div></div>
+</section>
+
+<section id="decide">
+<button class="mark" data-m="decide"></button>
+<h2>{{DECIDE_LABEL}}</h2>
+<div class="need w"><b><span class="tag t-warn">{{Gap}}</span>{{FINDING}}</b>{{EVIDENCE, IMPACT, RECOMMENDATION}}</div>
+<div class="need"><b><span class="tag t-dec">{{Design}}</span>{{CHOICE TO OWN}}</b>{{TRADE-OFF, RECOMMENDATION}}</div>
+<div class="need m"><b><span class="tag t-mute">Nit</span>{{NIT}}</b>{{...}}</div>
+</section>
+
+<section id="lab">
+<button class="mark" data-m="lab"></button>
+<h2>{{LAB_LABEL}}</h2>
+<p>{{LAB PATH, WHAT IS ALREADY APPLIED THERE}}</p>
+<div class="cmd"><span>cd {{LAB_PATH}}</span><button>Copy</button></div>
+<div class="cmd"><span>git checkout -- .   # {{undo everything}}</span><button>Copy</button></div>
+<p class="sm">{{REMOVAL COMMAND}}</p>
+</section>
+
+<section id="p1">
+<button class="mark" data-m="p1"></button>
+<h2>1. {{STOP_TITLE}}</h2>
+<p>{{WHAT THIS PART DOES AND WHY IT IS HERE}}</p>
+<script type="text/x-go" data-loc="{{path/to/file.go:LINE}}">{{EXCERPT COPIED FROM THE FILE}}</script>
+<h3>{{LANGUAGE}} here</h3>
+<div class="go"><div><b>{{concept}}</b>{{EXPLANATION TIED TO THE EXCERPT}}</div></div>
+<details class="q"><summary>{{REVIEWER QUESTION}}</summary><div>{{YOUR ANSWER, FROM THE CODE}}</div></details>
+<details class="x"><summary>{{BREAK IT: WHAT}}</summary><div>
+<div class="cmd"><span>{{MUTATION && FOCUSED TEST COMMAND}}</span><button>Copy</button></div>
+<div class="out"><span class="fail">{{REAL FAILING OUTPUT}}</span></div></div></details>
+</section>
+
+<section id="evid">
+<button class="mark" data-m="evid"></button>
+<h2>{{EVIDENCE_LABEL}}</h2>
+<table><tr><th>File</th><th>What a reader sees</th><th>What it proves</th></tr><tr><td>{{...}}</td><td>{{...}}</td><td>{{...}}</td></tr></table>
+<div class="thumbs" id="thumbs" data-images=""></div><!-- data-images: comma-separated relative image paths -->
+</section>
+
+<section id="glossary">
+<button class="mark" data-m="glossary"></button>
+<h2>{{GLOSSARY_LABEL}}</h2>
+<table><tr><td><b>{{TERM}}</b></td><td>{{MEANING}}</td></tr></table>
+<p>{{NEXT STEPS FOR LEARNING}}</p>
+</section>
+</main>
+</div>
+<script>
+if(window.top!==window)document.documentElement.classList.add("embed");
+if(document.documentElement.lang.startsWith("pt")){const r=document.documentElement.style;r.setProperty("--ql",'"Pergunta  "');r.setProperty("--xl",'"Experimento  "')}
+const KW=/\b(func|return|if|else|for|range|switch|case|default|type|struct|interface|var|const|package|import|go|defer|select|chan|map|nil|true|false|continue|break|any|string|bool|int|float64|error)\b/;
+function hl(src){
+  const esc=s=>s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+  let out='',i=0;
+  const re=/(\/\/[^\n]*|\/\*[\s\S]*?\*\/)|("(?:[^"\\\n]|\\.)*"|`[^`]*`)|\b([A-Za-z_]\w*)(?=\()|\b([A-Za-z_]\w*)\b/g;
+  let m,last=0;
+  while((m=re.exec(src))){
+    out+=esc(src.slice(last,m.index));
+    if(m[1])out+='<span class="c">'+esc(m[1])+'</span>';
+    else if(m[2])out+='<span class="s">'+esc(m[2])+'</span>';
+    else if(m[3])out+=KW.test(m[3])&&m[3].match(KW)[0]===m[3]?'<span class="k">'+m[3]+'</span>':'<span class="f">'+m[3]+'</span>';
+    else{const w=m[4];out+=(KW.test(w)&&w.match(KW)[0]===w)?'<span class="k">'+w+'</span>':w}
+    last=re.lastIndex;
+  }
+  return out+esc(src.slice(last));
+}
+const ROOT=document.documentElement.dataset.root||'';
+function copy(t,btn){
+  const done=()=>{const o=btn.textContent;btn.textContent='✓';setTimeout(()=>btn.textContent=o,1200)};
+  if(navigator.clipboard)navigator.clipboard.writeText(t).then(done,()=>fallback(t,done));else fallback(t,done);
+}
+function fallback(t,done){const a=document.createElement('textarea');a.value=t;document.body.appendChild(a);a.select();try{document.execCommand('copy');done()}catch(e){prompt('',t)}a.remove()}
+document.querySelectorAll('script[type="text/x-go"]').forEach(s=>{
+  const loc=s.dataset.loc, w=document.createElement('div');w.className='code';
+  const file=loc.split(' ')[0];
+  const zed='zed '+ROOT+file;
+  const lab=!!s.dataset.lab;
+  w.innerHTML='<div class="loc"><span>'+loc+'</span>'+(lab?'':'<button title="'+zed+'">zed '+file.split('/').pop()+'</button>')+'</div><pre><code>'+hl(s.textContent.replace(/^\n/,''))+'</code></pre>';
+  const b=w.querySelector('button');if(b)b.onclick=()=>copy(zed,b);
+  s.replaceWith(w);
+});
+document.querySelectorAll('.cmd').forEach(c=>{const b=c.querySelector('button');b.onclick=()=>copy(c.querySelector('span').textContent.replace(/\s+#.*$/,''),b)});
+const NAV=document.getElementById('nav');const fit=()=>{if(window.top===window)NAV.style.maxHeight=innerHeight+'px'};fit();addEventListener('resize',fit);
+const KEY='walkthrough:'+location.pathname;
+const st=JSON.parse(localStorage.getItem(KEY)||'{}');
+const marks=[...document.querySelectorAll('.mark')];
+function paint(){
+  let n=0;marks.forEach(b=>{const on=!!st[b.dataset.m];b.classList.toggle('on',on);b.textContent=on?(document.documentElement.lang.startsWith('pt')?'Revisado ✓':'Reviewed ✓'):(document.documentElement.lang.startsWith('pt')?'Marcar revisado':'Mark reviewed');if(on)n++;
+    const a=document.querySelector('nav a[data-s="'+b.dataset.m+'"]');if(a)a.classList.toggle('done',on)});
+  document.getElementById('bar').style.width=(100*n/marks.length)+'%';
+  document.getElementById('prog').textContent=n+' / '+marks.length;
+}
+marks.forEach(b=>b.onclick=()=>{st[b.dataset.m]=!st[b.dataset.m];localStorage.setItem(KEY,JSON.stringify(st));paint()});
+paint();
+const th=document.getElementById('thumbs');
+if(th)th.innerHTML=(th.dataset.images||'').split(',').filter(Boolean).map(n=>'<a href="'+n+'" target="_blank"><img src="'+n+'" alt="'+n+'" loading="lazy"><span>'+n.split('/').pop()+'</span></a>').join('');
+</script>
+</body>
+</html>
