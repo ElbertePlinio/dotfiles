@@ -9,6 +9,8 @@ export VISUAL=nvim
 export PI_CODEX_WEB_SEARCH_MODEL=gpt-6.3-astra
 export PLANNOTATOR_PORT=19432
 
+# Keep the first occurrence when nested shells load the same paths.
+typeset -U PATH path
 export PATH="$HOME/fvm/bin:$PATH"
 export PATH="$HOME/ProgramsDev/flutter/bin:$PATH"
 export PATH="$HOME/.cargo/bin:$PATH"

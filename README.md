@@ -8,7 +8,7 @@ On a fresh machine:
 
 ```bash
 # 1. Install bootstrap dependencies
-sudo pacman -S chezmoi age git github-cli
+sudo pacman -S chezmoi age git github-cli python jq
 
 # 2. Restore your chezmoi age identity (see "Secrets" section)
 #    Store it off-machine; you need it before `chezmoi apply`.
@@ -26,12 +26,12 @@ chezmoi init git@github.com:ElbertePlinio/dotfiles.git
 # 5. Review source templates and target status. Diffs can expose keys.
 chezmoi status
 
-# 6. Apply. The apply guard lists each existing file that chezmoi would
-#    replace. Merge it with `chezmoi merge <path>`, or take the source
-#    version with `chezmoi apply --force <path>`. Then apply again.
+# 6. Check each path flagged by the guard. Back up local changes first.
+#    Move data out of retired directories before retrying a full apply.
+#    A scoped apply skips the guard and can delete retired paths.
 chezmoi apply
 
-# 7. Start a new shell, then validate managed agent configuration
+# 7. The live hook check needs Grok CLI. Source checks also need Bun.
 exec zsh
 agent-config-sync check-live
 ```
