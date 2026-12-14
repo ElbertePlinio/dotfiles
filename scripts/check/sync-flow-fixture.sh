@@ -173,9 +173,17 @@ check_apply_guard() {
     fi
   done
   printf '%s\n' '.other-dir/*' >"$home/.config/chezmoi/ignore.local"
+  if ! fixture_env "$home" "${cz[@]}" apply --force --no-tty >"$log" 2>&1 \
+    && grep -Fq "refusing to remove a populated" "$log" \
+    && grep -Fxq tool "$home/.retired-dir/sub/kept.json"; then
+    pass 'apply guard protects populated retirements even without a matching ignore'
+  else
+    err 'apply guard failed to protect a populated directory'
+  fi
+  mv "$home/.retired-dir/sub" "$home/.saved-sub"
   if fixture_env "$home" "${cz[@]}" apply --force --no-tty >"$log" 2>&1 \
     && [[ ! -e "$home/.retired-dir" ]]; then
-    pass 'apply guard lets a removal proceed when no locally ignored path is below it'
+    pass 'apply guard allows removal of an empty directory'
   else
     err "apply guard blocked an unrelated removal: $(tr '\n' ' ' <"$log")"
   fi
@@ -234,7 +242,15 @@ EOF
   printf '%s\n' desktop >"$src/dot_desktop-probe"
   printf '%s\n' .retired-probe >"$src/.chezmoiremove"
   mkdir -p "$home/.retired-probe"
-  printf '%s\n' retired >"$home/.retired-probe/sentinel"
+  local extra
+  for extra in --dry-run pi; do
+    run_cli apply "$extra"
+    if [[ "$status" -ne 0 && ! -s "$log" && ! -e "$home/.agent-probe" && -d "$home/.retired-probe" ]]; then
+      pass "apply rejects $extra before running checks or changing targets"
+    else
+      err "apply ignored $extra"
+    fi
+  done
 
   run_cli apply
   if [[ "$status" -eq 0 && "$(tr '\n' ' ' <"$log")" == 'source script live ' ]] \

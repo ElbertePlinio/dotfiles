@@ -87,6 +87,7 @@ edited=()
 unowned=()
 replaced=()
 removed=()
+populated=()
 while IFS= read -r line; do
   [[ -n "$line" ]] || continue
   before="${line:0:1}"
@@ -96,6 +97,13 @@ while IFS= read -r line; do
   # Removals come from .chezmoiremove and are meant to delete, but a removed
   # directory takes everything below it, including locally ignored paths.
   if [[ "$planned" == D ]]; then
+    # A retired directory can acquire new, unmanaged files after installation.
+    # Only let empty directories and links through. Fail closed on read errors.
+    if [[ -d "$path" && ! -L "$path" ]]; then
+      if ! entry="$(find "$path" -mindepth 1 -maxdepth 1 -print -quit)" || [[ -n "$entry" ]]; then
+        populated+=("$path")
+      fi
+    fi
     load_kept
     while IFS= read -r rel; do
       if [[ -n "$rel" && ( "$dest/$rel" == "$path" || "$dest/$rel" == "$path"/* ) ]]; then
@@ -125,7 +133,7 @@ while IFS= read -r line; do
 done <<<"$status"
 
 [[ "${#edited[@]}" -eq 0 && "${#unowned[@]}" -eq 0 && "${#replaced[@]}" -eq 0 \
-  && "${#removed[@]}" -eq 0 ]] && exit 0
+  && "${#removed[@]}" -eq 0 && "${#populated[@]}" -eq 0 ]] && exit 0
 
 {
   echo "apply-guard: this full apply would overwrite content chezmoi did not write."
@@ -141,9 +149,14 @@ done <<<"$status"
   for path in ${removed[@]+"${removed[@]}"}; do
     echo "  removal would delete a path in $local_ignore: $path"
   done
+  for path in ${populated[@]+"${populated[@]}"}; do
+    echo "  refusing to remove a populated or unreadable directory: $path"
+  done
+  if [[ "${#populated[@]}" -gt 0 || "${#removed[@]}" -gt 0 ]]; then
+    echo "Review the retirement list and preserve these paths before retrying."
+    exit 1
+  fi
   echo "Review each path. Merge it with \`chezmoi merge <path>\`, or take the"
   echo "source version with \`chezmoi apply --force <path>\`. Then apply again."
-  [[ "${#removed[@]}" -eq 0 ]] \
-    || echo "For a removal, move the ignored path out of it or drop its pattern."
 } >&2
 exit 1

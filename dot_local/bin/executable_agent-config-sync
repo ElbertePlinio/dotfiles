@@ -18,7 +18,8 @@ EOF
   exit 1
 }
 
-[[ $# -ge 1 ]] || usage
+# Only doctor accepts subcommand options. Fail before resolving any target.
+[[ $# -eq 1 || "${1:-}" == doctor ]] || usage
 
 resolve_source() {
   if [[ -n "${CHEZMOI_SOURCE_DIR:-}" && -d "${CHEZMOI_SOURCE_DIR}" ]]; then
