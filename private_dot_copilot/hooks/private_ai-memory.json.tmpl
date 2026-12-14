@@ -1,9 +1,9 @@
 {{- $tools := includeTemplate "agent-tools.json" . | fromJson -}}
 {{- $services := includeTemplate "agent-services.json" . | fromJson -}}
-{{- if $tools.aiMemory -}}
 {
   "version": 1,
   "hooks": {
+    {{- if $tools.aiMemory }}
     "SessionStart": [
       {
         "type": "command",
@@ -64,8 +64,6 @@
         "command": "\"{{ $tools.aiMemory }}\" --data-dir \"$HOME/.local/share/ai-memory\" hook --event subagent-stop --agent copilot-cli --server-url {{ $services.memory | trimSuffix "/mcp" }}"
       }
     ]
+    {{- end }}
   }
 }
-{{- else -}}
-{}
-{{- end }}

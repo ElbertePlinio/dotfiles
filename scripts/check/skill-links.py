@@ -12,8 +12,11 @@ def problem(link, expected, canonical):
         return "wrong target"
     if not (link / "SKILL.md").is_file():
         return "broken"
-    if not (link / "SKILL.md").samefile(canonical / "SKILL.md"):
-        return "different canonical file"
+    try:
+        if not (link / "SKILL.md").samefile(canonical / "SKILL.md"):
+            return "different canonical file"
+    except OSError:
+        return "cannot verify canonical file"
     return None
 
 

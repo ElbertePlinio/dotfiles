@@ -77,9 +77,15 @@ def has_capture(value):
 def capture_state(path):
     if not path:
         return "?"
-    if path.endswith(".ts"):
-        return "set" if "ai-memory" in read(path) else "absent"
-    data = config(path)
+    try:
+        raw = Path(path).expanduser().read_text()
+        if path.endswith(".ts"):
+            return "set" if "ai-memory" in raw else "absent"
+        data = json.loads(raw)
+    except FileNotFoundError:
+        return "absent"
+    except (OSError, ValueError):
+        return "?"
     if not isinstance(data, dict):
         return "?"
     hooks = data.get("hooks", data.get("ai-memory", {}))
