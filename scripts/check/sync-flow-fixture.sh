@@ -346,6 +346,7 @@ check_ignored_retirements() {
 check_directory_retirement() {
   printf '%s\n' '.other-dir/*' >"$home/.config/chezmoi/ignore.local"
   if ! fixture_env "$home" "${cz[@]}" apply --force --no-tty >"$log" 2>&1 \
+    && ! grep -Fq 'apply --force' "$log" \
     && grep -Fq "refusing to remove a populated" "$log" \
     && grep -Fxq tool "$home/.retired-dir/sub/kept.json"; then
     pass 'apply guard protects populated retirements even without a matching ignore'

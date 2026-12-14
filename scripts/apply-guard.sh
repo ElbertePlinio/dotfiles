@@ -157,7 +157,8 @@ done <<<"$status"
     echo "Move retired data outside the target and verify the copy before retrying."
     echo "For paths still in use, remove their retirement rule instead."
   fi
-  echo "Review each path. Merge it with \`chezmoi merge <path>\`, or take the"
-  echo "source version with \`chezmoi apply --force <path>\`. Then apply again."
+  if [[ "${#edited[@]}" -gt 0 ]]; then
+    echo "Review edited files with chezmoi merge before retrying."
+  fi
 } >&2
 exit 1
