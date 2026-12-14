@@ -31,7 +31,7 @@
       "type": "stdio",
       "command": "python3",
       "args": [
-        "{{ $services.vault }}"
+        {{ $services.vault | toJson }}
       ],
       "directTools": true
     },

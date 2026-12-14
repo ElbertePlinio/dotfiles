@@ -1,0 +1,10 @@
+{{- $services := includeTemplate "agent-services.json" . | fromJson -}}
+{
+  "mcpServers": {
+    "ai-memory": {
+      "type": "http",
+      "url": "{{ $services.memory }}",
+      "tools": ["memory_query", "memory_read_page", "memory_briefing", "memory_recent"]
+    }
+  }
+}

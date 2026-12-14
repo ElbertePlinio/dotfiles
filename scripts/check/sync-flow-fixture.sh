@@ -420,3 +420,34 @@ check_local_claude_environment() {
   fi
   cp "$TMP/claude-base.json" "$settings"
 }
+
+check_coowned_instructions() {
+  local src="$TMP/coowned-source" home="$TMP/coowned-home" log="$TMP/coowned.log"
+  local -a cz=(chezmoi --source "$src" --destination "$home" apply --force --no-tty)
+  new_fixture_source "$src"
+  mkdir -p "$src/dot_gemini" "$src/.chezmoitemplates" "$home/.gemini"
+  cp "$ROOT/dot_gemini/modify_GEMINI.md.tmpl" "$src/dot_gemini/"
+  local policy="$src/.chezmoitemplates/agents-native.md" target="$home/.gemini/GEMINI.md"
+  printf 'local instructions\r\n' >"$target"
+  echo 'original policy' >"$policy"
+  if ! fixture_env "$home" "${cz[@]}" >"$log" 2>&1; then
+    err 'guard blocked additive Gemini policy installation'
+    return
+  fi
+  echo 'external edit' >>"$target"
+  echo 'updated policy' >"$policy"
+  if fixture_env "$home" "${cz[@]}" >"$log" 2>&1 \
+    && grep -Fxq $'local instructions\r' "$target" && grep -Fxq 'external edit' "$target" \
+    && grep -Fxq 'updated policy' "$target"; then
+    pass 'Gemini policy updates preserve external content'
+  else
+    err 'guarded Gemini policy failed to preserve external content'
+  fi
+  sed 's/updated policy/user edit/' "$target" >"$TMP/edited-block"
+  cp "$TMP/edited-block" "$target"
+  if ! fixture_env "$home" "${cz[@]}" >"$log" 2>&1 && cmp -s "$TMP/edited-block" "$target"; then
+    pass 'local edits inside managed instructions stop apply'
+  else
+    err 'managed block edit was not protected'
+  fi
+}

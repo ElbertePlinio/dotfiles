@@ -1,15 +1,30 @@
 #!/usr/bin/env python3
-"""Preserve other tools' instructions around our managed policy."""
+"""Update a checksummed block and preserve external bytes, including CRLF."""
+from hashlib import sha256
 import sys
 
-start = "<!-- agent-config-sync:begin -->"
-end = "<!-- agent-config-sync:end -->"
+start = b"<!-- agent-config-sync:begin -->"
+end = b"<!-- agent-config-sync:end -->"
 body = {{ includeTemplate "agents-native.md" . | toJson }}
-old = sys.stdin.read()
-block = f"{start}\n{body.rstrip()}\n{end}"
+policy = body.rstrip().encode() + b"\n"
+old = sys.stdin.buffer.read()
+
+
+def signed(content):
+    return b"<!-- sha256:" + sha256(content).hexdigest().encode() + b" -->\n" + content
+
+
+block = start + b"\n" + signed(policy) + end
 if start not in old and end not in old:
-    sys.stdout.write(old + ("\n\n" if old else "") + block + "\n")
+    prefix = old + (b"\n" if old and not old.endswith(b"\n") else b"")
+    result = prefix + block + b"\n"
 elif old.count(start) == old.count(end) == 1 and old.index(start) < old.index(end):
-    sys.stdout.write(old.split(start)[0] + block + old.split(end)[1])
+    prefix, rest = old.split(start)
+    previous, suffix = rest.split(end)
+    content = previous.split(b"\n", 2)[-1]
+    if previous != b"\n" + signed(content):
+        sys.exit("GEMINI.md managed instructions changed locally. Preserve them before applying.")
+    result = prefix + block + suffix
 else:
     sys.exit("GEMINI.md has ambiguous policy markers")
+sys.stdout.buffer.write(result)

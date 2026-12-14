@@ -1,0 +1,50 @@
+{{- $tools := includeTemplate "agent-tools.json" . | fromJson -}}
+{{- $services := includeTemplate "agent-services.json" . | fromJson -}}
+{{- if $tools.aiMemory -}}
+{
+  "ai-memory": {
+    "PreToolUse": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"{{ $tools.aiMemory }}\" --data-dir \"$HOME/.local/share/ai-memory\" hook --event pre-tool-use --agent antigravity-cli --server-url {{ $services.memory | trimSuffix "/mcp" }}"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"{{ $tools.aiMemory }}\" --data-dir \"$HOME/.local/share/ai-memory\" hook --event post-tool-use --agent antigravity-cli --server-url {{ $services.memory | trimSuffix "/mcp" }}"
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "\"{{ $tools.aiMemory }}\" --data-dir \"$HOME/.local/share/ai-memory\" hook --event session-start --agent antigravity-cli --server-url {{ $services.memory | trimSuffix "/mcp" }}"
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "\"{{ $tools.aiMemory }}\" --data-dir \"$HOME/.local/share/ai-memory\" hook --event pre-invocation --agent antigravity-cli --server-url {{ $services.memory | trimSuffix "/mcp" }}"
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "\"{{ $tools.aiMemory }}\" --data-dir \"$HOME/.local/share/ai-memory\" hook --event stop --agent antigravity-cli --server-url {{ $services.memory | trimSuffix "/mcp" }}"
+      }
+    ]
+  }
+}
+{{- else -}}
+{}
+{{- end }}

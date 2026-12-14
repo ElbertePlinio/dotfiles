@@ -14,8 +14,7 @@ HARNESS=(
 # Size ratchet: the shared policy shrank deliberately (2026-07); the budget stops
 # it regrowing. Raise only with an explicit decision, never to make a check pass.
 # 2026-12: raised from 11150 by decision, for the report-page rule.
-# 2026-12: raised from 11570 by decision, for the GPU-first rule.
-SHARED_MAX_BYTES=11900
+SHARED_MAX_BYTES=9200
 
 ADAPTER_BUDGETS=(
   'dot_claude/CLAUDE.md.tmpl|3800'
@@ -120,6 +119,7 @@ check_retired_target_removals
 check_active_retired_references
 check_retired_reference_scanner_regressions
 check_apply_guard
+check_coowned_instructions
 check_sync_command_flow
 check_pickforge_lanes_deployment
 if python3 "$ROOT/scripts/test-lanes-hooks-config.py" >"$TMP/lanes-hooks-config.log" 2>&1; then

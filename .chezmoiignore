@@ -2,6 +2,7 @@
 README.md
 LICENSE
 AGENTS.md
+.ai-memory.toml
 docs
 scripts
 

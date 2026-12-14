@@ -31,8 +31,8 @@ def config(path):
         return None
 
 
-def service(servers, names):
-    matches = [servers[k] for k in names if k in servers]
+def service(servers, names, disabled):
+    matches = [servers[k] for k in names if k in servers and k not in disabled]
     active = [m for m in matches if isinstance(m, dict) and m.get("enabled", True) and not m.get("disabled")]
     if len(active) > 1:
         return "duplicate"
@@ -56,11 +56,34 @@ def connections(mcp):
     if isinstance(data, dict):
         servers = data.get("mcp_servers", data.get("mcpServers", data.get("mcp")))
         if isinstance(servers, dict):
-            cols = [service(servers, names) for names in SERVICES]
+            disabled = data.get("disabledServers") or []
+            cols = [service(servers, names, disabled) for names in SERVICES]
         enabled = data.get("plugins", data.get("enabledPlugins"))
         if isinstance(enabled, dict):
             plugins = str(len(enabled))
     return cols, plugins
+
+
+def has_capture(value):
+    if isinstance(value, list):
+        return any(map(has_capture, value))
+    if not isinstance(value, dict):
+        return False
+    if "ai-memory" in str(value.get("command", "")):
+        return True
+    return any(map(has_capture, value.values()))
+
+
+def capture_state(path):
+    if not path:
+        return "?"
+    if path.endswith(".ts"):
+        return "set" if "ai-memory" in read(path) else "absent"
+    data = config(path)
+    if not isinstance(data, dict):
+        return "?"
+    hooks = data.get("hooks", data.get("ai-memory", {}))
+    return "set" if has_capture(hooks) else "absent"
 
 
 def inspect(client, files, manifest):
@@ -68,7 +91,7 @@ def inspect(client, files, manifest):
     policy = {0: "missing", 1: "set"}.get(read(rules).count(RULE), "duplicate") if rules else "?"
     count = skills(client, manifest)
     cols, plugins = connections(mcp)
-    capture = ("set" if "ai-memory" in read(hook) else "absent") if hook else "?"
+    capture = capture_state(hook)
     return [client, policy, count, *cols, capture, plugins]
 
 

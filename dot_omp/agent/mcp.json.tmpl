@@ -4,7 +4,7 @@
   "mcpServers": {
     "agentmemory-vault": {
       "command": "python3",
-      "args": ["{{ $services.vault }}"]
+      "args": [{{ $services.vault | toJson }}]
     },
     "codegraph": {
       "command": "codegraph",

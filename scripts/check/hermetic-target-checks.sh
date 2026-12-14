@@ -1,5 +1,6 @@
 TARGETS=(
   "$DEST/.config/opencode/AGENTS.md"
+  "$DEST/.gemini/config/hooks.json" "$DEST/.copilot/hooks/ai-memory.json" "$DEST/.copilot/mcp-config.json"
   "$DEST/.copilot/copilot-instructions.md" "$DEST/.gemini/GEMINI.md"
   "$DEST/.zshrc" "$DEST/.bashrc"
   "$DEST/.claude/CLAUDE.md"
@@ -54,7 +55,7 @@ mkdir -p "$DEST/.grok" "$DEST/.codex" \
   "$DEST/.pi/agent/skills" "$DEST/.omp/agent/skills" \
   "$DEST/.pi/agent/extensions" "$DEST/.omp/agent/extensions" \
   "$DEST/.agents/skills"
-mkdir -p "$DEST/.gemini" "$DEST/.config/opencode" "$DEST/.copilot"
+mkdir -p "$DEST/.gemini/config" "$DEST/.config/opencode" "$DEST/.copilot/hooks"
 printf '%s\n' 'existing local instructions' >"$DEST/.gemini/GEMINI.md"
 ln -s ../.codex/AGENTS.md "$DEST/.grok/AGENTS.md"
 

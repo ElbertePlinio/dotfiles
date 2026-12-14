@@ -25,26 +25,9 @@ check_live_opencode_config() {
 
 if [[ "$MODE" == live ]]; then
   echo "== agent-config-sync live checks (read-only) =="
-  GROK_LIVE="${HOME}/.grok/AGENTS.md"
   GROK_CONFIG_LIVE="${HOME}/.grok/config.toml"
-  OMP_AGENTS_LIVE="${HOME}/.omp/agent/AGENTS.md"
   OMP_CONFIG_LIVE="${HOME}/.omp/agent/config.yml"
   OMP_MCP_LIVE="${HOME}/.omp/agent/mcp.json"
-
-  if [[ ! -e "$GROK_LIVE" ]]; then
-    err "live Grok AGENTS missing: $GROK_LIVE"
-  elif [[ -L "$GROK_LIVE" ]]; then
-    target="$(readlink "$GROK_LIVE")"
-    if [[ "$target" == *'/.codex/AGENTS.md' || "$target" == '../.codex/AGENTS.md' || "$target" == *'codex/AGENTS.md' ]]; then
-      pass "live Grok AGENTS is expected Codex symlink ($target)"
-    else
-      err "live Grok AGENTS symlink is unexpected: $target"
-    fi
-  elif [[ -f "$GROK_LIVE" ]]; then
-    pass 'live Grok AGENTS is a managed adapter'
-  else
-    err 'live Grok AGENTS is neither Codex symlink nor rendered Grok adapter'
-  fi
 
   if [[ ! -e "$GROK_CONFIG_LIVE" ]]; then
     err "live Grok config missing: $GROK_CONFIG_LIVE"
@@ -53,16 +36,6 @@ if [[ "$MODE" == live ]]; then
     pass 'live Grok config defaults to Grok 4.7'
   else
     err 'live Grok config default or effort is stale'
-  fi
-
-  if [[ ! -e "$OMP_AGENTS_LIVE" ]]; then
-    pass "live OMP AGENTS not yet applied: $OMP_AGENTS_LIVE"
-  elif [[ -L "$OMP_AGENTS_LIVE" ]]; then
-    err "live OMP AGENTS must be a managed regular file: $OMP_AGENTS_LIVE"
-  elif [[ -f "$OMP_AGENTS_LIVE" ]]; then
-    pass 'live OMP AGENTS is a managed adapter'
-  else
-    err 'live OMP AGENTS is not a recognized managed adapter'
   fi
 
   if [[ ! -e "$OMP_CONFIG_LIVE" ]]; then

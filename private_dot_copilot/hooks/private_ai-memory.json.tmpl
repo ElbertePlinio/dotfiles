@@ -1,0 +1,71 @@
+{{- $tools := includeTemplate "agent-tools.json" . | fromJson -}}
+{{- $services := includeTemplate "agent-services.json" . | fromJson -}}
+{{- if $tools.aiMemory -}}
+{
+  "version": 1,
+  "hooks": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "\"{{ $tools.aiMemory }}\" --data-dir \"$HOME/.local/share/ai-memory\" hook --event session-start --agent copilot-cli --server-url {{ $services.memory | trimSuffix "/mcp" }}"
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "type": "command",
+        "command": "\"{{ $tools.aiMemory }}\" --data-dir \"$HOME/.local/share/ai-memory\" hook --event user-prompt-submit --agent copilot-cli --server-url {{ $services.memory | trimSuffix "/mcp" }}"
+      }
+    ],
+    "PreToolUse": [
+      {
+        "type": "command",
+        "command": "\"{{ $tools.aiMemory }}\" --data-dir \"$HOME/.local/share/ai-memory\" hook --event pre-tool-use --agent copilot-cli --server-url {{ $services.memory | trimSuffix "/mcp" }}"
+      }
+    ],
+    "PostToolUse": [
+      {
+        "type": "command",
+        "command": "\"{{ $tools.aiMemory }}\" --data-dir \"$HOME/.local/share/ai-memory\" hook --event post-tool-use --agent copilot-cli --server-url {{ $services.memory | trimSuffix "/mcp" }}"
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "type": "command",
+        "command": "\"{{ $tools.aiMemory }}\" --data-dir \"$HOME/.local/share/ai-memory\" hook --event post-tool-use --agent copilot-cli --server-url {{ $services.memory | trimSuffix "/mcp" }}"
+      }
+    ],
+    "PreCompact": [
+      {
+        "type": "command",
+        "command": "\"{{ $tools.aiMemory }}\" --data-dir \"$HOME/.local/share/ai-memory\" hook --event pre-compact --agent copilot-cli --server-url {{ $services.memory | trimSuffix "/mcp" }}"
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "\"{{ $tools.aiMemory }}\" --data-dir \"$HOME/.local/share/ai-memory\" hook --event stop --agent copilot-cli --server-url {{ $services.memory | trimSuffix "/mcp" }}"
+      }
+    ],
+    "SessionEnd": [
+      {
+        "type": "command",
+        "command": "\"{{ $tools.aiMemory }}\" --data-dir \"$HOME/.local/share/ai-memory\" hook --event session-end --agent copilot-cli --server-url {{ $services.memory | trimSuffix "/mcp" }}"
+      }
+    ],
+    "SubagentStart": [
+      {
+        "type": "command",
+        "command": "\"{{ $tools.aiMemory }}\" --data-dir \"$HOME/.local/share/ai-memory\" hook --event subagent-start --agent copilot-cli --server-url {{ $services.memory | trimSuffix "/mcp" }}"
+      }
+    ],
+    "SubagentStop": [
+      {
+        "type": "command",
+        "command": "\"{{ $tools.aiMemory }}\" --data-dir \"$HOME/.local/share/ai-memory\" hook --event subagent-stop --agent copilot-cli --server-url {{ $services.memory | trimSuffix "/mcp" }}"
+      }
+    ]
+  }
+}
+{{- else -}}
+{}
+{{- end }}

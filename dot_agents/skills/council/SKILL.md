@@ -7,7 +7,7 @@ metadata:
 
 Use independent reviewers for sensitive work, explicit council requests or hard-to-reverse design decisions. A request for a design assessment does not authorize edits. Follow applicable repository limits.
 
-Members. Identify authors before dispatch. Coordination alone is not authorship. Exclude all authors and their families, including Astra with Sol, Fable with Opus and Neon with Argon. For mixed authorship, split only independently verifiable changes. Record each exclusion. Never fill an excluded seat with a relative.
+Members. Plan one author family per sensitive scope before delegation. Identify actual authors before review. Coordination alone is not authorship. Exclude all authors and their families, including Astra with Sol, Fable with Opus and Neon with Argon. For mixed authorship, split only independently verifiable changes. Record each exclusion. Never fill an excluded seat with a relative.
 
 Run eligible seats independently in parallel at high effort. GPT-6.3 Astra checks architecture and invariants. Fable 5.2 checks intent and consequences. Gemini 4 Neon checks regression scenarios and performance. Assign every required angle to an eligible reviewer. A sensitive change needs two independent families. If coverage is missing, report it and withhold approval. Explicit reviewer requests take precedence within independence limits. Never silently substitute a requested reviewer. When allowed, use Opus for unavailable Fable or Argon for unavailable Neon. Recheck family eligibility, tool access and included allowance. Never use paid overflow.
 
