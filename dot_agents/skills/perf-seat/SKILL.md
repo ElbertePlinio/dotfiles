@@ -4,7 +4,7 @@ description: Use for performance work in any project, such as speed, optimizatio
 ---
 Gemini 4 Neon owns performance work. If Neon already measures and implements the change, skip a duplicate advisory run. Otherwise use one independent assessment. Reuse measurements for an unchanged revision.
 
-Route. In T3 Code, start it with `delegate_task`: provider `antigravity`, model `gemini-4-neon`, `thought_level` `high` in `target.options`, role `research`, mode `async`. Start it as soon as the slow path is named, and keep your own work going. Outside T3 Code, run it through the Antigravity CLI from the repo root: `agy --model gemini-4-neon --effort high --mode plan -p="<brief>"`.
+Route. In T3 Code, start it with `delegate_task`: provider `antigravity`, model `gemini-4-neon`, `thought_level` `high` in `target.options`, role `research`, mode `async`. Start it as soon as the slow path is named, and keep your own work going. Outside T3 Code, run it through the Antigravity CLI from the repo root: `agy --model gemini-4-neon-high --mode plan -p="<brief>"`.
 
 Brief. Give the slow command or path, how to run it, the current measured time, and what must not change. Ask for the cause with evidence, ideas ranked by measured gain, an exact patch, and the risks. In read-only mode, the lead runs any experiments that need writes. It never edits the repo.
 

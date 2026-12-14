@@ -13,7 +13,6 @@ HARNESS=(
 )
 # Size ratchet: the shared policy shrank deliberately (2026-07); the budget stops
 # it regrowing. Raise only with an explicit decision, never to make a check pass.
-# 2026-12: raised from 11150 by decision, for the report-page rule.
 SHARED_MAX_BYTES=9200
 
 ADAPTER_BUDGETS=(
@@ -164,6 +163,8 @@ fi
 for routing_rule in \
   'Consider the whole eligible pool, not just the parent provider.' \
   'Prefer GPT-6.3 Astra as coordinator when choosing a lead.' \
+  'Use T3 Code first for delegation.' \
+  'Never route Neon through Pi.' \
   'Keep sessions focused, below 272K, with Fast off.' \
   'Treat the catalog'\''s Budget pressure score as a practical API or subscription resource prior' \
   'Reserve Fable 5.2 for consequential ambiguity, intent, creative direction and nuanced review.' \
