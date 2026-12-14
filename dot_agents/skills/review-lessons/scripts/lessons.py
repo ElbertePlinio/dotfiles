@@ -541,7 +541,7 @@ def read_reply(row: tuple, attr: "Attribution", own_project: bool, series: dict)
 
 
 def session_reviews(root: Path, since: str | None) -> list[dict]:
-    """Read in-session review rounds (sol-loop, Neon, Fable) from the ai-memory store, read-only."""
+    """Read in-session review rounds (review-loop, Neon, Fable) from the ai-memory store, read-only."""
     db, projects = open_memory()
     host, owner, name = remote_info(root)
     identity = f"{host}/{owner}/{name}".lower() if host else ""

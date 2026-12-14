@@ -106,10 +106,10 @@ check_agent_hook_policy() {
   fi
 
   check_opencode_hook_policy "$ROOT/dot_config/opencode/private_opencode.jsonc" 'OpenCode config'
-  if [[ "$(cd "$ROOT/dot_config/opencode" && find . -mindepth 1)" == ./private_opencode.jsonc ]]; then
-    pass 'OpenCode source manages only its global config file'
+  if [[ "$(cd "$ROOT/dot_config/opencode" && find . -mindepth 1 | LC_ALL=C sort)" == $'./AGENTS.md.tmpl\n./private_opencode.jsonc' ]]; then
+    pass 'OpenCode source manages only its global config and instructions'
   else
-    err 'OpenCode source manages more than its global config file'
+    err 'OpenCode source manages unexpected files'
   fi
 
   if grep -Eq "$AGENT_HOOK_FORBIDDEN_PATTERN" "$ROOT/dot_config/git/hooks/executable_hook-dispatch"; then

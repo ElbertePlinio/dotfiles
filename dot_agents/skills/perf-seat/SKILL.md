@@ -2,9 +2,9 @@
 name: perf-seat
 description: Use for performance work in any project, such as speed, optimization, caching, load time, memory, or a slow command, build, page, or query.
 ---
-Gemini 4 Neon gives a parallel advisory read on performance work. In a blind test on 11 Dec 2026, the user picked its diagnosis and patch over Opus 5.5.
+Gemini 4 Neon owns performance work. If Neon already measures and implements the change, skip a duplicate advisory run. Otherwise use one independent assessment. Reuse measurements for an unchanged revision.
 
-Route. In T3 Code, start it with `delegate_task`: provider `antigravity`, model `gemini-4-neon`, `thought_level` `high` in `target.options`, role `research`, mode `async`. Start it as soon as the slow path is named, and keep your own work going. Outside T3 Code, run it through the Antigravity CLI from the repo root: `agy --model gemini-4-neon --effort high -p="<brief>"`.
+Route. In T3 Code, start it with `delegate_task`: provider `antigravity`, model `gemini-4-neon`, `thought_level` `high` in `target.options`, role `research`, mode `async`. Start it as soon as the slow path is named, and keep your own work going. Outside T3 Code, run it through the Antigravity CLI from the repo root: `agy --model gemini-4-neon --effort high --mode plan -p="<brief>"`.
 
 Brief. Give the slow command or path, how to run it, the current measured time, and what must not change. Ask for the cause with evidence, ideas ranked by measured gain, an exact patch, and the risks. It may copy files to /tmp and try changes there. It never edits the repo.
 

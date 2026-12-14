@@ -9,7 +9,7 @@ set -euo pipefail
 family=${1:-}
 case "$family" in
   sol) fallback=gpt-6.1-sol ;;
-  astra) fallback=gpt-6-astra ;;
+  astra) fallback=gpt-6.3-astra ;;
   *) echo "usage: latest-model sol|astra" >&2; exit 64 ;;
 esac
 

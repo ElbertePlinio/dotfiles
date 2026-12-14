@@ -11,9 +11,12 @@ def render(path):
     return subprocess.check_output(["chezmoi", "--source", str(ROOT), "execute-template", "--file", str(ROOT / path)])
 
 hashes = json.loads((ROOT / "scripts/check/hermes-policy-render-hashes.json").read_text())
+routing = (ROOT / ".chezmoitemplates/agents-routing.md").read_bytes()
 for path, expected in hashes.items():
+    assert render(path).count(routing) == 1, path
     assert hashlib.sha256(render(path)).hexdigest() == expected, path + " changed semantics/bytes"
 policy = render("dot_agents/hermes-system-prompt.md.tmpl").decode()
+assert policy.count(routing.decode()) == 1
 for part in ("prefix", "suffix"):
     text = (ROOT / (".chezmoitemplates/agents-shared-neutral-" + part + ".md")).read_text()
     assert policy.count(text) == 1
@@ -29,4 +32,4 @@ if len(sys.argv) > 1:
     assert resolve_ephemeral_system_prompt(cfg) == policy.strip()
     cfg["display"]["personality"] = "concise"
     assert resolve_ephemeral_system_prompt(cfg) != policy.strip(), "personality must be checked before activation"
-print("PASS: five existing harnesses match approved render hashes; Hermes neutral-only; supported prompt resolver" if len(sys.argv) > 1 else "PASS: five existing harnesses match approved render hashes; Hermes neutral-only")
+print("PASS: five existing harnesses match approved render hashes; Hermes shared routing; supported prompt resolver" if len(sys.argv) > 1 else "PASS: five existing harnesses match approved render hashes; Hermes shared routing")

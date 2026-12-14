@@ -15,7 +15,7 @@
   "mcp": {},
   "lanes": {
     "pi": [
-      "openai-codex/gpt-6-astra",
+      "openai-codex/gpt-6.3-astra",
       "openai-codex/gpt-6.1-sol"
     ],
     "claude-code": [

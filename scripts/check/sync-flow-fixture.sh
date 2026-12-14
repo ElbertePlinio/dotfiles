@@ -292,6 +292,9 @@ EOF
 check_primary_global_live_regressions() {
   local target log log_name
   local -a drift_targets=(
+    "$DEST/.agents/skills/council/SKILL.md"
+    "$DEST/.codex/AGENTS.md"
+    "$DEST/.pi/agent/AGENTS.md"
     "$DEST/.claude/CLAUDE.md"
     "$DEST/.claude/settings.json"
     "$DEST/.zshrc"
@@ -304,6 +307,8 @@ check_primary_global_live_regressions() {
     err 'temporary primary global live baseline was rejected'
     return
   fi
+
+  check_local_claude_environment "$DEST" "$DEST/.claude/settings.json"
 
   for target in "${drift_targets[@]}"; do
     printf '\nmanaged-live-drift\n' >>"$target"
@@ -398,4 +403,20 @@ check_apply_failures() {
     err "apply overwrote a live edit or misreported it (status $status)"
   fi
   printf '%s\n' agent-2 >"$home/.agent-probe"
+}
+
+check_local_claude_environment() {
+  local root="$1" settings="$2"
+  cp "$settings" "$TMP/claude-base.json"
+  jq '.env = {"ANTHROPIC_BASE_URL": "http://localhost.invalid"}' "$TMP/claude-base.json" >"$settings"
+  local_claude_environment "$root" "$settings" || err 'local Claude override was not recognized'
+  jq '.env = {"OTHER": "example"}' "$TMP/claude-base.json" >"$settings"
+  if local_claude_environment "$root" "$settings"; then
+    err 'unrecognized Claude environment was accepted'
+  fi
+  jq '.theme = "other" | .env = {"ANTHROPIC_BASE_URL": "http://localhost.invalid"}' "$TMP/claude-base.json" >"$settings"
+  if local_claude_environment "$root" "$settings"; then
+    err 'local Claude override concealed an unrelated edit'
+  fi
+  cp "$TMP/claude-base.json" "$settings"
 }

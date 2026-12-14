@@ -1,0 +1,15 @@
+#!/usr/bin/env python3
+"""Preserve other tools' instructions around our managed policy."""
+import sys
+
+start = "<!-- agent-config-sync:begin -->"
+end = "<!-- agent-config-sync:end -->"
+body = {{ includeTemplate "agents-native.md" . | toJson }}
+old = sys.stdin.read()
+block = f"{start}\n{body.rstrip()}\n{end}"
+if start not in old and end not in old:
+    sys.stdout.write(old + ("\n\n" if old else "") + block + "\n")
+elif old.count(start) == old.count(end) == 1 and old.index(start) < old.index(end):
+    sys.stdout.write(old.split(start)[0] + block + old.split(end)[1])
+else:
+    sys.exit("GEMINI.md has ambiguous policy markers")
