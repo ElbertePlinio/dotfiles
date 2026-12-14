@@ -93,6 +93,17 @@ agent-config-sync sync        # fast-forward dotfiles and AgentMemory, then run 
 
 Every full apply runs `scripts/apply-guard.sh` first, through `run_before_00-apply-guard.sh`. That covers `chezmoi apply`, `chezmoi update`, and `agent-config-sync apply`. The guard stops the apply when a target holds a live edit made since the last apply, a file that existed before chezmoi managed it, or a live directory that a file or link would replace. A scoped `chezmoi apply <path>` runs no scripts, so it skips the guard. Use it to resolve a path that the guard reported. Do not give a full apply `--keep-going`, or an `--include` or `--exclude` that leaves out scripts: the first ignores the guard's failure, and the others skip the guard. Do not sync credentials, sessions, histories, caches, or other machine-owned runtime state.
 
+Only `doctor` accepts extra arguments. For a preview use `chezmoi status`.
+Full apply refuses populated retirement directories, even when previously managed.
+Move the data outside the target and verify it before retrying.
+For active profiles, remove the retirement rule instead.
+
+The cleanup timer preserves project media by default.
+After verifying a backup restore, preview one run with `liberar-espaco --dry-run --limpar-midia`.
+Use `--limpar-midia` for one run or create `limpar-midia` under
+`${XDG_STATE_HOME:-$HOME/.local/state}/liberar-espaco` to opt into scheduled cleanup.
+The `preservar-midia` marker there always wins.
+
 ### Agent doctor
 
 Each computer declares only the harnesses, Pi providers, MCP servers, and

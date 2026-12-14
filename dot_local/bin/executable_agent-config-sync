@@ -12,7 +12,8 @@ Usage: agent-config-sync <check|check-live|apply|sync|doctor>
   doctor      Diagnose required local agent harness configuration
 
 Every full apply runs scripts/apply-guard.sh first. It stops the apply when a
-target holds content that chezmoi did not write. Sync exit code: 76 dotfiles
+target holds local edits or a retired directory still contains data.
+Only doctor accepts extra arguments. Sync exit code: 76 dotfiles
 source is not clean on main or could not be fast-forwarded.
 EOF
   exit 1

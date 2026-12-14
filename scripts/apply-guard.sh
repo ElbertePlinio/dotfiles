@@ -4,7 +4,8 @@
 # last: a live edit made since the last apply, a file that existed before
 # chezmoi managed it, or a live directory that a file or link would replace.
 # chezmoi replaces the last two kinds without asking, and all kinds under
-# --force. A scoped `chezmoi apply <path>` runs no scripts, so it skips this
+# --force. Retired directories must be empty, even if previously managed.
+# A scoped `chezmoi apply <path>` runs no scripts, so it skips this
 # guard on purpose. An --include or --exclude that leaves out scripts also
 # skips it, and --keep-going ignores its failure, so a full apply must not use
 # them.
@@ -153,8 +154,8 @@ done <<<"$status"
     echo "  refusing to remove a populated or unreadable directory: $path"
   done
   if [[ "${#populated[@]}" -gt 0 || "${#removed[@]}" -gt 0 ]]; then
-    echo "Review the retirement list and preserve these paths before retrying."
-    exit 1
+    echo "Move retired data outside the target and verify the copy before retrying."
+    echo "For paths still in use, remove their retirement rule instead."
   fi
   echo "Review each path. Merge it with \`chezmoi merge <path>\`, or take the"
   echo "source version with \`chezmoi apply --force <path>\`. Then apply again."

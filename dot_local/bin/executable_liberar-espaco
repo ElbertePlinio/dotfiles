@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Frees disk space by removing caches and work files that tools rebuild on demand.
 # Keep media by default. Use --limpar-midia only after verifying a backup restore.
-# Published Berteckle videos lose their masters at once. After 2 quiet days, their sources go to Google Drive.
-# Unpublished Berteckle videos keep only their two newest render versions and drop shorts .mov files that a final replaced.
+# With cleanup enabled, published videos lose masters and their sources go to Drive after two quiet days.
+# For scheduled cleanup, create the limpar-midia marker in the local state directory.
 # Usage: liberar-espaco [--dry-run] [--quiet] [--limpar-midia]
 set -uo pipefail
 
@@ -148,7 +148,7 @@ for d in "$HOME/Videos/CacheClip"/*; do
   [ -e "$d" ] && parado "$d" "$LEVE_DIAS" && apagar "$d"
 done
 
-if [ "$MEDIA" = 0 ] || [ -f "$LOG_DIR/preservar-midia" ]; then
+if [ -f "$LOG_DIR/preservar-midia" ] || { [ "$MEDIA" = 0 ] && [ ! -f "$LOG_DIR/limpar-midia" ]; }; then
   say "Projetos, originais e renders preservados."
 else
 drive_ok && DRIVE_OK=1
