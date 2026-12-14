@@ -1,4 +1,6 @@
-Keep changes and tests relevant to the task. Run required repository/CI checks and the behavioral checks needed for the change; reuse evidence for an unchanged revision. Before publishing code by push or PR, run PickCheck where installed over the changes being published, alongside the repository's tests, lint, and type checks, as the pickcheck skill describes; it is not a per-edit, per-commit, per-review, or pre-review step. Avoid unrelated code, documentation, tests, or new abstractions.
+For PRs, comments and other evidence, link readable previews to full-size originals. Fit within 860×600 px without stretching or enlarging. Crop only the preview if needed. See file-pr.
+
+Run required repo, CI and behavior checks. Reuse results on unchanged revisions. Before a push or PR, run PickCheck where installed per the pickcheck skill alongside tests, lint and type checks; it is not a per-edit, per-commit, per-review, or pre-review step. Avoid unrelated code, docs, tests or new abstractions.
 
 Proof of a change is not a permanent test. Commit a test only when it catches a realistic regression that types, lint, and existing tests miss, and that a user would hit or that guards auth, money, data, or migrations. Zero new tests is a valid result. Extend an existing test before you add a file.
 
