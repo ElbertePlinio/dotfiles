@@ -23,17 +23,17 @@
     "openai-codex": {
       "models": [
         {
-          "id": "gpt-6-astra",
-          "name": "GPT-6 Astra",
+          "id": "gpt-6.3-astra",
+          "name": "GPT-6.3 Astra",
           "reasoning": true,
           "input": ["text", "image"],
           "contextWindow": 272000,
           "maxTokens": 128000,
           "cost": {
-            "input": 10,
-            "output": 50,
-            "cacheRead": 1,
-            "cacheWrite": 12.5,
+            "input": 8,
+            "output": 40,
+            "cacheRead": 0.8,
+            "cacheWrite": 0,
             "tiers": [
               {
                 "inputTokensAbove": 272000,

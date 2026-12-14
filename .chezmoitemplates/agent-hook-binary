@@ -1,0 +1,2 @@
+{{- /* Escape the executable inside shell double quotes before JSON encoding. */ -}}
+{{- . | replace "\\" "\\\\" | replace "\"" "\\\"" | replace "$" "\\$" | replace "`" "\\`" -}}

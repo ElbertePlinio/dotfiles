@@ -11,10 +11,19 @@ for arg in "$@"; do
     --check-live-migration) MODE=live ;;
   esac
 done
+required=(chezmoi python3 jq)
 if [[ "$MODE" == default ]]; then
   export AGENT_CONFIG_SYNC_SOURCE_CHECK=1
+  required+=(git bun rg zsh)
+else
+  required+=(grok)
 fi
-
+for tool in "${required[@]}"; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    printf 'agent-config-sync: %s checks require %s on PATH\n' "$MODE" "$tool" >&2
+    exit 1
+  fi
+done
 
 python3 "$ROOT/scripts/check-hermes-policy.py"
 

@@ -3,22 +3,25 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF' >&2
-Usage: agent-config-sync <check|check-live|apply|sync|doctor>
+Usage: agent-config-sync <check|check-live|apply|sync|doctor|parity>
 
   check       Validate the dotfiles source
   check-live  Read-only checks of live agent configuration
   apply       Source check, full guarded chezmoi apply, then live check
   sync        Fast-forward dotfiles and AgentMemory, then run apply
+  parity      Report configured capabilities without reading credentials into output
   doctor      Diagnose required local agent harness configuration
 
 Every full apply runs scripts/apply-guard.sh first. It stops the apply when a
-target holds content that chezmoi did not write. Sync exit code: 76 dotfiles
+target holds local edits or a retired directory still contains data.
+Only doctor accepts extra arguments. Sync exit code: 76 dotfiles
 source is not clean on main or could not be fast-forwarded.
 EOF
   exit 1
 }
 
-[[ $# -ge 1 ]] || usage
+# Only doctor accepts subcommand options. Fail before resolving any target.
+[[ $# -eq 1 || "${1:-}" == doctor ]] || usage
 
 resolve_source() {
   if [[ -n "${CHEZMOI_SOURCE_DIR:-}" && -d "${CHEZMOI_SOURCE_DIR}" ]]; then
@@ -166,6 +169,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     check-live) cmd_check_live ;;
     apply) cmd_apply ;;
     sync) cmd_sync ;;
+    parity) python3 "$SOURCE/scripts/check/parity.py" "$SOURCE" ;;
     doctor) shift; cmd_doctor "$@" ;;
     *) usage ;;
   esac

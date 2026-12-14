@@ -156,30 +156,8 @@ check_apply_guard() {
     err "apply guard blocked a retirement: $(tr '\n' ' ' <"$log")"
   fi
 
-  local pattern
-  for pattern in .retired-dir/sub/kept.json '.retired-*/*/kept.json' '.retired-dir/**/sub/kept.json' \
-    '  .retired-dir/sub/kept.json # tool-owned' $'.retired-dir/sub/kept.json\t# tool-owned' \
-    $'\xc2\xa0.retired-dir/sub/kept.json' ./.retired-dir/sub/kept.json .retired-dir/sub/; do
-    mkdir -p "$home/.retired-dir/sub"
-    printf '%s\n' tool >"$home/.retired-dir/sub/kept.json"
-    printf '%s\n' "$pattern" >"$home/.config/chezmoi/ignore.local"
-    printf '%s\n' .retired-dir >"$src/.chezmoiremove"
-    if ! fixture_env "$home" "${cz[@]}" apply --force --no-tty >"$log" 2>&1 \
-      && grep -Fq "removal would delete a path in $home/.config/chezmoi/ignore.local: $home/.retired-dir" "$log" \
-      && grep -Fxq tool "$home/.retired-dir/sub/kept.json"; then
-      pass "apply guard blocks a removal that would delete a locally ignored path: $pattern"
-    else
-      err "apply guard let a removal delete a locally ignored path ($pattern): $(tr '\n' ' ' <"$log")"
-    fi
-  done
-  printf '%s\n' '.other-dir/*' >"$home/.config/chezmoi/ignore.local"
-  if fixture_env "$home" "${cz[@]}" apply --force --no-tty >"$log" 2>&1 \
-    && [[ ! -e "$home/.retired-dir" ]]; then
-    pass 'apply guard lets a removal proceed when no locally ignored path is below it'
-  else
-    err "apply guard blocked an unrelated removal: $(tr '\n' ' ' <"$log")"
-  fi
-  rm -rf "$home/.retired-dir" "$home/.config/chezmoi/ignore.local"
+  check_ignored_retirements
+  check_directory_retirement
 
   # The removal leaves a remove entry in the state. A file recreated at that
   # path later is still not content chezmoi wrote.
@@ -234,7 +212,7 @@ EOF
   printf '%s\n' desktop >"$src/dot_desktop-probe"
   printf '%s\n' .retired-probe >"$src/.chezmoiremove"
   mkdir -p "$home/.retired-probe"
-  printf '%s\n' retired >"$home/.retired-probe/sentinel"
+  check_rejected_apply_options
 
   run_cli apply
   if [[ "$status" -eq 0 && "$(tr '\n' ' ' <"$log")" == 'source script live ' ]] \
@@ -248,28 +226,7 @@ EOF
     err "apply flow is wrong (status $status): $(tr '\n' ' ' <"$log") $(tr '\n' ' ' <"$errs")"
   fi
 
-  touch "$fail_flag"
-  printf '%s\n' agent-2 >"$src/dot_agent-probe"
-  run_cli apply
-  if [[ "$status" -ne 0 && "$(tr '\n' ' ' <"$log")" == 'source ' ]] \
-    && grep -Fxq agent "$home/.agent-probe" \
-    && grep -Fq 'source check failed' "$errs"; then
-    pass 'apply stops before writing when the source check fails'
-  else
-    err "apply continued after a failed source check (status $status)"
-  fi
-  rm -f "$fail_flag"
-
-  printf '%s\n' local >"$home/.agent-probe"
-  run_cli apply
-  if [[ "$status" -ne 0 && "$(tr '\n' ' ' <"$log")" == 'source ' ]] \
-    && grep -Fxq local "$home/.agent-probe" \
-    && grep -Fq "edited since the last apply: $home/.agent-probe" "$errs"; then
-    pass 'apply stops before writing when the guard finds a live edit'
-  else
-    err "apply overwrote a live edit or misreported it (status $status)"
-  fi
-  printf '%s\n' agent-2 >"$home/.agent-probe"
+  check_apply_failures
 
   git_fixture -C "$src" init -q -b main
   git_fixture -C "$src" add -A
@@ -335,8 +292,12 @@ EOF
 check_primary_global_live_regressions() {
   local target log log_name
   local -a drift_targets=(
+    "$DEST/.agents/skills/council/SKILL.md"
+    "$DEST/.codex/AGENTS.md"
+    "$DEST/.pi/agent/AGENTS.md"
     "$DEST/.claude/CLAUDE.md"
     "$DEST/.claude/settings.json"
+    "$DEST/.zshenv"
     "$DEST/.zshrc"
     "$DEST/.bashrc"
   )
@@ -347,6 +308,8 @@ check_primary_global_live_regressions() {
     err 'temporary primary global live baseline was rejected'
     return
   fi
+
+  check_local_claude_environment "$DEST" "$DEST/.claude/settings.json"
 
   for target in "${drift_targets[@]}"; do
     printf '\nmanaged-live-drift\n' >>"$target"
@@ -364,4 +327,128 @@ check_primary_global_live_regressions() {
       return
     fi
   done
+}
+
+# These cases use the scratch paths and commands local to their parent fixture.
+check_ignored_retirements() {
+  local pattern
+  for pattern in .retired-dir/sub/kept.json '.retired-*/*/kept.json' '.retired-dir/**/sub/kept.json' \
+    '  .retired-dir/sub/kept.json # tool-owned' $'.retired-dir/sub/kept.json\t# tool-owned' \
+    $'\xc2\xa0.retired-dir/sub/kept.json' ./.retired-dir/sub/kept.json .retired-dir/sub/; do
+    mkdir -p "$home/.retired-dir/sub"
+    printf '%s\n' tool >"$home/.retired-dir/sub/kept.json"
+    printf '%s\n' "$pattern" >"$home/.config/chezmoi/ignore.local"
+    printf '%s\n' .retired-dir >"$src/.chezmoiremove"
+    if ! fixture_env "$home" "${cz[@]}" apply --force --no-tty >"$log" 2>&1 \
+      && grep -Fq "removal would delete a path in $home/.config/chezmoi/ignore.local: $home/.retired-dir" "$log" \
+      && grep -Fxq tool "$home/.retired-dir/sub/kept.json"; then
+      pass "apply guard blocks a removal that would delete a locally ignored path: $pattern"
+    else
+      err "apply guard let a removal delete a locally ignored path ($pattern): $(tr '\n' ' ' <"$log")"
+    fi
+  done
+}
+
+check_directory_retirement() {
+  printf '%s\n' '.other-dir/*' >"$home/.config/chezmoi/ignore.local"
+  if ! fixture_env "$home" "${cz[@]}" apply --force --no-tty >"$log" 2>&1 \
+    && ! grep -Fq 'apply --force' "$log" \
+    && grep -Fq "refusing to remove a populated" "$log" \
+    && grep -Fxq tool "$home/.retired-dir/sub/kept.json"; then
+    pass 'apply guard protects populated retirements even without a matching ignore'
+  else
+    err 'apply guard failed to protect a populated directory'
+  fi
+  mv "$home/.retired-dir/sub" "$home/.saved-sub"
+  if fixture_env "$home" "${cz[@]}" apply --force --no-tty >"$log" 2>&1 \
+    && [[ ! -e "$home/.retired-dir" ]]; then
+    pass 'apply guard allows removal of an empty directory'
+  else
+    err "apply guard blocked an unrelated removal: $(tr '\n' ' ' <"$log")"
+  fi
+  rm -rf "$home/.retired-dir" "$home/.config/chezmoi/ignore.local"
+}
+
+check_rejected_apply_options() {
+  local extra
+  for extra in --dry-run pi; do
+    run_cli apply "$extra"
+    if [[ "$status" -ne 0 && ! -s "$log" && ! -e "$home/.agent-probe" && -d "$home/.retired-probe" ]]; then
+      pass "apply rejects $extra before running checks or changing targets"
+    else
+      err "apply ignored $extra"
+    fi
+  done
+}
+
+check_apply_failures() {
+  touch "$fail_flag"
+  printf '%s\n' agent-2 >"$src/dot_agent-probe"
+  run_cli apply
+  if [[ "$status" -ne 0 && "$(tr '\n' ' ' <"$log")" == 'source ' ]] \
+    && grep -Fxq agent "$home/.agent-probe" \
+    && grep -Fq 'source check failed' "$errs"; then
+    pass 'apply stops before writing when the source check fails'
+  else
+    err "apply continued after a failed source check (status $status)"
+  fi
+  rm -f "$fail_flag"
+
+  printf '%s\n' local >"$home/.agent-probe"
+  run_cli apply
+  if [[ "$status" -ne 0 && "$(tr '\n' ' ' <"$log")" == 'source ' ]] \
+    && grep -Fxq local "$home/.agent-probe" \
+    && grep -Fq "edited since the last apply: $home/.agent-probe" "$errs"; then
+    pass 'apply stops before writing when the guard finds a live edit'
+  else
+    err "apply overwrote a live edit or misreported it (status $status)"
+  fi
+  printf '%s\n' agent-2 >"$home/.agent-probe"
+}
+
+check_local_claude_environment() {
+  local root="$1" settings="$2"
+  cp "$settings" "$TMP/claude-base.json"
+  jq '.env = {"ANTHROPIC_BASE_URL": "http://localhost.invalid"}' "$TMP/claude-base.json" >"$settings"
+  local_claude_environment "$root" "$settings" || err 'local Claude override was not recognized'
+  jq '.env = {"OTHER": "example"}' "$TMP/claude-base.json" >"$settings"
+  if local_claude_environment "$root" "$settings"; then
+    err 'unrecognized Claude environment was accepted'
+  fi
+  jq '.theme = "other" | .env = {"ANTHROPIC_BASE_URL": "http://localhost.invalid"}' "$TMP/claude-base.json" >"$settings"
+  if local_claude_environment "$root" "$settings"; then
+    err 'local Claude override concealed an unrelated edit'
+  fi
+  cp "$TMP/claude-base.json" "$settings"
+}
+
+check_coowned_instructions() {
+  local src="$TMP/coowned-source" home="$TMP/coowned-home" log="$TMP/coowned.log"
+  local -a cz=(chezmoi --source "$src" --destination "$home" apply --force --no-tty)
+  new_fixture_source "$src"
+  mkdir -p "$src/dot_gemini" "$src/.chezmoitemplates" "$home/.gemini"
+  cp "$ROOT/dot_gemini/modify_GEMINI.md.tmpl" "$src/dot_gemini/"
+  local policy="$src/.chezmoitemplates/agents-native.md" target="$home/.gemini/GEMINI.md"
+  printf 'local instructions\r\n' >"$target"
+  echo 'original policy' >"$policy"
+  if ! fixture_env "$home" "${cz[@]}" >"$log" 2>&1; then
+    err 'guard blocked additive Gemini policy installation'
+    return
+  fi
+  echo 'external edit' >>"$target"
+  echo 'updated policy' >"$policy"
+  if fixture_env "$home" "${cz[@]}" >"$log" 2>&1 \
+    && grep -Fxq $'local instructions\r' "$target" && grep -Fxq 'external edit' "$target" \
+    && grep -Fxq 'updated policy' "$target"; then
+    pass 'Gemini policy updates preserve external content'
+  else
+    err 'guarded Gemini policy failed to preserve external content'
+  fi
+  sed 's/updated policy/user edit/' "$target" >"$TMP/edited-block"
+  cp "$TMP/edited-block" "$target"
+  if ! fixture_env "$home" "${cz[@]}" >"$log" 2>&1 && cmp -s "$TMP/edited-block" "$target"; then
+    pass 'local edits inside managed instructions stop apply'
+  else
+    err 'managed block edit was not protected'
+  fi
 }

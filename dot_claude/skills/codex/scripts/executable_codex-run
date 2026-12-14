@@ -60,9 +60,9 @@ else
 fi
 
 # Resolve the slug in the workdir, where a mise shim may pick a different Codex version.
-# Sol stays pinned for review noise and Astra for cost, with a notice when a newer one exists.
+# Sol stays pinned for routine review signal-to-noise; Astra tracks GPT-6.3 Astra.
 latest_model() { (cd "$workdir" && "$HOME/.local/bin/latest-model" "$1"); }
-if [[ "$model" == sol ]]; then slug=gpt-6.1-sol; else slug=gpt-6-astra; fi
+if [[ "$model" == sol ]]; then slug=gpt-6.1-sol; else slug=gpt-6.3-astra; fi
 newest=$(latest_model "$model" 2>/dev/null || true)
 [[ -z "$newest" || "$newest" == "$slug" ]] \
   || echo "codex-run: $newest is newer than the pinned $slug; ask the user before changing the pin" >&2

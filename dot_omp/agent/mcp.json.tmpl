@@ -1,13 +1,14 @@
+{{- $services := includeTemplate "agent-services.json" . | fromJson -}}
 {
   "$schema": "https://raw.githubusercontent.com/can1357/oh-my-pi/main/packages/coding-agent/src/config/mcp-schema.json",
   "mcpServers": {
     "agentmemory-vault": {
       "command": "python3",
-      "args": ["{{ .chezmoi.homeDir }}/AgentMemory/scripts/agent_memory_mcp.py"]
+      "args": [{{ $services.vault | toJson }}]
     },
     "codegraph": {
       "command": "codegraph",
-      "args": ["serve", "--mcp"]
+      "args": {{ $services.graph | toJson }}
     },
     "cua-driver": {
       "enabled": false,
@@ -42,7 +43,7 @@
     },
     "ai-memory": {
       "type": "http",
-      "url": "http://127.0.0.1:49374/mcp",
+      "url": "{{ $services.memory }}",
       "enabled": true
     }
   },

@@ -58,6 +58,22 @@ check_absent_hook_tools() {
   done
 }
 
+check_memory_hook_template() {
+  local template="$1" agent="$2" empty="$3" rendered="$TMP/$2-hooks.json"
+  if chezmoi "${SRC[@]}" execute-template "${AGENT_TOOLS_OFF[@]}" --file "$ROOT/$template" >"$rendered" \
+    && jq -e --argjson empty "$empty" '. == $empty' "$rendered" >/dev/null; then
+    pass "$agent keeps a valid empty document without ai-memory"
+  else
+    err "$agent renders invalid hooks without ai-memory"
+  fi
+  if chezmoi "${SRC[@]}" execute-template "${AGENT_TOOLS_ON[@]}" --file "$ROOT/$template" >"$rendered"; then
+    check_hook_document_policy "$agent" "$rendered" \
+      "--event session-start --agent $agent" "--event stop --agent $agent"
+  else
+    err "$agent hook render failed"
+  fi
+}
+
 check_agent_hook_policy() {
   local claude="$TMP/hook-policy-claude.json"
   local codex="$TMP/hook-policy-codex.json"
@@ -106,10 +122,10 @@ check_agent_hook_policy() {
   fi
 
   check_opencode_hook_policy "$ROOT/dot_config/opencode/private_opencode.jsonc" 'OpenCode config'
-  if [[ "$(cd "$ROOT/dot_config/opencode" && find . -mindepth 1)" == ./private_opencode.jsonc ]]; then
-    pass 'OpenCode source manages only its global config file'
+  if [[ "$(cd "$ROOT/dot_config/opencode" && find . -mindepth 1 | LC_ALL=C sort)" == $'./AGENTS.md.tmpl\n./private_opencode.jsonc' ]]; then
+    pass 'OpenCode source manages only its global config and instructions'
   else
-    err 'OpenCode source manages more than its global config file'
+    err 'OpenCode source manages unexpected files'
   fi
 
   if grep -Eq "$AGENT_HOOK_FORBIDDEN_PATTERN" "$ROOT/dot_config/git/hooks/executable_hook-dispatch"; then
@@ -130,6 +146,8 @@ check_agent_hook_policy() {
   fi
 
   check_absent_hook_tools
+  check_memory_hook_template private_dot_copilot/hooks/private_ai-memory.json.tmpl copilot-cli '{"version":1,"hooks":{}}'
+  check_memory_hook_template dot_gemini/config/private_hooks.json.tmpl antigravity-cli '{}'
   check_hook_policy_detection
   check_private_terms_gate
 }

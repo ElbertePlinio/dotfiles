@@ -212,49 +212,32 @@ check_mcp_registry_and_config() {
 }
 
 check_live_portable_links() {
-  local skill harness root link target expected_prefix
-  while IFS=$'\t' read -r skill harness; do
-    local discovery
-    discovery="$(jq -r --arg h "$harness" '.harnesses[$h].discovery' "$MANIFEST")"
-    if [[ "$discovery" == "canonical" ]]; then
-      continue
-    fi
-    root="$(expand_home "$(jq -r --arg h "$harness" '.harnesses[$h].skills_root' "$MANIFEST")")"
-    expected_prefix="$(jq -r --arg h "$harness" '.harnesses[$h].relative_prefix' "$MANIFEST")"
-    link="${root}/${skill}"
-
-    if [[ ! -e "$link" && ! -L "$link" ]]; then
-      err "live link missing: $link"
-      continue
-    fi
-
-    if [[ -L "$link" ]]; then
-      target="$(readlink "$link")"
-      if [[ "$target" != "${expected_prefix}/${skill}" ]]; then
-        err "live link $link expected '${expected_prefix}/${skill}' got '$target'"
-        continue
-      fi
-      if [[ ! -e "$link" ]]; then
-        err "live link broken: $link -> $target"
-        continue
-      fi
-      pass "live link ok: $harness/$skill"
-      continue
-    fi
-
-    err "live path is not a symlink: $link"
-  done < <(jq -r '.skills | to_entries[] | .key as $s | .value[] | "\($s)\t\(.)"' "$MANIFEST")
+  python3 "$ROOT/scripts/check/skill-links.py" "$MANIFEST" "${1:-$HOME}" \
+    || err 'portable skill links failed validation'
 }
 
 check_live_primary_global_targets() {
   local target_root="${1:-$HOME}"
   local -a targets=(
+    "${target_root}/.config/opencode/AGENTS.md"
+    "${target_root}/.copilot/copilot-instructions.md"
+    "${target_root}/.gemini/GEMINI.md"
+    "${target_root}/.gemini/config/hooks.json"
+    "${target_root}/.copilot/hooks/ai-memory.json"
+    "${target_root}/.copilot/mcp-config.json"
+    "${target_root}/.agents/skills"
+    "${target_root}/.agents/skill-targets.json"
+    "${target_root}/.codex/AGENTS.md"
+    "${target_root}/.pi/agent/AGENTS.md"
+    "${target_root}/.grok/AGENTS.md"
+    "${target_root}/.omp/agent/AGENTS.md"
     "${target_root}/.claude/CLAUDE.md"
     "${target_root}/.claude/agents/final-reviewer.md"
     "${target_root}/.claude/agents/final-reviewer-high.md"
     "${target_root}/.claude/agents/final-reviewer-xhigh.md"
     "${target_root}/.claude/settings.json"
     "${target_root}/.claude/skills"
+    "${target_root}/.zshenv"
     "${target_root}/.zshrc"
     "${target_root}/.bashrc"
   )
@@ -272,13 +255,46 @@ check_live_primary_global_targets() {
     fi
   done
 
-  if chezmoi "${SRC[@]}" --destination "$target_root" verify "${managed[@]}" >/dev/null 2>&1; then
-    pass 'live global Claude policy, settings, rules, skills, and shell targets match managed state'
-  else
-    err 'live global Claude policy, settings, rules, skills, or shell target differs from managed state'
+  if (("${#managed[@]}")); then
+    verify_live_targets "$target_root" "${managed[@]}"
   fi
 }
 
+# Only credentials supplied by the local Claude launcher may differ. The apply
+# guard must still refuse to overwrite that file. Never print either document.
+local_claude_environment() {
+  local root="$1" path="$2"
+  [[ "$path" == "$root/.claude/settings.json" && -f "$path" && ! -L "$path" ]] || return 1
+  [[ ! -x "$path" ]] || return 1
+  chezmoi "${SRC[@]}" --destination "$root" cat "$path" 2>/dev/null |
+    jq -e --slurpfile live "$path" '
+      ($live | length) == 1 and
+      (.env == null) and
+      ($live[0] | del(.env)) == . and
+      ($live[0].env | type == "object" and length > 0 and
+        (keys - ["ANTHROPIC_AUTH_TOKEN","ANTHROPIC_API_KEY","ANTHROPIC_BASE_URL"] == []) and
+        all(.[]; type == "string"))
+    ' >/dev/null 2>&1
+}
 
-
-
+verify_live_targets() {
+  local root="$1" target bad=0 overrides=0
+  shift
+  if chezmoi "${SRC[@]}" --destination "$root" verify "$@" >/dev/null 2>&1; then
+    pass 'live agent and shell targets match managed state'
+    return
+  fi
+  for target in "$@"; do
+    chezmoi "${SRC[@]}" --destination "$root" verify "$target" >/dev/null 2>&1 && continue
+    if local_claude_environment "$root" "$target"; then
+      echo "WARN local Claude environment retained, full apply still requires review: $target"
+      overrides=1
+    else
+      err "live target differs from managed state: $target"
+      bad=1
+    fi
+  done
+  if [[ "$bad" == 0 && "$overrides" == 0 ]]; then
+    err 'unable to verify live targets together'
+  fi
+}

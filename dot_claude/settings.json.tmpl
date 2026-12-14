@@ -1,3 +1,4 @@
+{{- $services := includeTemplate "agent-services.json" . | fromJson -}}
 {{- $tools := includeTemplate "agent-tools.json" . | fromJson -}}
 {
   "theme": "dark",
@@ -237,12 +238,12 @@
       "type": "stdio",
       "command": "python3",
       "args": [
-        "{{ .chezmoi.homeDir }}/AgentMemory/scripts/agent_memory_mcp.py"
+        {{ $services.vault | toJson }}
       ]
     },
     "ai-memory": {
       "type": "http",
-      "url": "http://127.0.0.1:49374/mcp"
+      "url": "{{ $services.memory }}"
     }
   }
 }

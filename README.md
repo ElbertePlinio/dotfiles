@@ -8,7 +8,7 @@ On a fresh machine:
 
 ```bash
 # 1. Install bootstrap dependencies
-sudo pacman -S chezmoi age git github-cli
+sudo pacman -S chezmoi age git github-cli python jq ripgrep zsh
 
 # 2. Restore your chezmoi age identity (see "Secrets" section)
 #    Store it off-machine; you need it before `chezmoi apply`.
@@ -26,12 +26,12 @@ chezmoi init git@github.com:ElbertePlinio/dotfiles.git
 # 5. Review source templates and target status. Diffs can expose keys.
 chezmoi status
 
-# 6. Apply. The apply guard lists each existing file that chezmoi would
-#    replace. Merge it with `chezmoi merge <path>`, or take the source
-#    version with `chezmoi apply --force <path>`. Then apply again.
+# 6. Check each path flagged by the guard. Back up local changes first.
+#    Move data out of retired directories before retrying a full apply.
+#    A scoped apply skips the guard and can delete retired paths.
 chezmoi apply
 
-# 7. Start a new shell, then validate managed agent configuration
+# 7. The live hook check needs Grok CLI. Source checks need Bun, ripgrep and Zsh.
 exec zsh
 agent-config-sync check-live
 ```
@@ -91,7 +91,18 @@ agent-config-sync apply       # source check, guarded full apply, live check
 agent-config-sync sync        # fast-forward dotfiles and AgentMemory, then run apply
 ```
 
-Every full apply runs `scripts/apply-guard.sh` first, through `run_before_00-apply-guard.sh`. That covers `chezmoi apply`, `chezmoi update`, and `agent-config-sync apply`. The guard stops the apply when a target holds a live edit made since the last apply, a file that existed before chezmoi managed it, or a live directory that a file or link would replace. A scoped `chezmoi apply <path>` runs no scripts, so it skips the guard. Use it to resolve a path that the guard reported. Do not give a full apply `--keep-going`, or an `--include` or `--exclude` that leaves out scripts: the first ignores the guard's failure, and the others skip the guard. Do not sync credentials, sessions, histories, caches, or other machine-owned runtime state.
+Every full apply runs `scripts/apply-guard.sh` first, through `run_before_00-apply-guard.sh`. That covers `chezmoi apply`, `chezmoi update`, and `agent-config-sync apply`. The guard stops the apply when a target holds a live edit made since the last apply, a file that existed before chezmoi managed it, or a live directory that a file or link would replace. A scoped `chezmoi apply <path>` runs no scripts, so it skips the guard. Never apply a retired path directly. That deletes its contents. Do not give a full apply `--keep-going`, or an `--include` or `--exclude` that leaves out scripts: the first ignores the guard's failure, and the others skip the guard. Do not sync credentials, sessions, histories, caches, or other machine-owned runtime state.
+
+Only `doctor` accepts extra arguments. For a preview use `chezmoi status`.
+Full apply refuses populated retirement directories, even when previously managed.
+Move the data outside the target and verify it before retrying.
+For active profiles, remove the retirement rule instead.
+
+The cleanup timer preserves project media by default.
+After verifying a backup restore, preview one run with `liberar-espaco --dry-run --limpar-midia`.
+Use `--limpar-midia` for one run or create `limpar-midia` under
+`${XDG_STATE_HOME:-$HOME/.local/state}/liberar-espaco` to opt into scheduled cleanup.
+The `preservar-midia` marker there always wins.
 
 ### Agent doctor
 
@@ -111,7 +122,7 @@ Claude Code route, never a Pi provider. Core Pi has no MCP of its own, so only
   "providers": {"pi": ["openai-codex"]},
   "mcp": {"claude": ["pickforge-lanes"]},
   "lanes": {
-    "pi": ["openai-codex/gpt-6-astra", "openai-codex/gpt-6.1-sol"],
+    "pi": ["openai-codex/gpt-6.3-astra", "openai-codex/gpt-6.1-sol"],
     "claude-code": ["anthropic/claude-fable-5-2", "anthropic/claude-opus-5-5"]
   }
 }

@@ -47,9 +47,9 @@ unset fast_extension
 compaction_extension='dot_pi/agent/extensions/model-compaction-threshold.ts'
 if [[ -f "$compaction_extension" ]] \
   && grep -Fq 'provider: "openai-codex"' "$compaction_extension" \
-  && grep -Fq 'id: "gpt-6-astra"' "$compaction_extension" \
+  && grep -Fq 'id: "gpt-6.3-astra"' "$compaction_extension" \
   && grep -Fq 'COMPACTION_THRESHOLD_TOKENS = 240_000' "$compaction_extension"; then
-  pass 'Pi model-specific compaction threshold targets GPT-6 Astra at 240k tokens'
+  pass 'Pi model-specific compaction threshold targets GPT-6.3 Astra at 240k tokens'
 else
   err 'Pi model-specific compaction threshold has the wrong model or token limit'
 fi
@@ -75,9 +75,9 @@ if pi_settings="$(chezmoi "${SRC[@]}" cat "$HOME/.pi/agent/settings.json")"; the
       and (.enabledModels | all(. != "ollama/kimi-k3:cloud"))' >/dev/null <<<"$pi_settings" \
       && pass 'Pi enabled models select Sol, Grok 4.7 and OpenCode Go Kimi/GLM Flash, and retire Luna and Ox Alpha' \
       || err 'Pi enabled models missing Sol or the OpenCode Go pool, still list retired Luna or Ox Alpha, or still pin Ollama Kimi'
-    jq -e '.defaultProvider == "openai-codex" and .defaultModel == "gpt-6.1-sol" and .defaultThinkingLevel == "medium"' >/dev/null <<<"$pi_settings" \
-      && pass 'Pi canonical bootstrap defaults to GPT-6.1 Sol' \
-      || err 'Pi canonical GPT-6.1 Sol bootstrap default is missing or misconfigured'
+    jq -e '.defaultProvider == "openai-codex" and .defaultModel == "gpt-6.3-astra" and .defaultThinkingLevel == "medium"' >/dev/null <<<"$pi_settings" \
+      && pass 'Pi canonical bootstrap defaults to GPT-6.3 Astra' \
+      || err 'Pi canonical GPT-6.3 Astra bootstrap default is missing or misconfigured'
   else
     err 'Pi settings JSON invalid'
   fi
@@ -91,9 +91,9 @@ if pi_models="$(chezmoi "${SRC[@]}" cat "$HOME/.pi/agent/models.json")"; then
   if jq -e . >/dev/null 2>&1 <<<"$pi_models"; then
     pass 'Pi models JSON valid'
     jq -e '.providers["openai-codex"].models
-      | any(.id == "gpt-6-astra" and .contextWindow == 272000)' >/dev/null <<<"$pi_models" \
-      && pass 'Pi GPT-6 Astra uses a 272k context window' \
-      || err 'Pi GPT-6 Astra context window is not 272k'
+      | any(.id == "gpt-6.3-astra" and .contextWindow == 272000)' >/dev/null <<<"$pi_models" \
+      && pass 'Pi GPT-6.3 Astra uses a 272k context window' \
+      || err 'Pi GPT-6.3 Astra context window is not 272k'
     jq -e '(.providers.ollama.models // []) | any(.id == "kimi-k3:cloud")' >/dev/null <<<"$pi_models" \
       && err 'Pi models still pin Ollama Kimi K3 Cloud; use OpenCode Go' \
       || pass 'Pi models no longer pin Ollama Kimi K3'
