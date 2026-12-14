@@ -5,6 +5,7 @@ const SUPPORTED_MODELS = new Set([
   "gpt-5.4",
   "gpt-5.5",
   "gpt-6-astra",
+  "gpt-6.3-astra",
 ]);
 
 type ModelRef = { provider: string; id: string } | undefined;

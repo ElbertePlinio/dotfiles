@@ -1,0 +1,5 @@
+{
+  "vault": {{ joinPath .chezmoi.homeDir "AgentMemory/scripts/agent_memory_mcp.py" | toJson }},
+  "memory": "http://127.0.0.1:49374/mcp",
+  "graph": ["serve", "--mcp"]
+}

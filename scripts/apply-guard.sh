@@ -125,6 +125,13 @@ while IFS= read -r line; do
   fi
   # Creating a missing target overwrites nothing.
   [[ -e "$path" || -L "$path" ]] || continue
+  # This co-owned file validates the managed block's checksum and preserves
+  # every byte outside it. No other target or symlink gets this exception.
+  if [[ "$path" == "$dest/.gemini/GEMINI.md" && -f "$path" && ! -L "$path" \
+        && -f "$source_dir/dot_gemini/modify_GEMINI.md.tmpl" ]]; then
+    cz cat "$path" >/dev/null || exit 1
+    continue
+  fi
   if [[ "$before" != ' ' ]]; then
     edited+=("$path")
     continue

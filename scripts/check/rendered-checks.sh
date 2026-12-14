@@ -13,8 +13,7 @@ HARNESS=(
 )
 # Size ratchet: the shared policy shrank deliberately (2026-07); the budget stops
 # it regrowing. Raise only with an explicit decision, never to make a check pass.
-# 2026-12: raised from 11150 by decision, for the report-page rule.
-SHARED_MAX_BYTES=11570
+SHARED_MAX_BYTES=9200
 
 ADAPTER_BUDGETS=(
   'dot_claude/CLAUDE.md.tmpl|3800'
@@ -119,6 +118,7 @@ check_retired_target_removals
 check_active_retired_references
 check_retired_reference_scanner_regressions
 check_apply_guard
+check_coowned_instructions
 check_sync_command_flow
 check_pickforge_lanes_deployment
 if python3 "$ROOT/scripts/test-lanes-hooks-config.py" >"$TMP/lanes-hooks-config.log" 2>&1; then
@@ -162,17 +162,19 @@ fi
 
 for routing_rule in \
   'Consider the whole eligible pool, not just the parent provider.' \
-  'Sol and Fable are the preferred Pi and Claude Code orchestrators.' \
-  'Reserve Astra primarily for independent final review, difficult correctness work' \
+  'Prefer GPT-6.3 Astra as coordinator when choosing a lead.' \
+  'Use T3 Code first for delegation.' \
+  'Never route Neon through Pi.' \
+  'Keep sessions focused, below 272K, with Fast off.' \
   'Treat the catalog'\''s Budget pressure score as a practical API or subscription resource prior' \
-  'Fable is a selective first-class planner and advisor for consequential ambiguity, architecture, product intent, visual judgment, and nuanced review' \
+  'Reserve Fable 5.2 for consequential ambiguity, intent, creative direction and nuanced review.' \
   'When delegating read-only planning or investigation, use model-backed assessment attempts' \
   'Read-only Pi and Claude Code lanes lack shell access' \
   'including native agents and excluding diagnostics' \
   'The current model executes the work directly by default, whatever its size.' \
   'Discussion, investigation, and PR review get no automatic delegation and no review of the review.' \
   'Do not create a managed Pickforge Lanes task just to record a choice to execute directly.' \
-  'Astra reviews all code being shipped.' \
+  'Exclude every author family from review.' \
   'A model, effort, or reviewer I explicitly request takes precedence over catalog selection.' \
   'it is not a per-edit, per-commit, per-review, or pre-review step'; do
   grep -Fq "$routing_rule" "$TMP/agents-shared.md" \
@@ -223,9 +225,9 @@ if render dot_claude/CLAUDE.md.tmpl "$claude_render" \
   && [[ "$(grep -c 'Make the smallest clean change that solves the requested problem.' "$claude_render" || true)" -eq 1 ]] \
   && grep -Fq 'AgentMemory' "$claude_render" \
   && grep -Fq 'Claude Code does not use Lanes.' "$claude_render" \
-  && grep -Fq 'Sol reviews all code being shipped, through the sol-loop skill.' "$claude_render" \
+  && grep -Fq 'Use review-loop for routine changes. Sol is the default reviewer.' "$claude_render" \
   && ! grep -Eq 'lanes_|pickforge-lanes|Lanes registers' "$claude_render"; then
-  pass 'Claude adapter keeps neutral shared policy, routes Sol reviews through sol-loop, and avoids Lanes'
+  pass 'Claude adapter keeps neutral shared policy, routes Sol reviews through review-loop, and avoids Lanes'
 else
   err 'Claude adapter lost neutral shared policy or still routes through Lanes'
 fi
@@ -312,7 +314,7 @@ if [[ -f .chezmoitemplates/zshrc-linux ]]; then
     && grep -Fq 'ANTHROPIC_BASE_URL="http://127.0.0.1:8317"' <<<"$linux_claude_codex" \
     && grep -Fq 'ANTHROPIC_AUTH_TOKEN="$CLIPROXY_API_KEY"' <<<"$linux_claude_codex" \
     && grep -Fq 'ANTHROPIC_MODEL="$model"' <<<"$linux_claude_codex" \
-    && grep -Fq 'ANTHROPIC_SMALL_FAST_MODEL="gpt-6-astra"' <<<"$linux_claude_codex" \
+    && grep -Fq 'ANTHROPIC_SMALL_FAST_MODEL="gpt-6.3-astra"' <<<"$linux_claude_codex" \
     && grep -Fq '"$HOME/.local/bin/claude" --dangerously-skip-permissions "$@"' <<<"$linux_claude_codex" \
     && ! grep -Fq '.claude-personal' <<<"$linux_claude_codex"; then
     pass 'Linux claude-codex preserves proxy/model behavior on the global Claude profile'

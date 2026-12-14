@@ -292,8 +292,12 @@ EOF
 check_primary_global_live_regressions() {
   local target log log_name
   local -a drift_targets=(
+    "$DEST/.agents/skills/council/SKILL.md"
+    "$DEST/.codex/AGENTS.md"
+    "$DEST/.pi/agent/AGENTS.md"
     "$DEST/.claude/CLAUDE.md"
     "$DEST/.claude/settings.json"
+    "$DEST/.zshenv"
     "$DEST/.zshrc"
     "$DEST/.bashrc"
   )
@@ -304,6 +308,8 @@ check_primary_global_live_regressions() {
     err 'temporary primary global live baseline was rejected'
     return
   fi
+
+  check_local_claude_environment "$DEST" "$DEST/.claude/settings.json"
 
   for target in "${drift_targets[@]}"; do
     printf '\nmanaged-live-drift\n' >>"$target"
@@ -398,4 +404,51 @@ check_apply_failures() {
     err "apply overwrote a live edit or misreported it (status $status)"
   fi
   printf '%s\n' agent-2 >"$home/.agent-probe"
+}
+
+check_local_claude_environment() {
+  local root="$1" settings="$2"
+  cp "$settings" "$TMP/claude-base.json"
+  jq '.env = {"ANTHROPIC_BASE_URL": "http://localhost.invalid"}' "$TMP/claude-base.json" >"$settings"
+  local_claude_environment "$root" "$settings" || err 'local Claude override was not recognized'
+  jq '.env = {"OTHER": "example"}' "$TMP/claude-base.json" >"$settings"
+  if local_claude_environment "$root" "$settings"; then
+    err 'unrecognized Claude environment was accepted'
+  fi
+  jq '.theme = "other" | .env = {"ANTHROPIC_BASE_URL": "http://localhost.invalid"}' "$TMP/claude-base.json" >"$settings"
+  if local_claude_environment "$root" "$settings"; then
+    err 'local Claude override concealed an unrelated edit'
+  fi
+  cp "$TMP/claude-base.json" "$settings"
+}
+
+check_coowned_instructions() {
+  local src="$TMP/coowned-source" home="$TMP/coowned-home" log="$TMP/coowned.log"
+  local -a cz=(chezmoi --source "$src" --destination "$home" apply --force --no-tty)
+  new_fixture_source "$src"
+  mkdir -p "$src/dot_gemini" "$src/.chezmoitemplates" "$home/.gemini"
+  cp "$ROOT/dot_gemini/modify_GEMINI.md.tmpl" "$src/dot_gemini/"
+  local policy="$src/.chezmoitemplates/agents-native.md" target="$home/.gemini/GEMINI.md"
+  printf 'local instructions\r\n' >"$target"
+  echo 'original policy' >"$policy"
+  if ! fixture_env "$home" "${cz[@]}" >"$log" 2>&1; then
+    err 'guard blocked additive Gemini policy installation'
+    return
+  fi
+  echo 'external edit' >>"$target"
+  echo 'updated policy' >"$policy"
+  if fixture_env "$home" "${cz[@]}" >"$log" 2>&1 \
+    && grep -Fxq $'local instructions\r' "$target" && grep -Fxq 'external edit' "$target" \
+    && grep -Fxq 'updated policy' "$target"; then
+    pass 'Gemini policy updates preserve external content'
+  else
+    err 'guarded Gemini policy failed to preserve external content'
+  fi
+  sed 's/updated policy/user edit/' "$target" >"$TMP/edited-block"
+  cp "$TMP/edited-block" "$target"
+  if ! fixture_env "$home" "${cz[@]}" >"$log" 2>&1 && cmp -s "$TMP/edited-block" "$target"; then
+    pass 'local edits inside managed instructions stop apply'
+  else
+    err 'managed block edit was not protected'
+  fi
 }

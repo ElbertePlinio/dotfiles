@@ -1,7 +1,7 @@
 {
   "lastChangelogVersion": "0.87.0",
   "defaultProvider": "openai-codex",
-  "defaultModel": "gpt-6.1-sol",
+  "defaultModel": "gpt-6.3-astra",
   "defaultThinkingLevel": "medium",
   "packages": [
     "npm:pi-mcp-adapter",
@@ -20,7 +20,7 @@
     "opencode-go/glm-5.3-flash",
     "opencode-go/kimi-k3.1-pro",
     "openai-codex/gpt-6.1-sol",
-    "openai-codex/gpt-6-astra",
+    "openai-codex/gpt-6.3-astra",
     "xai/grok-4.7"
   ],
   "hideThinkingBlock": true,

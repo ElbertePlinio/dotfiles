@@ -26,10 +26,7 @@ export PATH="$HOME/.local/share/mise/shims:$PATH"
 
 # pnpm
 export PNPM_HOME="$HOME/.local/share/pnpm"
-case ":$PATH:" in
-  *":$PNPM_HOME:"*) ;;
-  *) export PATH="$PNPM_HOME:$PATH" ;;
-esac
+export PATH="$PNPM_HOME:$PATH"
 # pnpm end
 
 # bun
@@ -39,6 +36,22 @@ export CHROME_EXECUTABLE=/usr/bin/google-chrome-stable
 
 # Grok CLI installed path, when present.
 export PATH="$HOME/.grok/bin:$PATH"
+
+# Keep the first occurrence, including empty entries and paths with spaces.
+_dotfiles_unique_path() {
+  local rest="$PATH:" entry result='' separator=''
+  while [[ -n "$rest" ]]; do
+    entry=${rest%%:*}
+    rest=${rest#*:}
+    if [[ -z "$separator" || ":${result}:" != *":$entry:"* ]]; then
+      result+="$separator$entry"
+      separator=:
+    fi
+  done
+  export PATH="$result"
+}
+_dotfiles_unique_path
+unset -f _dotfiles_unique_path
 
 # If not running interactively, don't do anything else
 [[ $- != *i* ]] && return

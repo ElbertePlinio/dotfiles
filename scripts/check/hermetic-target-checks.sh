@@ -1,5 +1,8 @@
 TARGETS=(
-  "$DEST/.zshrc" "$DEST/.bashrc"
+  "$DEST/.config/opencode/AGENTS.md"
+  "$DEST/.gemini/config/hooks.json" "$DEST/.copilot/hooks/ai-memory.json" "$DEST/.copilot/mcp-config.json"
+  "$DEST/.copilot/copilot-instructions.md" "$DEST/.gemini/GEMINI.md"
+  "$DEST/.zshenv" "$DEST/.zshrc" "$DEST/.bashrc"
   "$DEST/.claude/CLAUDE.md"
   "$DEST/.claude/agents/final-reviewer.md"
   "$DEST/.claude/agents/final-reviewer-high.md"
@@ -20,7 +23,9 @@ for skill_dir in "$ROOT"/dot_claude/skills/*/; do
   TARGETS+=("$DEST/.claude/skills/$(basename "$skill_dir")")
 done
 EXPECTED=(
-  dot_zshrc.tmpl dot_bashrc
+  dot_config/opencode/AGENTS.md.tmpl
+  private_dot_copilot/copilot-instructions.md.tmpl dot_gemini/modify_GEMINI.md.tmpl
+  dot_zshenv.tmpl dot_zshrc.tmpl dot_bashrc
   dot_claude/CLAUDE.md.tmpl
   dot_claude/settings.json.tmpl
   dot_codex/AGENTS.md.tmpl
@@ -50,6 +55,8 @@ mkdir -p "$DEST/.grok" "$DEST/.codex" \
   "$DEST/.pi/agent/skills" "$DEST/.omp/agent/skills" \
   "$DEST/.pi/agent/extensions" "$DEST/.omp/agent/extensions" \
   "$DEST/.agents/skills"
+mkdir -p "$DEST/.gemini/config" "$DEST/.config/opencode" "$DEST/.copilot/hooks"
+printf '%s\n' 'existing local instructions' >"$DEST/.gemini/GEMINI.md"
 ln -s ../.codex/AGENTS.md "$DEST/.grok/AGENTS.md"
 
 if ! chezmoi "${TMP_SRC[@]}" --destination "$DEST" apply "$DEST/.agents/skills" "${TARGETS[@]}"; then
@@ -102,34 +109,12 @@ if ((${#PORTABLE_TARGETS[@]})); then
   fi
 fi
 
-while IFS=$'\t' read -r skill harness; do
-  discovery="$(jq -r --arg h "$harness" '.harnesses[$h].discovery' "$MANIFEST")"
-  [[ "$discovery" == "symlink" ]] || continue
-  root="$(jq -r --arg h "$harness" --arg dest "$DEST" \
-    '.harnesses[$h].skills_root | sub("^~"; $dest)' "$MANIFEST")"
-  expected_prefix="$(jq -r --arg h "$harness" '.harnesses[$h].relative_prefix' "$MANIFEST")"
-  link="${root}/${skill}"
-  want="${expected_prefix}/${skill}"
-  if [[ ! -L "$link" ]]; then
-    err "temp portable link missing or not symlink: $harness/$skill ($link)"
-    continue
-  fi
-  got="$(readlink "$link")"
-  if [[ "$got" != "$want" ]]; then
-    err "temp readlink $harness/$skill expected '$want' got '$got'"
-    continue
-  fi
-  if [[ ! -e "$link/SKILL.md" ]]; then
-    err "temp resolved SKILL.md missing: $harness/$skill"
-    continue
-  fi
-  if ! cmp -s "$link/SKILL.md" "$DEST/.agents/skills/${skill}/SKILL.md"; then
-    err "temp SKILL.md mismatch vs canonical: $harness/$skill"
-    continue
-  fi
-  pass "temp portable ok: $harness/$skill"
-done < <(jq -r '.skills | to_entries[] | .key as $s | .value[] | "\($s)\t\(.)"' "$MANIFEST")
+check_live_portable_links "$DEST"
 
+grep -Fxq 'existing local instructions' "$DEST/.gemini/GEMINI.md" || err 'Gemini lost local instructions'
+for adapter in "$DEST/.gemini/GEMINI.md" "$DEST/.config/opencode/AGENTS.md" "$DEST/.copilot/copilot-instructions.md"; do
+  [[ "$(grep -Fc 'Prefer GPT-6.3 Astra as coordinator' "$adapter")" == 1 ]] || err "routing missing or repeated: $adapter"
+done
 check_primary_global_live_regressions
 
 bash -n "$ROOT/scripts/check-agent-config-sync.sh" "$ROOT"/scripts/check/*.sh \

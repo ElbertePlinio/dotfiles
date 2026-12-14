@@ -1,3 +1,4 @@
+{{- $services := includeTemplate "agent-services.json" . | fromJson -}}
 {
   "mcpServers": {
     "context7": {
@@ -22,10 +23,7 @@
     "codegraph": {
       "type": "stdio",
       "command": "codegraph",
-      "args": [
-        "serve",
-        "--mcp"
-      ],
+      "args": {{ $services.graph | toPrettyJson | indent 6 | trim }},
       "directTools": true
     },
     "agentmemory-vault": {
@@ -33,7 +31,7 @@
       "type": "stdio",
       "command": "python3",
       "args": [
-        "{{ .chezmoi.homeDir }}/AgentMemory/scripts/agent_memory_mcp.py"
+        {{ $services.vault | toJson }}
       ],
       "directTools": true
     },
