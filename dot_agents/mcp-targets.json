@@ -1,33 +1,178 @@
 {
-  "version": 1,
-  "omp": {
-    "native": [
-      "agentmemory-vault",
-      "ai-memory",
-      "codegraph",
-      "cua-driver",
-      "picklab",
-      "sentry",
-      "stripe",
-      "vercel"
-    ],
-    "externallyImported": [
-      "context7"
-    ],
-    "pluginRetained": [],
-    "suppressed": [
-      "agentmemory_vault",
-      "context7:context7",
-      "supabase",
-      "stripe:stripe",
-      "vercel:vercel",
-      "github:github",
-      "vgv-ai-flutter-plugin:very-good-cli",
-      "vgv-ai-flutter-plugin:dart",
-      "openaideveloperdocs",
-      "openaiDeveloperDocs",
-      "supabase-computer-builder",
-      "agentmemory"
-    ]
+  "version": 2,
+  "services": {
+    "ai-memory": {
+      "url": "http://127.0.0.1:49374/mcp"
+    },
+    "agentmemory-vault": {
+      "command": "python3",
+      "args": [
+        "~/AgentMemory/scripts/agent_memory_mcp.py"
+      ]
+    },
+    "codegraph": {
+      "command": "codegraph",
+      "args": [
+        "serve",
+        "--mcp"
+      ]
+    },
+    "context7": {
+      "url": "https://mcp.context7.com/mcp"
+    }
+  },
+  "clients": {
+    "codex": {
+      "path": "~/.codex/config.toml",
+      "mode": "local",
+      "services": [
+        "ai-memory",
+        "agentmemory-vault",
+        "codegraph",
+        "context7"
+      ],
+      "alias": {
+        "agentmemory-vault": "agentmemory_vault"
+      }
+    },
+    "claude": {
+      "path": "~/.claude.json",
+      "mode": "cli",
+      "services": [
+        "ai-memory",
+        "agentmemory-vault",
+        "codegraph"
+      ],
+      "plugins": {
+        "context7": "context7@claude-plugins-official"
+      }
+    },
+    "pi": {
+      "path": "~/.pi/agent/mcp.json",
+      "mode": "template",
+      "services": [
+        "agentmemory-vault",
+        "codegraph",
+        "context7"
+      ],
+      "extensions": {
+        "ai-memory": "~/.pi/agent/extensions/ai-memory-pi.ts"
+      },
+      "extra": [
+        "chrome-devtools",
+        "stripe"
+      ]
+    },
+    "omp": {
+      "path": "~/.omp/agent/mcp.json",
+      "mode": "template",
+      "services": [
+        "ai-memory",
+        "agentmemory-vault",
+        "codegraph",
+        "context7"
+      ],
+      "extra": [
+        "cua-driver",
+        "picklab",
+        "sentry",
+        "stripe",
+        "vercel"
+      ],
+      "suppressed": [
+        "agentmemory_vault",
+        "context7:context7",
+        "supabase",
+        "stripe:stripe",
+        "vercel:vercel",
+        "github:github",
+        "vgv-ai-flutter-plugin:very-good-cli",
+        "vgv-ai-flutter-plugin:dart",
+        "openaideveloperdocs",
+        "openaiDeveloperDocs",
+        "supabase-computer-builder",
+        "agentmemory"
+      ]
+    },
+    "grok": {
+      "path": "~/.grok/config.toml",
+      "mode": "toml",
+      "services": [
+        "ai-memory",
+        "agentmemory-vault",
+        "codegraph",
+        "context7"
+      ]
+    },
+    "antigravity": {
+      "path": "~/.gemini/config/mcp_config.json",
+      "mode": "cli",
+      "services": [
+        "ai-memory",
+        "agentmemory-vault",
+        "codegraph",
+        "context7"
+      ]
+    },
+    "copilot": {
+      "path": "~/.copilot/mcp-config.json",
+      "mode": "template",
+      "services": [
+        "ai-memory",
+        "agentmemory-vault",
+        "codegraph",
+        "context7"
+      ],
+      "tools": {
+        "ai-memory": [
+          "memory_query",
+          "memory_read_page",
+          "memory_briefing",
+          "memory_recent"
+        ],
+        "agentmemory-vault": [
+          "list_memory_docs",
+          "read_memory_doc",
+          "search_memory"
+        ],
+        "codegraph": [
+          "codegraph_explore"
+        ],
+        "context7": [
+          "resolve-library-id",
+          "query-docs"
+        ]
+      }
+    },
+    "cursor": {
+      "path": "~/.cursor/mcp.json",
+      "mode": "local",
+      "services": [
+        "ai-memory",
+        "agentmemory-vault",
+        "codegraph",
+        "context7"
+      ]
+    },
+    "opencode": {
+      "path": "~/.config/opencode/opencode.jsonc",
+      "mode": "template",
+      "services": [
+        "ai-memory",
+        "agentmemory-vault",
+        "codegraph",
+        "context7"
+      ]
+    },
+    "vscode": {
+      "path": "~/.config/Code/User/mcp.json",
+      "mode": "template",
+      "services": [
+        "ai-memory",
+        "agentmemory-vault",
+        "codegraph",
+        "context7"
+      ]
+    }
   }
 }

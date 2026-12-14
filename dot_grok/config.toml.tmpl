@@ -36,7 +36,11 @@ default_skills_installs_purged = true
 [[marketplace.sources]]
 name = "xAI Official"
 git = "https://github.com/xai-org/plugin-marketplace.git"
-
-[mcp_servers.ai-memory]
-url = "http://127.0.0.1:49374/mcp"
+{{ $services := includeTemplate "agent-services.json" . | fromJson -}}
+{{ range $name := $services.clients.grok.services }}
+[mcp_servers.{{ $name }}]
+{{ range $key, $value := index $services.servers $name -}}
+{{ $key }} = {{ $value | toJson }}
+{{ end -}}
 enabled = true
+{{ end -}}

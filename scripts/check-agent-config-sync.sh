@@ -25,6 +25,11 @@ for tool in "${required[@]}"; do
   fi
 done
 
+if ! python3 -c 'import tomllib' 2>/dev/null; then
+  echo "agent-config-sync: MCP checks require Python 3.11 or later" >&2
+  exit 1
+fi
+
 python3 "$ROOT/scripts/check-hermes-policy.py"
 
 CHECK_MODULE_DIR="$ROOT/scripts/check"

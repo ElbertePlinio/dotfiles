@@ -1,14 +1,21 @@
 {{- $services := includeTemplate "agent-services.json" . | fromJson -}}
 {
   "mcpServers": {
-    "context7": {
-      "type": "http",
-      "url": "https://mcp.context7.com/mcp",
-      "headers": {
-        "CONTEXT7_API_KEY": {{ includeTemplate "secret" "context7_api_key" | toJson }}
-      },
-      "directTools": true
-    },
+    {{- range $name := $services.clients.pi.services }}
+    {{- $server := index $services.servers $name }}
+    {{- $_ := set $server "directTools" true }}
+    {{- if hasKey $server "url" }}
+    {{- $_ := set $server "type" "http" }}
+    {{- else }}
+    {{- $_ := set $server "type" "stdio" }}
+    {{- end }}
+    {{- if eq $name "context7" }}
+    {{- $_ := set $server "headers" (dict "CONTEXT7_API_KEY" (includeTemplate "secret" "context7_api_key")) }}
+    {{- else if eq $name "agentmemory-vault" }}
+    {{- $_ := set $server "toolPrefix" "none" }}
+    {{- end }}
+    {{ $name | toJson }}: {{ $server | toJson }},
+    {{- end }}
     "chrome-devtools": {
       "command": "npx",
       "args": [
@@ -17,21 +24,6 @@
         "--slim",
         "--headless",
         "--no-usage-statistics"
-      ],
-      "directTools": true
-    },
-    "codegraph": {
-      "type": "stdio",
-      "command": "codegraph",
-      "args": {{ $services.graph | toPrettyJson | indent 6 | trim }},
-      "directTools": true
-    },
-    "agentmemory-vault": {
-      "toolPrefix": "none",
-      "type": "stdio",
-      "command": "python3",
-      "args": [
-        {{ $services.vault | toJson }}
       ],
       "directTools": true
     },

@@ -3,10 +3,12 @@ import json
 from pathlib import Path
 import sys
 
+import mcp_registry as mcp
+
 ROOT = Path(sys.argv[1])
 SPECS = json.loads((ROOT / "scripts/check/clients.json").read_text())
 RULE = (ROOT / ".chezmoitemplates/agents-routing.md").read_text().strip()
-SERVICES = (("ai-memory", "ai_memory"), ("agentmemory-vault", "agentmemory_vault", "agentmemory"), ("codegraph",))
+CLIENTS, SERVICES = mcp.registry(ROOT)
 
 
 def read(path):
@@ -31,14 +33,6 @@ def config(path):
         return None
 
 
-def service(servers, names, disabled):
-    matches = [servers[k] for k in names if k in servers and k not in disabled]
-    active = [m for m in matches if isinstance(m, dict) and m.get("enabled", True) and not m.get("disabled")]
-    if len(active) > 1:
-        return "duplicate"
-    return "set" if active else "absent"
-
-
 def skills(client, manifest):
     spec = manifest.get("harnesses", {}).get(client)
     count = "?"
@@ -49,19 +43,20 @@ def skills(client, manifest):
     return count
 
 
-def connections(mcp):
-    data = config(mcp)
-    cols = ["?"] * 3
-    plugins = "?"
-    if isinstance(data, dict):
-        servers = data.get("mcp_servers", data.get("mcpServers", data.get("mcp")))
-        if isinstance(servers, dict):
-            disabled = data.get("disabledServers") or []
-            cols = [service(servers, names, disabled) for names in SERVICES]
-        enabled = data.get("plugins", data.get("enabledPlugins"))
-        if isinstance(enabled, dict):
-            plugins = str(len(enabled))
-    return cols, plugins
+def connections(client):
+    spec = CLIENTS.get(client)
+    unknown = ["?"] * len(mcp.CORE)
+    if not spec:
+        return unknown, "?"
+    try:
+        data = mcp.read_optional(spec)
+        settings = (config("~/.claude/settings.json") or {}) if client == "claude" else data
+        plugins = settings.get("plugins", settings.get("enabledPlugins"))
+        count = str(len(plugins)) if isinstance(plugins, dict) else "?"
+        states = [mcp.state(client, spec, data, key, SERVICES[key], plugins or {}) for key in mcp.CORE]
+        return states, count
+    except mcp.INVALID:
+        return unknown, "?"
 
 
 def has_capture(value):
@@ -93,10 +88,10 @@ def capture_state(path):
 
 
 def inspect(client, files, manifest):
-    rules, mcp, hook = files
+    rules, hook = files
     policy = {0: "missing", 1: "set"}.get(read(rules).count(RULE), "duplicate") if rules else "?"
     count = skills(client, manifest)
-    cols, plugins = connections(mcp)
+    cols, plugins = connections(client)
     capture = capture_state(hook)
     return [client, policy, count, *cols, capture, plugins]
 
@@ -104,8 +99,8 @@ def inspect(client, files, manifest):
 if __name__ == "__main__":
     manifest = config("~/.agents/skill-targets.json") or {}
     print("Local files only. ? = unverified. Plugin count includes disabled entries.")
-    print("Native extensions, inherited tools and running processes need a separate check.")
-    for row in [["client", "policy", "skills", "memory", "vault", "graph", "capture", "plugins"]]+[
+    print("Check running tools separately.")
+    for row in [["client", "policy", "skills", "memory", "vault", "graph", "context7", "capture", "plugins"]]+[
         inspect(client, files, manifest) for client, files in SPECS.items()
     ]:
         print(" ".join(f"{v:<12}" for v in row).rstrip())

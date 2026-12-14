@@ -1,0 +1,8 @@
+{{- $services := includeTemplate "agent-services.json" . | fromJson -}}
+{{- $servers := dict -}}
+{{- range $name := $services.clients.vscode.services -}}
+{{-   $server := index $services.servers $name -}}
+{{-   $_ := set $server "type" (ternary "http" "stdio" (hasKey $server "url")) -}}
+{{-   $_ := set $servers $name $server -}}
+{{- end -}}
+{{ dict "servers" $servers "inputs" (list) | toPrettyJson }}
