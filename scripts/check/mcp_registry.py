@@ -194,6 +194,9 @@ def client_data(root, name, spec, live):
     if live:
         path = Path(spec["path"]).expanduser()
         if not path.exists() and not path.is_symlink():
+            if name in ("pi", "vscode") and (path.parent / "settings.json").is_file():
+                print(f"ERR: {name} profile lacks its managed MCP file")
+                raise ValueError()
             print(f"SKIP: {name} has no user MCP file")
             return
         data = read_config(spec)
@@ -234,7 +237,8 @@ def check(root, live, ignored=()):
     failed = False
     for name, spec in clients.items():
         try:
-            if live and spec["path"].removeprefix("~/") in ignored:
+            path = Path(spec["path"].removeprefix("~/"))
+            if live and any(str(part) in ignored for part in (path, *path.parents)):
                 print(f"SKIP: {name} MCP file is ignored locally")
                 continue
             check_client(root, name, spec, services, live)

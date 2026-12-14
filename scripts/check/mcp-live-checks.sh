@@ -177,6 +177,16 @@ check_live_portable_links() {
     || err 'portable skill links failed validation'
 }
 
+# chezmoi lists the ignored parent alone for a directory pattern.
+ignored_target() {
+  local relative="$1" paths="$2"
+  while :; do
+    [[ $'\n'"$paths"$'\n' == *$'\n'"$relative"$'\n'* ]] && return 0
+    [[ "$relative" == */* ]] || return 1
+    relative="${relative%/*}"
+  done
+}
+
 check_live_primary_global_targets() {
   local target_root="${1:-$HOME}"
   local -a targets=(
@@ -210,7 +220,7 @@ check_live_primary_global_targets() {
   local -a managed=()
   ignored="$(chezmoi "${SRC[@]}" --destination "$target_root" ignored 2>/dev/null || true)"
   for target in "${targets[@]}"; do
-    if grep -Fxq -- "${target#"$target_root"/}" <<<"$ignored"; then
+    if ignored_target "${target#"$target_root"/}" "$ignored"; then
       pass "live target ignored on this machine: $target"
     else
       managed+=("$target")

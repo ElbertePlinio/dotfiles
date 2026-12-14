@@ -11,7 +11,7 @@ check_live_pi_enabled_models() {
 }
 
 mcp_ignored() {
-  grep -Fxq -- "${1#"$HOME"/}" <<<"$live_ignored"
+  ignored_target "${1#"$HOME"/}" "$live_ignored"
 }
 
 check_live_opencode_config() {
