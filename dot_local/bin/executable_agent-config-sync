@@ -3,13 +3,14 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF' >&2
-Usage: agent-config-sync <check|check-live|apply|sync|doctor|parity>
+Usage: agent-config-sync <check|check-live|apply|sync|doctor|parity|connect>
 
   check       Validate the dotfiles source
   check-live  Read-only checks of live agent configuration
   apply       Source check, full guarded chezmoi apply, then live check
   sync        Fast-forward dotfiles and AgentMemory, then run apply
   parity      Report configured capabilities without reading credentials into output
+  connect     Add missing core MCP services to existing default profiles
   doctor      Diagnose required local agent harness configuration
 
 Every full apply runs scripts/apply-guard.sh first. It stops the apply when a
@@ -169,7 +170,8 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     check-live) cmd_check_live ;;
     apply) cmd_apply ;;
     sync) cmd_sync ;;
-    parity) python3 "$SOURCE/scripts/check/parity.py" "$SOURCE" ;;
+    parity) python3 -B "$SOURCE/scripts/check/parity.py" "$SOURCE" ;;
+    connect) python3 -B "$SOURCE/scripts/check/connect_mcp.py" "$SOURCE" ;;
     doctor) shift; cmd_doctor "$@" ;;
     *) usage ;;
   esac

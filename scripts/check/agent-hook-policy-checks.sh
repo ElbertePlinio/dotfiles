@@ -121,8 +121,9 @@ check_agent_hook_policy() {
     pass 'managed Pi and OMP extensions have no complexity or delegation hook'
   fi
 
-  check_opencode_hook_policy "$ROOT/dot_config/opencode/private_opencode.jsonc" 'OpenCode config'
-  if [[ "$(cd "$ROOT/dot_config/opencode" && find . -mindepth 1 | LC_ALL=C sort)" == $'./AGENTS.md.tmpl\n./private_opencode.jsonc' ]]; then
+  chezmoi "${SRC[@]}" execute-template --file "$ROOT/dot_config/opencode/private_opencode.jsonc.tmpl" >"$TMP/opencode.json"
+  check_opencode_hook_policy "$TMP/opencode.json" 'OpenCode config'
+  if [[ "$(cd "$ROOT/dot_config/opencode" && find . -mindepth 1 | LC_ALL=C sort)" == $'./AGENTS.md.tmpl\n./private_opencode.jsonc.tmpl' ]]; then
     pass 'OpenCode source manages only its global config and instructions'
   else
     err 'OpenCode source manages unexpected files'
@@ -139,7 +140,7 @@ check_agent_hook_policy() {
     /^\[/ { active=0 }
     active && /^hooks[[:space:]]*=[[:space:]]*false$/ { disabled=1 }
     END { exit disabled ? 1 : 0 }
-  ' "$ROOT/dot_grok/config.toml"; then
+  ' "$ROOT/dot_grok/config.toml.tmpl"; then
     pass 'Grok keeps Claude hook compatibility enabled'
   else
     err 'Grok disables the Claude hook source'
@@ -262,7 +263,7 @@ check_hook_policy_detection() {
     fi
   done
   jq '.plugin = ["@pickforge/pickcheck"] | del(.mcp)' \
-    "$ROOT/dot_config/opencode/private_opencode.jsonc" >"$fixture"
+    "$TMP/opencode.json" >"$fixture"
   if (fail=0; check_opencode_hook_policy "$fixture" fixture >/dev/null 2>&1; [[ "$fail" -ne 0 ]]) \
     && [[ "$(check_opencode_hook_policy "$fixture" fixture 2>&1 | grep -c '^ERR')" -eq 2 ]]; then
     pass 'OpenCode policy rejects a seeded complexity plugin and a lost MCP server'

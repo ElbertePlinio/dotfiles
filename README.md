@@ -69,7 +69,7 @@ chezmoi cd                           # open the source repository
   - Global Codex adapter: `~/.codex/AGENTS.md` (unrestricted `codex` shell wrapper)
   - Other harness adapters: Grok, Pi, OMP
   - Portable skills: `~/.agents/skills` (canonical). Each harness gets a skill through a `symlink_<skill>` file in its skills directory; `dot_agents/skill-targets.json.tmpl` derives the registry from those links
-  - Sync CLI: `agent-config-sync` (`check` | `check-live` | `apply` | `sync` | `doctor`)
+  - Sync CLI: `agent-config-sync` (`check` | `check-live` | `apply` | `sync` | `doctor` | `parity` | `connect`)
   - Skills, prompts, and harness configuration are plaintext and meant to be read. See [Secrets](#secrets-age-encryption) for the encrypted key bundle.
   - Runtime state: credentials, sessions, histories, caches, plugins, and usage state remain machine-owned
 
@@ -104,23 +104,26 @@ Use `--limpar-midia` for one run or create `limpar-midia` under
 `${XDG_STATE_HOME:-$HOME/.local/state}/liberar-espaco` to opt into scheduled cleanup.
 The `preservar-midia` marker there always wins.
 
+### Shared agent services
+
+Use Python 3.11 or later. Run `agent-config-sync parity` to compare local declarations.
+Run `agent-config-sync connect` once after initializing the default profiles, then run `agent-config-sync check-live`.
+The separate connect step only adds missing services. Review [client ownership and recovery](docs/agent-parity.md) first.
+
 ### Agent doctor
 
 Each computer declares only the harnesses, Pi providers, MCP servers, and
-standalone pi-kit lane routes it requires in the deliberately unmanaged
-`~/.config/agent-config-sync/doctor.json`. The example below reflects the
-current pi-kit setup: `openai-codex` selectors dispatch
-through Pi's native route, while the Anthropic Fable/Opus selectors
-dispatch through genuine Claude Code child processes — Anthropic is the
-Claude Code route, never a Pi provider. Core Pi has no MCP of its own, so only
-`pickforge-lanes` under `mcp.claude` is required here:
+standalone pi-kit lane routes it requires in `~/.config/agent-config-sync/doctor.json`.
+The example checks optional lane availability. It does not select a route.
+Use T3 first, then native providers. Pi requires an explicit request.
+Claude Code uses its own agents.
 
 ```json
 {
   "version": 1,
   "harnesses": ["claude", "codex", "pi", "ollama"],
   "providers": {"pi": ["openai-codex"]},
-  "mcp": {"claude": ["pickforge-lanes"]},
+  "mcp": {"claude": ["agentmemory-vault"]},
   "lanes": {
     "pi": ["openai-codex/gpt-6.3-astra", "openai-codex/gpt-6.1-sol"],
     "claude-code": ["anthropic/claude-fable-5-2", "anthropic/claude-opus-5-5"]
@@ -180,7 +183,7 @@ Human output uses symbols and automatic terminal colors. `NO_COLOR` and
 starts MCP OAuth, executes stdio MCP servers or configured credential commands,
 dispatches a real Pi or Claude Code lane, prints credential values, wrapper
 contents, or child process output, or claims that locally detected
-credentials are remotely valid. Requiring `pickforge-lanes` under
+credentials are remotely valid. Requiring `agentmemory-vault` under
 `mcp.claude` reuses the existing generic MCP static check: it verifies the
 server is registered and its command is executable, nothing more — `--deep`
 still refuses to execute stdio MCP transports. Live lane dispatch (actually

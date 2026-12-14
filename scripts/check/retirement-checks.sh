@@ -34,7 +34,8 @@ check_active_retired_references() {
     --glob '!.chezmoiremove' \
     --glob '!scripts/check-agent-config-sync.sh' \
     --glob '!scripts/check/**' \
-    --glob '!dot_config/opencode/private_opencode.jsonc' \
+    --glob '!dot_config/opencode/private_opencode.jsonc.tmpl' \
+    --glob '!dot_agents/mcp-targets.json' \
     'claude-personal|claude-default|claude-profile|agentProfile|agent-profiles|Projects/Personal/\.codex|\.agent-safety|superpowers|\brtk\b|RTK\.md|\bfrun\b|caveman|cavecrew|\bfactory\b|\bdroid\b|(?<![\w-])(?<!\.config/opencode/)(?!opencode/opencode\.jsonc)opencode(?!-[Gg]o)(?![\w-])' \
     .)"; then
     err 'active source contains retired harness/profile/tooling references'

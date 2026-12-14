@@ -1,0 +1,61 @@
+# Shared agent services
+
+The four shared capabilities are project memory, the preferences vault, code search and library documentation.
+Edit [the registry](../dot_agents/mcp-targets.json) in the chezmoi source. Use Python 3.11 or later for TOML checks.
+Keep shared definitions public. Only Pi renders existing private headers from the age bundle.
+Never copy another profile's credentials, tool approvals, sessions or history.
+
+| Client | Owner and format | Exceptions |
+| --- | --- | --- |
+| [Codex](https://developers.openai.com/codex/mcp/) | Local user TOML, `mcp_servers` | The vault uses an underscore. Preserve local headers. |
+| [Claude Code](https://code.claude.com/docs/en/mcp) | Native `mcp add-json --scope user` in `~/.claude.json` | Context7 uses its plugin. Settings alone cannot register user servers. |
+| Grok | Generated TOML on install, native user CLI for existing profiles | Preserve local privacy settings. Check imports with `grok mcp list --json`. |
+| Pi | Private generated JSON | The extension already exposes project memory. |
+| OMP | Generated JSON | Import Context7 from Codex. Keep duplicate aliases suppressed. |
+| [Antigravity](https://antigravity.google/docs/cli/mcp/) | Native `agy mcp add` | HTTP uses `serverUrl`. |
+| [Copilot CLI](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-mcp-servers) | Private generated JSON | Only list read tools. |
+| Cursor | Local user JSON | Keep workspace arguments for CodeGraph. |
+| [OpenCode](https://opencode.ai/docs/mcp-servers) | Generated strict JSON | Use remote URLs and local command arrays. |
+| [VS Code](https://code.visualstudio.com/docs/agent-customization/mcp-servers) | Generated Linux user JSON | Use `servers` and `inputs`. |
+
+T3 uses the active provider's tools. Check the session before adding any T3 server.
+Manage T3 overrides with its own MCP tools. A blank global list does not mean the session lacks tools.
+The registry does not grant access to any paid service. Existing client-specific integrations stay in their adapters.
+
+## Installation and recovery
+
+1. Initialize each intended default profile. Close clients that write their configuration. Keep a private local backup.
+2. Run `agent-config-sync check` and `agent-config-sync parity`. Check for local edits before a guarded apply.
+3. Run `agent-config-sync connect` for existing local profiles. Run this separately from a full apply. Missing profiles are skipped.
+4. Run `agent-config-sync check-live` and repeat `parity`. Restart the clients. Confirm availability with their MCP listings.
+
+Connect refuses conflicting commands, disabled entries, malformed files, symlinked profiles and redirected account homes it detects.
+It checks all profiles before writing. A native command failure can leave earlier additions in place.
+Correct the local conflict and rerun. Running connect again leaves matching services alone.
+Codex adds TOML tables without starting OAuth. Cursor merges JSON. Both validate the result before replacing the file.
+Claude, Grok and Antigravity write through their own CLIs. Never force a scoped apply over local settings.
+
+Parity checks declarations. An import checks the upstream file. An extension checks its local adapter.
+A plugin checks its enabled setting. None of these proves a successful tool call.
+A question mark means unverified. An absent client file has no local declarations.
+A local profile with only part of the required set fails the live check.
+
+For rollback, revert the source change and reapply only verified managed targets.
+Remove only registrations added in this run using the client's user scope. Compare with the private backup first.
+Restore a whole file only when you can prove it has no newer local changes.
+
+## Shared behavior
+
+Codex supports [hooks](https://developers.openai.com/codex/hooks/) and [plugins](https://developers.openai.com/plugins/build/plugins).
+Grok 1.0.112 documents TOML, plugin discovery and hook compatibility in its bundled user guide,
+chapters 07, 09 and 10. Verify the installed format with `grok mcp add --help` and `grok inspect --json`.
+Inspect locally. Raw output can contain private data.
+
+Use shared model and effort guidance. Query the live catalog instead of copying a model table.
+Keep automatic delegation and complexity hooks retired. Preserve capture and workflow checks where supported.
+Use the same Context7 lookup procedure across adapters. Keep native reviewer definitions where the client supports them.
+Portable skills supply the common roles and commands. Do not mirror every native subagent or add parallel slash commands.
+
+Hermes has no managed MCP profile. Keep its optional prompt and portable skill links.
+The retired SOUL template and private skills tree are absent. Legacy bridge exclusions protect local runtime state.
+Do not delete live Hermes content or remove the guarded retirement list.

@@ -1,5 +1,5 @@
-{
-  "vault": {{ joinPath .chezmoi.homeDir "AgentMemory/scripts/agent_memory_mcp.py" | toJson }},
-  "memory": "http://127.0.0.1:49374/mcp",
-  "graph": ["serve", "--mcp"]
-}
+{{- $registry := include "dot_agents/mcp-targets.json" | fromJson -}}
+{{- $vault := index $registry.services "agentmemory-vault" -}}
+{{- $path := joinPath .chezmoi.homeDir (trimPrefix "~/" (first $vault.args)) -}}
+{{- $_ := set $vault "args" (list $path) -}}
+{{- dict "clients" $registry.clients "servers" $registry.services "vault" $path "memory" (index $registry.services "ai-memory").url | toJson -}}

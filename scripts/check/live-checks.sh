@@ -16,7 +16,7 @@ check_live_opencode_config() {
     pass "live OpenCode config not yet applied: $config"
   elif [[ -L "$config" || ! -f "$config" ]]; then
     err "live OpenCode config must be a managed regular file: $config"
-  elif cmp -s "$config" "$ROOT/dot_config/opencode/private_opencode.jsonc"; then
+  elif chezmoi "${SRC[@]}" verify "$config" >/dev/null 2>&1; then
     pass 'live OpenCode config matches canonical source'
   else
     err 'live OpenCode config differs from canonical source'

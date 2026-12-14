@@ -120,6 +120,7 @@ check_retired_reference_scanner_regressions
 check_apply_guard
 check_coowned_instructions
 check_sync_command_flow
+check_mcp_registration
 check_pickforge_lanes_deployment
 if python3 "$ROOT/scripts/test-lanes-hooks-config.py" >"$TMP/lanes-hooks-config.log" 2>&1; then
   pass "Lanes notification hooks track lifecycle and rearm with harness wake support"
@@ -164,6 +165,8 @@ for routing_rule in \
   'Consider the whole eligible pool, not just the parent provider.' \
   'Prefer GPT-6.3 Astra as coordinator when choosing a lead.' \
   'Use T3 Code first for delegation.' \
+  'Run resolve-library-id' \
+  'Run query-docs' \
   'Never route Neon through Pi.' \
   'Keep sessions focused, below 272K, with Fast off.' \
   'Treat the catalog'\''s Budget pressure score as a practical API or subscription resource prior' \

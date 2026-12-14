@@ -16,29 +16,8 @@ check_mcp_registry_and_config() {
     return
   fi
 
-  if jq -e '
-    def unique_nonempty_strings:
-      type == "array"
-      and all(.[]; type == "string" and length > 0)
-      and (length == (unique | length));
-
-    type == "object"
-    and keys == ["omp", "version"]
-    and .version == 1
-    and (.omp
-      | type == "object"
-      and keys == ["externallyImported", "native", "pluginRetained", "suppressed"]
-      and all(
-        .native,
-        .externallyImported,
-        .pluginRetained,
-        .suppressed;
-        unique_nonempty_strings)
-      and all(.native[], .externallyImported[]; contains(":") | not))
-  ' "$MCP_REGISTRY" >/dev/null; then
-    pass 'MCP target registry shape valid'
-  else
-    err 'MCP target registry shape invalid'
+  if ! python3 -B "$ROOT/scripts/check/mcp_registry.py" "$ROOT" "$MODE"; then
+    err 'MCP capability checks failed'
   fi
 
   if jq -e '
@@ -190,25 +169,6 @@ check_mcp_registry_and_config() {
   else
     err 'OMP MCP contains a suspicious literal token, secret, or key value'
   fi
-  if jq -e -n --slurpfile registry "$MCP_REGISTRY" --slurpfile config "$OMP_MCP" '
-    ($registry[0].omp.native | sort)
-    ==
-    ($config[0].mcpServers | keys | sort)
-  ' >/dev/null; then
-    pass 'registry native OMP names match mcpServers'
-  else
-    err 'registry native OMP names do not match mcpServers'
-  fi
-
-  if jq -e -n --slurpfile registry "$MCP_REGISTRY" --slurpfile config "$OMP_MCP" '
-    ($registry[0].omp.suppressed | sort)
-    ==
-    ($config[0].disabledServers | sort)
-  ' >/dev/null; then
-    pass 'registry suppressed names match disabledServers'
-  else
-    err 'registry suppressed names do not match disabledServers'
-  fi
 }
 
 check_live_portable_links() {
@@ -227,6 +187,7 @@ check_live_primary_global_targets() {
     "${target_root}/.copilot/mcp-config.json"
     "${target_root}/.agents/skills"
     "${target_root}/.agents/skill-targets.json"
+    "${target_root}/.agents/mcp-targets.json"
     "${target_root}/.codex/AGENTS.md"
     "${target_root}/.pi/agent/AGENTS.md"
     "${target_root}/.grok/AGENTS.md"
