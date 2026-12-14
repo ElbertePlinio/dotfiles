@@ -328,7 +328,10 @@ check_live_agent_hook_policy() {
     pass 'live Pi settings do not load the pickcheck extension'
   fi
 
-  check_opencode_hook_policy "$HOME/.config/opencode/opencode.jsonc" 'live OpenCode config'
+  local config="$HOME/.config/opencode/opencode.jsonc"
+  if [[ -f "$config" ]] && ! mcp_ignored "$config"; then
+    check_opencode_hook_policy "$config" 'live OpenCode config'
+  fi
 
   if grok inspect --json 2>/dev/null | jq -e --arg pattern "$AGENT_HOOK_FORBIDDEN_PATTERN" '
     [.hooks[] | select((.target // "") + " " + (.command // "") | test($pattern))] | length == 0

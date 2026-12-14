@@ -33,6 +33,7 @@ chezmoi apply
 
 # 7. The live hook check needs Grok CLI. Source checks need Bun, ripgrep and Zsh.
 exec zsh
+agent-config-sync connect
 agent-config-sync check-live
 ```
 
@@ -107,7 +108,8 @@ The `preservar-midia` marker there always wins.
 ### Shared agent services
 
 Use Python 3.11 or later. Run `agent-config-sync parity` to compare local declarations.
-Run `agent-config-sync connect` once after initializing the default profiles, then run `agent-config-sync check-live`.
+Run `agent-config-sync connect` after initializing the default profiles, then run `agent-config-sync apply`.
+A missing registration can fail the live check after apply has installed the managed files.
 The separate connect step only adds missing services. Review [client ownership and recovery](docs/agent-parity.md) first.
 
 ### Agent doctor

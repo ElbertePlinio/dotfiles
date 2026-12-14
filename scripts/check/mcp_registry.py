@@ -62,22 +62,26 @@ def validate_services(servers):
 
 
 def validate_spec(name, spec):
-    groups = ("services", "imports", "plugins", "extensions")
+    groups = ("services", "plugins", "extensions")
     entries = [key for group in groups for key in spec.get(group, [])]
     require(sorted(entries) == sorted(CORE))
     require(spec.keys() <= {*groups, "alias", "mode", "path", "extra", "suppressed", "tools"})
     validate_routes(name, spec)
-    for field in ("extra", "suppressed"):
-        values = spec.get(field, [])
-        require(isinstance(values, list) and all(isinstance(k, str) and k for k in values))
-        require(len(values) == len(set(values)) and set(values).isdisjoint(CORE))
+    validate_extras(spec)
     if name in LOCAL:
         require(spec["path"] == LOCAL[name])
-        require(spec["mode"] == ("local" if name == "cursor" else "cli"))
+        require(spec["mode"] == ("local" if name in ("cursor", "codex") else "cli"))
     else:
         require(spec["mode"] == ("toml" if name == "grok" else "template"))
     for key, value in spec.get("alias", {}).items():
         require(key in spec["services"] and value == key.replace("-", "_"))
+
+
+def validate_extras(spec):
+    for field in ("extra", "suppressed"):
+        values = spec.get(field, [])
+        require(isinstance(values, list) and all(isinstance(k, str) and k for k in values))
+        require(len(values) == len(set(values)) and set(values).isdisjoint(CORE))
 
 
 def validate_routes(name, spec):
@@ -85,7 +89,6 @@ def validate_routes(name, spec):
     routes = {
         "plugins": {"claude": {"context7": "context7@claude-plugins-official"}},
         "extensions": {"pi": {"ai-memory": "~/.pi/agent/extensions/ai-memory-pi.ts"}},
-        "imports": {"omp": {"context7": "codex"}},
     }
     for kind, providers in routes.items():
         require(spec.get(kind, {}) == providers.get(name, {}))
@@ -101,6 +104,13 @@ def read_config(spec):
     return parse(path, Path(path).expanduser().read_text())
 
 
+def read_optional(spec):
+    try:
+        return read_config(spec)
+    except FileNotFoundError:
+        return {}
+
+
 def servers_for(name, data):
     servers = data.get(TABLES.get(name, "mcpServers"), {})
     require(isinstance(servers, dict))
@@ -114,8 +124,11 @@ def enabled(data, key, server):
 
 def matches(name, server, expected):
     if "url" in expected:
-        return ("command" not in server and server.get("url", server.get("serverUrl")) == expected["url"]
-                and server.get("type", "http") == ("remote" if name == "opencode" else "http"))
+        field = "serverUrl" if name == "antigravity" else "url"
+        if server.keys() & {"command", "url", "serverUrl"} != {field}:
+            return False
+        kind = "remote" if name == "opencode" else "http"
+        return server[field] == expected["url"] and server.get("type", "http") == kind
     args = server.get("args", [])
     require(isinstance(args, list))
     if name == "cursor" and args[-2:] == ["--path", "${workspaceFolder}"]:
@@ -129,30 +142,33 @@ def matches(name, server, expected):
     return server.get("type", kind) == kind and command == expected["command"] and args == expected["args"]
 
 
-def indirect(spec, key, plugins, expected):
+def indirect(spec, key, plugins):
     if key in spec.get("plugins", {}):
         return "plugin" if plugins.get(spec["plugins"][key]) is True else "absent"
     if key in spec.get("extensions", {}):
         extension = Path(spec["extensions"][key]).expanduser()
         return "extension" if extension.is_file() and "tools/list" in extension.read_text() else "absent"
-    source = spec["imports"][key]
-    try:
-        data = read_config({"path": LOCAL[source]})
-    except FileNotFoundError:
-        return "absent"
-    upstream = state(source, {"services": [key]}, data, key, expected, {})
-    return "import" if upstream == "set" else upstream
+    raise ValueError("unknown provider")
+
+
+def aliases_for(name, servers, key, expected):
+    aliases = {key, key.replace("-", "_")}
+    # The old vault alias also names an unrelated package in some profiles.
+    if key == "agentmemory-vault" and "agentmemory" in servers:
+        if matches(name, servers["agentmemory"], expected):
+            aliases.add("agentmemory")
+    return aliases
 
 
 def state(name, spec, data, key, expected, plugins):
     servers = servers_for(name, data)
     target = spec.get("alias", {}).get(key, key)
-    aliases = {key, key.replace("-", "_")}
+    aliases = aliases_for(name, servers, key, expected)
     active = [k for k in aliases & servers.keys() if enabled(data, k, servers[k])]
     if key in data.get("disabledServers", []):
         return "disabled"
     if key not in spec["services"]:
-        return "duplicate" if active else indirect(spec, key, plugins, expected)
+        return "duplicate" if active else indirect(spec, key, plugins)
     if len(active) > 1:
         return "duplicate"
     if target not in active:
@@ -174,10 +190,11 @@ def validate_render(name, spec, data):
         require(all(servers[k].get("directTools") is True for k in spec["services"]))
 
 
-def check_client(root, name, spec, services, live):
+def client_data(root, name, spec, live):
     if live:
-        if name in LOCAL and not Path(spec["path"]).expanduser().exists():
-            print(f"SKIP: {name} has no local profile")
+        path = Path(spec["path"]).expanduser()
+        if not path.exists() and not path.is_symlink():
+            print(f"SKIP: {name} has no user MCP file")
             return
         data = read_config(spec)
     elif name in TEMPLATES:
@@ -186,22 +203,30 @@ def check_client(root, name, spec, services, live):
         return
     if not live or (name in TEMPLATES and name != "grok"):
         validate_render(name, spec, data)
+    return data
+
+
+def check_client(root, name, spec, services, live):
+    data = client_data(root, name, spec, live)
+    if data is None:
+        return
     plugins = {}
     if name == "claude":
-        plugins = read_config({"path": "~/.claude/settings.json"})["enabledPlugins"]
+        plugins = read_optional({"path": "~/.claude/settings.json"}).get("enabledPlugins", {})
+    failures = []
     for key in CORE:
-        if not live and key in spec.get("imports", {}):
-            continue
         if not live and key in spec.get("extensions", {}):
             require("tools/list" in (root / "dot_pi/agent/extensions/ai-memory-pi.ts").read_text())
             continue
         result = state(name, spec, data, key, services[key], plugins)
-        if result not in ("set", "extension", "plugin", "import"):
-            print(f"ERR: {name} {key} is {result}")
-            raise ValueError()
+        if result not in ("set", "extension", "plugin"):
+            failures.append(f"{key} is {result}")
+    if failures:
+        print(f"ERR: {name} " + ", ".join(failures))
+        raise ValueError()
 
 
-def check(root, live):
+def check(root, live, ignored=()):
     try:
         clients, services = registry(root)
     except INVALID:
@@ -209,6 +234,9 @@ def check(root, live):
     failed = False
     for name, spec in clients.items():
         try:
+            if live and spec["path"].removeprefix("~/") in ignored:
+                print(f"SKIP: {name} MCP file is ignored locally")
+                continue
             check_client(root, name, spec, services, live)
         except INVALID:
             print(f"ERR: {name} MCP configuration failed validation")
@@ -219,4 +247,4 @@ def check(root, live):
 
 
 if __name__ == "__main__":
-    check(Path(sys.argv[1]), sys.argv[2] == "live")
+    check(Path(sys.argv[1]), sys.argv[2] == "live", sys.stdin.read().splitlines() if "--ignored" in sys.argv else ())

@@ -9,9 +9,9 @@ Never copy another profile's credentials, tool approvals, sessions or history.
 | --- | --- | --- |
 | [Codex](https://developers.openai.com/codex/mcp/) | Local user TOML, `mcp_servers` | The vault uses an underscore. Preserve local headers. |
 | [Claude Code](https://code.claude.com/docs/en/mcp) | Native `mcp add-json --scope user` in `~/.claude.json` | Context7 uses its plugin. Settings alone cannot register user servers. |
-| Grok | Generated TOML on install, native user CLI for existing profiles | Preserve local privacy settings. Check imports with `grok mcp list --json`. |
+| Grok | Generated TOML, owned only by chezmoi | Preserve local privacy settings. Check imports with `grok mcp list --json`. |
 | Pi | Private generated JSON | The extension already exposes project memory. |
-| OMP | Generated JSON | Import Context7 from Codex. Keep duplicate aliases suppressed. |
+| OMP | Generated JSON | Use the public Context7 endpoint even without Codex. Suppress duplicate aliases. |
 | [Antigravity](https://antigravity.google/docs/cli/mcp/) | Native `agy mcp add` | HTTP uses `serverUrl`. |
 | [Copilot CLI](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-mcp-servers) | Private generated JSON | Only list read tools. |
 | Cursor | Local user JSON | Keep workspace arguments for CodeGraph. |
@@ -26,19 +26,20 @@ The registry does not grant access to any paid service. Existing client-specific
 
 1. Initialize each intended default profile. Close clients that write their configuration. Keep a private local backup.
 2. Run `agent-config-sync check` and `agent-config-sync parity`. Check for local edits before a guarded apply.
-3. Run `agent-config-sync connect` for existing local profiles. Run this separately from a full apply. Missing profiles are skipped.
-4. Run `agent-config-sync check-live` and repeat `parity`. Restart the clients. Confirm availability with their MCP listings.
+3. Run `agent-config-sync connect` for existing local profiles. Cursor and Antigravity can initialize an MCP file in an existing profile directory. Other missing files are skipped. Grok stays under chezmoi.
+4. Run `agent-config-sync apply` for managed targets, then repeat `parity`. Restart the clients. Confirm availability with their MCP listings.
 
 Connect refuses conflicting commands, disabled entries, malformed files, symlinked profiles and redirected account homes it detects.
 It checks all profiles before writing. A native command failure can leave earlier additions in place.
 Correct the local conflict and rerun. Running connect again leaves matching services alone.
 Codex adds TOML tables without starting OAuth. Cursor merges JSON. Both validate the result before replacing the file.
-Claude, Grok and Antigravity write through their own CLIs. Never force a scoped apply over local settings.
+Claude and Antigravity write through their own CLIs. Never force a scoped apply over local settings.
 
-Parity checks declarations. An import checks the upstream file. An extension checks its local adapter.
+Parity checks declarations. An extension checks its local adapter.
 A plugin checks its enabled setting. None of these proves a successful tool call.
 A question mark means unverified. An absent client file has no local declarations.
-A local profile with only part of the required set fails the live check.
+A partial local profile fails the live check, including the one after apply or sync.
+Managed files may already be installed. Run connect and recheck with `agent-config-sync check-live`.
 
 For rollback, revert the source change and reapply only verified managed targets.
 Remove only registrations added in this run using the client's user scope. Compare with the private backup first.

@@ -1,7 +1,7 @@
 {
-  "dot_claude/CLAUDE.md.tmpl": "0eb3b6c72ba094928303083b88af99cdea3bd26a7105ca9cc6f78b0d59831784",
-  "dot_codex/AGENTS.md.tmpl": "696f4e42118dfe6cec091efe2468c595f3e2a5fd8301f27d8c2d1bcff4e06852",
-  "dot_grok/AGENTS.md.tmpl": "710a3ca92a7097358dc43142dbd3533409b91248faa16f336b62914083268898",
-  "dot_pi/agent/AGENTS.md.tmpl": "774bce20398bb4abbe71efce681a08bd1e8653d864b148981d56712621582bc5",
-  "dot_omp/agent/AGENTS.md.tmpl": "37d66a2513d5413273727f0d09d6129fe548398de8c8a83e00acee3d13b1b94b"
+  "dot_claude/CLAUDE.md.tmpl": "d0a534f0207474831ca2e72e9054e483bb21f27f872df08b944ba23de383deaa",
+  "dot_codex/AGENTS.md.tmpl": "77ee9322843baba204b594474a17d049283dfa1155028512ae5b1f645d1ffa77",
+  "dot_grok/AGENTS.md.tmpl": "d2decefef759570701e751705b7aaef73a347febc39ad61acd361fc5d414ecbb",
+  "dot_pi/agent/AGENTS.md.tmpl": "850a1cfb339fd98a6e1ca93f67eb4b05c7795f1c02ce7ed92ea5c9876f14d857",
+  "dot_omp/agent/AGENTS.md.tmpl": "b121aee4020612a8495ab36582e47b7c03f06ea3929bef54926ecf1475cfc49c"
 }

@@ -49,14 +49,12 @@ def connections(client):
     if not spec:
         return unknown, "?"
     try:
-        data = mcp.read_config(spec)
+        data = mcp.read_optional(spec)
         settings = (config("~/.claude/settings.json") or {}) if client == "claude" else data
         plugins = settings.get("plugins", settings.get("enabledPlugins"))
         count = str(len(plugins)) if isinstance(plugins, dict) else "?"
         states = [mcp.state(client, spec, data, key, SERVICES[key], plugins or {}) for key in mcp.CORE]
         return states, count
-    except FileNotFoundError:
-        return ["absent"] * len(mcp.CORE), "?"
     except mcp.INVALID:
         return unknown, "?"
 
@@ -101,7 +99,7 @@ def inspect(client, files, manifest):
 if __name__ == "__main__":
     manifest = config("~/.agents/skill-targets.json") or {}
     print("Local files only. ? = unverified. Plugin count includes disabled entries.")
-    print("Import checks the upstream file. Check running tools separately.")
+    print("Check running tools separately.")
     for row in [["client", "policy", "skills", "memory", "vault", "graph", "context7", "capture", "plugins"]]+[
         inspect(client, files, manifest) for client, files in SPECS.items()
     ]:

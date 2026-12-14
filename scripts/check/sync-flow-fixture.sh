@@ -467,8 +467,11 @@ check_mcp_registration() {
     return
   fi
   printf '%s\n' '{"local":true,"mcpServers":{"external":{"command":"keep"}}}' >"$home/.cursor/mcp.json"
-  if "${run[@]}" >"$TMP/mcp.log" 2>&1 \
-    && grep -Fq '[mcp_servers.agentmemory_vault]' "$home/.codex/config.toml" \
+  if ! "${run[@]}" >"$TMP/mcp.log" 2>&1; then
+    err 'connect rejected existing local servers'
+    return
+  fi
+  if grep -Fq '[mcp_servers.agentmemory_vault]' "$home/.codex/config.toml" \
     && grep -Fq 'command = "keep"' "$home/.codex/config.toml" \
     && jq -e '.local and .mcpServers.external.command == "keep" and (.mcpServers | length == 5)' \
       "$home/.cursor/mcp.json" >/dev/null \

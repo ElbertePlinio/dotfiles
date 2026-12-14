@@ -16,7 +16,8 @@ check_mcp_registry_and_config() {
     return
   fi
 
-  if ! python3 -B "$ROOT/scripts/check/mcp_registry.py" "$ROOT" "$MODE"; then
+  if ! python3 -B "$ROOT/scripts/check/mcp_registry.py" "$ROOT" "$MODE" --ignored \
+    <<<"${live_ignored:-}"; then
     err 'MCP capability checks failed'
   fi
 

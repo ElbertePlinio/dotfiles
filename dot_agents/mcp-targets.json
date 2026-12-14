@@ -24,7 +24,7 @@
   "clients": {
     "codex": {
       "path": "~/.codex/config.toml",
-      "mode": "cli",
+      "mode": "local",
       "services": [
         "ai-memory",
         "agentmemory-vault",
@@ -69,11 +69,9 @@
       "services": [
         "ai-memory",
         "agentmemory-vault",
-        "codegraph"
+        "codegraph",
+        "context7"
       ],
-      "imports": {
-        "context7": "codex"
-      },
       "extra": [
         "cua-driver",
         "picklab",
