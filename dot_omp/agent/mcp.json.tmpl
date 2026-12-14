@@ -2,14 +2,14 @@
 {
   "$schema": "https://raw.githubusercontent.com/can1357/oh-my-pi/main/packages/coding-agent/src/config/mcp-schema.json",
   "mcpServers": {
-    "agentmemory-vault": {
-      "command": "python3",
-      "args": [{{ $services.vault | toJson }}]
-    },
-    "codegraph": {
-      "command": "codegraph",
-      "args": {{ $services.graph | toJson }}
-    },
+    {{- range $name := $services.clients.omp.services }}
+    {{- $server := index $services.servers $name }}
+    {{- if hasKey $server "url" }}
+    {{- $_ := set $server "type" "http" }}
+    {{- $_ := set $server "enabled" true }}
+    {{- end }}
+    {{ $name | toJson }}: {{ $server | toJson }},
+    {{- end }}
     "cua-driver": {
       "enabled": false,
       "command": "{{ .chezmoi.homeDir }}/.local/bin/cua-driver",
@@ -40,25 +40,7 @@
       "enabled": false,
       "type": "http",
       "url": "https://mcp.vercel.com/"
-    },
-    "ai-memory": {
-      "type": "http",
-      "url": "{{ $services.memory }}",
-      "enabled": true
     }
   },
-  "disabledServers": [
-    "agentmemory_vault",
-    "context7:context7",
-    "supabase",
-    "stripe:stripe",
-    "vercel:vercel",
-    "github:github",
-    "vgv-ai-flutter-plugin:very-good-cli",
-    "vgv-ai-flutter-plugin:dart",
-    "openaideveloperdocs",
-    "openaiDeveloperDocs",
-    "supabase-computer-builder",
-    "agentmemory"
-  ]
+  "disabledServers": {{ $services.clients.omp.suppressed | toJson }}
 }

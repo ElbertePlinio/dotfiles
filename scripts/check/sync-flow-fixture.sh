@@ -293,6 +293,7 @@ check_primary_global_live_regressions() {
   local target log log_name
   local -a drift_targets=(
     "$DEST/.agents/skills/council/SKILL.md"
+    "$DEST/.agents/mcp-targets.json"
     "$DEST/.codex/AGENTS.md"
     "$DEST/.pi/agent/AGENTS.md"
     "$DEST/.claude/CLAUDE.md"
@@ -450,5 +451,33 @@ check_coowned_instructions() {
     pass 'local edits inside managed instructions stop apply'
   else
     err 'managed block edit was not protected'
+  fi
+}
+
+# These profiles contain machine-owned state. Exercise the CLI with no real provider process.
+check_mcp_registration() {
+  local home="$TMP/mcp-home" cli="$ROOT/dot_local/bin/executable_agent-config-sync"
+  mkdir -p "$home/.cursor" "$home/.codex"
+  printf '%s\n' '[mcp_servers.external]' 'command = "keep"' >"$home/.codex/config.toml"
+  printf '%s\n' '{"mcpServers":{"ai-memory":{"disabled":true}}}' >"$home/.cursor/mcp.json"
+  local -a run=(env -i HOME="$home" PATH="$PATH" CHEZMOI_SOURCE_DIR="$ROOT" bash "$cli" connect)
+  if "${run[@]}" >"$TMP/mcp.log" 2>&1 || ! grep -q 'is disabled' "$TMP/mcp.log" \
+    || grep -q 'ai-memory' "$home/.codex/config.toml"; then
+    err 'connect did not stop before a disabled service'
+    return
+  fi
+  printf '%s\n' '{"local":true,"mcpServers":{"external":{"command":"keep"}}}' >"$home/.cursor/mcp.json"
+  if ! "${run[@]}" >"$TMP/mcp.log" 2>&1; then
+    err 'connect rejected existing local servers'
+    return
+  fi
+  if grep -Fq '[mcp_servers.agentmemory_vault]' "$home/.codex/config.toml" \
+    && grep -Fq 'command = "keep"' "$home/.codex/config.toml" \
+    && jq -e '.local and .mcpServers.external.command == "keep" and (.mcpServers | length == 5)' \
+      "$home/.cursor/mcp.json" >/dev/null \
+    && "${run[@]}" | grep -q 'No additions needed'; then
+    pass 'connect keeps existing profiles and repeats without additions'
+  else
+    err 'additive MCP registration failed'
   fi
 }

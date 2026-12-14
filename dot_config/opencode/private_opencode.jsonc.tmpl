@@ -1,0 +1,11 @@
+{{- $services := includeTemplate "agent-services.json" . | fromJson -}}
+{{- $servers := dict -}}
+{{- range $name := $services.clients.opencode.services -}}
+{{-   $server := index $services.servers $name -}}
+{{-   if hasKey $server "url" -}}
+{{-     $_ := set $servers $name (dict "type" "remote" "url" $server.url "enabled" true) -}}
+{{-   else -}}
+{{-     $_ := set $servers $name (dict "type" "local" "command" (prepend $server.args $server.command) "enabled" true) -}}
+{{-   end -}}
+{{- end -}}
+{{ dict "$schema" "https://opencode.ai/config.json" "mcp" $servers | toPrettyJson }}

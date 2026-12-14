@@ -12,8 +12,8 @@ else
   err 'OMP source does not cleanly replace older Grok with Grok 4.7'
 fi
 
-if grep -Fxq 'default = "grok-4.7"' dot_grok/config.toml \
-  && ! grep -Eq 'grok-4\.[56]' dot_grok/config.toml; then
+if grep -Fxq 'default = "grok-4.7"' dot_grok/config.toml.tmpl \
+  && ! grep -Eq 'grok-4\.[56]' dot_grok/config.toml.tmpl; then
   pass 'Grok source defaults to Grok 4.7'
 else
   err 'Grok source default or effort is stale'

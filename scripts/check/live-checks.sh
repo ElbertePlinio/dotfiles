@@ -10,13 +10,19 @@ check_live_pi_enabled_models() {
   fi
 }
 
+mcp_ignored() {
+  ignored_target "${1#"$HOME"/}" "$live_ignored"
+}
+
 check_live_opencode_config() {
   local config="$HOME/.config/opencode/opencode.jsonc"
-  if [[ ! -e "$config" && ! -L "$config" ]]; then
+  if mcp_ignored "$config"; then
+    pass "live OpenCode config ignored locally"
+  elif [[ ! -e "$config" && ! -L "$config" ]]; then
     pass "live OpenCode config not yet applied: $config"
   elif [[ -L "$config" || ! -f "$config" ]]; then
     err "live OpenCode config must be a managed regular file: $config"
-  elif cmp -s "$config" "$ROOT/dot_config/opencode/private_opencode.jsonc"; then
+  elif chezmoi "${SRC[@]}" verify "$config" >/dev/null 2>&1; then
     pass 'live OpenCode config matches canonical source'
   else
     err 'live OpenCode config differs from canonical source'
@@ -25,11 +31,14 @@ check_live_opencode_config() {
 
 if [[ "$MODE" == live ]]; then
   echo "== agent-config-sync live checks (read-only) =="
+  live_ignored="$(chezmoi "${SRC[@]}" ignored)"
   GROK_CONFIG_LIVE="${HOME}/.grok/config.toml"
   OMP_CONFIG_LIVE="${HOME}/.omp/agent/config.yml"
   OMP_MCP_LIVE="${HOME}/.omp/agent/mcp.json"
 
-  if [[ ! -e "$GROK_CONFIG_LIVE" ]]; then
+  if mcp_ignored "$GROK_CONFIG_LIVE"; then
+    pass "live config ignored locally: $GROK_CONFIG_LIVE"
+  elif [[ ! -e "$GROK_CONFIG_LIVE" ]]; then
     err "live Grok config missing: $GROK_CONFIG_LIVE"
   elif grep -Fxq 'default = "grok-4.7"' "$GROK_CONFIG_LIVE" \
     && ! grep -Eq 'grok-4\.[56]' "$GROK_CONFIG_LIVE"; then
@@ -50,7 +59,9 @@ if [[ "$MODE" == live ]]; then
     err 'live OMP config differs from canonical source'
   fi
 
-  if [[ ! -e "$OMP_MCP_LIVE" ]]; then
+  if mcp_ignored "$OMP_MCP_LIVE"; then
+    pass "live config ignored locally: $OMP_MCP_LIVE"
+  elif [[ ! -e "$OMP_MCP_LIVE" ]]; then
     pass "live OMP MCP config not yet applied: $OMP_MCP_LIVE"
   elif [[ -L "$OMP_MCP_LIVE" ]]; then
     err "live OMP MCP config must be a managed regular file: $OMP_MCP_LIVE"

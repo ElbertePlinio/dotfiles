@@ -118,6 +118,7 @@ scripts
 .XCompose
 .p10k.zsh
 .config/alacritty/**
+.config/Code/User/mcp.json
 .config/environment.d/**
 .config/mimeapps.list
 .config/user-dirs.dirs
