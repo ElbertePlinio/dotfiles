@@ -14,7 +14,7 @@ done
 required=(chezmoi python3 jq)
 if [[ "$MODE" == default ]]; then
   export AGENT_CONFIG_SYNC_SOURCE_CHECK=1
-  required+=(git bun)
+  required+=(git bun rg zsh)
 else
   required+=(grok)
 fi

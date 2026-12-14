@@ -237,6 +237,7 @@ check_live_primary_global_targets() {
     "${target_root}/.claude/agents/final-reviewer-xhigh.md"
     "${target_root}/.claude/settings.json"
     "${target_root}/.claude/skills"
+    "${target_root}/.zshenv"
     "${target_root}/.zshrc"
     "${target_root}/.bashrc"
   )

@@ -2,7 +2,7 @@ TARGETS=(
   "$DEST/.config/opencode/AGENTS.md"
   "$DEST/.gemini/config/hooks.json" "$DEST/.copilot/hooks/ai-memory.json" "$DEST/.copilot/mcp-config.json"
   "$DEST/.copilot/copilot-instructions.md" "$DEST/.gemini/GEMINI.md"
-  "$DEST/.zshrc" "$DEST/.bashrc"
+  "$DEST/.zshenv" "$DEST/.zshrc" "$DEST/.bashrc"
   "$DEST/.claude/CLAUDE.md"
   "$DEST/.claude/agents/final-reviewer.md"
   "$DEST/.claude/agents/final-reviewer-high.md"
@@ -25,7 +25,7 @@ done
 EXPECTED=(
   dot_config/opencode/AGENTS.md.tmpl
   private_dot_copilot/copilot-instructions.md.tmpl dot_gemini/modify_GEMINI.md.tmpl
-  dot_zshrc.tmpl dot_bashrc
+  dot_zshenv.tmpl dot_zshrc.tmpl dot_bashrc
   dot_claude/CLAUDE.md.tmpl
   dot_claude/settings.json.tmpl
   dot_codex/AGENTS.md.tmpl

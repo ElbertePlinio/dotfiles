@@ -8,7 +8,7 @@ On a fresh machine:
 
 ```bash
 # 1. Install bootstrap dependencies
-sudo pacman -S chezmoi age git github-cli python jq
+sudo pacman -S chezmoi age git github-cli python jq ripgrep zsh
 
 # 2. Restore your chezmoi age identity (see "Secrets" section)
 #    Store it off-machine; you need it before `chezmoi apply`.
@@ -31,7 +31,7 @@ chezmoi status
 #    A scoped apply skips the guard and can delete retired paths.
 chezmoi apply
 
-# 7. The live hook check needs Grok CLI. Source checks also need Bun.
+# 7. The live hook check needs Grok CLI. Source checks need Bun, ripgrep and Zsh.
 exec zsh
 agent-config-sync check-live
 ```

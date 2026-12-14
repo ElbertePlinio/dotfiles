@@ -297,6 +297,7 @@ check_primary_global_live_regressions() {
     "$DEST/.pi/agent/AGENTS.md"
     "$DEST/.claude/CLAUDE.md"
     "$DEST/.claude/settings.json"
+    "$DEST/.zshenv"
     "$DEST/.zshrc"
     "$DEST/.bashrc"
   )
