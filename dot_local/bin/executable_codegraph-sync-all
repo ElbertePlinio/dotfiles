@@ -43,11 +43,11 @@ is_skipped_path() {
 discover_indexes() {
   for root in "$HOME/Projects" "$HOME/AgentMemory"; do
     [ -d "$root" ] || continue
-    find "$root" \
+    find "$root" ! -type d -o \
       \( -name node_modules -o -name .git -o -name .worktrees \
          -o -name .cache -o -name .venv -o -name __pycache__ \
          -o -name target -o -name dist -o -name build -o -name .dart_tool \) -prune -o \
-      -type d -name .codegraph -print -prune
+      -name .codegraph -print -prune
   done
 }
 
