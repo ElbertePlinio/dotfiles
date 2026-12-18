@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+set -eu
+dir="$HOME/.local/share/devloop/panteao-linux"
+# Both channels already use the same Secret Service account, keyed by the
+# application ID. Keep the existing XDG paths and avoid concurrent writers.
+exec 9>"$dir/profile.lock"
+if ! flock -n 9 || pgrep -u "$UID" -x pickdeck >/dev/null; then
+  echo "Panteão is already running. Close it before switching builds." >&2
+  exit 75
+fi
+export XDG_DATA_HOME="$dir/data" XDG_CONFIG_HOME="$dir/config" XDG_CACHE_HOME="$HOME/.cache/devloop/panteao-linux/app"
+export PANTEAO_NIGHTLY_CURRENT="$dir/current/pickdeck"
+read -r PANTEAO_NIGHTLY_RUN < /proc/sys/kernel/random/uuid
+export PANTEAO_NIGHTLY_RUN
+
+# Only the app can request a switch, after saving its active chats. Keep the
+# profile lock across launches. Never replay a deep link or an initial file.
+resolve() {
+  local path
+  path=$(readlink -e -- "$PANTEAO_NIGHTLY_CURRENT") || return 1
+  [[ $path == "$dir"/*/pickdeck && -x $path && -f ${path%/*}/.devloop-package ]] || return 1
+  printf '%s\n' "$path"
+}
+binary=$(resolve)
+window=$SECONDS switches=0 previous=''
+while true; do
+  started=$SECONDS result=0
+  "$binary" "$@" 9>&- || result=$?
+  if [[ $result != 75 ]]; then
+    # A replacement that fails to start must not strand the saved handoff.
+    # Fall back for this run only. Never race the installer by rewriting current.
+    if (( result != 0 && SECONDS - started < 10 )) && [[ -n $previous && -x $previous ]]; then
+      export PANTEAO_NIGHTLY_FAILED="$binary"
+      binary=$previous
+      previous=""
+      continue
+    fi
+    exit "$result"
+  fi
+  set --
+  if (( SECONDS - window >= 60 )); then window=$SECONDS switches=0; fi
+  (( ++switches <= 3 )) || { echo "Panteão restart limit reached" >&2; exit 1; }
+  next=$(resolve) || next=$binary
+  previous=$binary
+  binary=$next
+done

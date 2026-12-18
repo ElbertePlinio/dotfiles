@@ -1,9 +1,10 @@
 [Unit]
-Description=Fetch remotes for projects devloop tracks every 3 minutes
+Description=Fetch remotes for projects devloop tracks every minute
 
 [Timer]
 OnBootSec=1min
-OnUnitActiveSec=3min
+OnUnitInactiveSec=60s
+AccuracySec=5s
 
 [Install]
 WantedBy=timers.target

@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+set -euo pipefail
+bin="$HOME/.local/bin"
+backup="$DEVLOOP_STATE/backup"
+mkdir -p "$backup"
+
+# Serialize with Lalia's own installer. Never interrupt a running dictation to
+# switch builds. Older daemons can only be upgraded from idle.
+if [[ $1 == lalia ]]; then
+  exec 7<"$bin"
+  flock -n 7 || exit 75
+fi
+
+for key in "$@"; do
+  [[ -f $bin/$key && ! -L $bin/$key ]]
+  cp -p "$bin/$key" "$backup/$key"
+  install -m 755 "$CARGO_TARGET_DIR/release/$key" "$bin/.$key.devloop"
+done
+
+lalia_idle() {
+  timeout 5 "$bin/lalia" status | jq -e '.state == "idle" and .update.installed != true' >/dev/null
+}
+
+lalia_current() {
+  timeout 2 "$bin/lalia" status 2>/dev/null |
+    jq -e --arg sha "${DEVLOOP_SHA:0:10}" '.commit == $sha' >/dev/null
+}
+
+switched=0
+restart_lalia() {
+  local pid status
+  systemctl --user is-active --quiet lalia.service || return 0
+  pid=$(systemctl --user show lalia.service -p MainPID --value) || return 75
+  [[ $pid =~ ^[1-9][0-9]*$ ]] || return 75
+  status=$(timeout 5 "$bin/lalia" status) || return 75
+  if jq -e '.restart_if_replaced == true' <<<"$status" >/dev/null; then
+    # The recorder holds the request until capture, paste and review finish.
+    # Wait for that exact process to exit before checking the new socket.
+    timeout 5 "$bin/lalia" restart-if-replaced || return 75
+    timeout 600 tail --pid="$pid" -f /dev/null || return 75
+    switched=1
+  else
+    # Bootstrap only the pre-handoff daemon. Protect its last paste too.
+    jq -e 'has("restart_if_replaced") == false and .state == "idle" and .update.installed != true' <<<"$status" >/dev/null || return 75
+    # A dictation could start and finish during a plain sleep. Require an
+    # uninterrupted idle interval, and reject a lost watch connection.
+    local changes=0
+    timeout 10 "$bin/lalia" watch | jq -se 'length > 0 and all(.[]; .state == "idle" and .update.installed != true)' >/dev/null || changes=$?
+    [[ $changes == 124 ]] || return 75
+    lalia_idle || return 75
+    switched=1
+    systemctl --user try-restart lalia.service || return 1
+  fi
+  for _ in {1..25}; do
+    if lalia_current; then
+      # The socket opens before the model loads. Catch immediate startup failures.
+      sleep 2
+      lalia_current && return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+commit() {
+  for key in "$@"; do mv -Tf "$bin/.$key.devloop" "$bin/$key" || return 1; done
+  for key in "$@"; do "$bin/$key" --version || return 1; done
+  if [[ $1 == lalia ]]; then restart_lalia || return $?; fi
+}
+rc=0
+commit "$@" || rc=$?
+if [[ $rc != 0 ]]; then
+  for key in "$@"; do
+    install -m 755 "$backup/$key" "$bin/.$key.devloop"
+    mv -Tf "$bin/.$key.devloop" "$bin/$key"
+  done
+  if [[ $switched == 1 ]]; then
+    if systemctl --user is-failed --quiet lalia.service; then
+      systemctl --user reset-failed lalia.service
+      systemctl --user start lalia.service
+    elif systemctl --user is-active --quiet lalia.service; then
+      # A live process can hang before opening its socket. If it does
+      # answer, let the daemon finish any dictation before rolling back.
+      # The restored CLI may predate the restart command.
+      candidate="$CARGO_TARGET_DIR/release/lalia"
+      if timeout 5 "$candidate" status >/dev/null 2>&1; then
+        timeout 5 "$candidate" restart-if-replaced
+      else
+        systemctl --user try-restart lalia.service
+      fi
+    else
+      exit "$rc"
+    fi
+    # shellcheck disable=SC2016  # The child shell gets the absolute CLI path as its first argument.
+    timeout 15 bash -c 'until "$1" status >/dev/null 2>&1; do sleep 1; done' _ "$bin/lalia"
+  fi
+  exit "$rc"
+fi
+printf '%s\n' "$backup" > "$DEVLOOP_STATE/previous"
