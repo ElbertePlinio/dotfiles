@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Stage an immutable package before moving the public link. Existing jobs
+# keep their executable, libraries and profile throughout activation.
+set -euo pipefail
+umask 077
+name=${1:?expected desktop recipe}
+[[ $name == pickforge || $name == panteao-linux ]]
+[[ $DEVLOOP_SHA =~ ^[a-f0-9]{40}$ ]]
+root="$HOME/.local/share/devloop/$name"
+mkdir -p "$root"
+stage=$(mktemp -d "$root/$DEVLOOP_SHA.XXXXXXXX")
+current="$root/current"
+target=$stage
+if [[ $name == pickforge ]]; then
+  mkdir "$stage/lib"
+  tar -xzf "$DEVLOOP_CACHE/brontes-bundle-linux-x86_64.tar.gz" -C "$stage/lib"
+  target="$stage/lib/brontes"
+  version=$("$target/bin/brontes-lab" --version)
+  [[ $version == *-nightly.${DEVLOOP_SHA:0:8} ]]
+  [[ $("$target/bin/brontes-viewer" --version) == "brontes-viewer $version" ]]
+  "$target/bin/brontes" --version
+  touch "$target/.devloop-package"
+  current="$HOME/.local/lib/brontes"
+else
+  cp -a --reflink=auto app/build/linux/x64/release/bundle/. "$stage/"
+  [[ -f $stage/pickdeck && -x $stage/pickdeck && -f $stage/lib/libapp.so ]]
+fi
+touch "$stage/.devloop-package"
+previous=''
+if [[ -L $current ]]; then
+  previous=$(readlink -e "$current")
+  if [[ $name == pickforge ]]; then previous=${previous%/lib/brontes}; fi
+fi
+# Bootstrap the old directory install in one exchange, without a gap.
+if [[ -d $current && ! -L $current ]]; then
+  [[ $name == pickforge && -f $current/.devloop-package ]]
+  previous=$(mktemp -d "$HOME/.local/lib/.brontes.XXXXXXXX")/brontes
+  ln -s "$target" "$previous"
+  mv -T --exchange "$previous" "$current"
+else
+  [[ -L $current || ! -e $current ]]
+  ln -s "$target" "$current.new-$$"
+  mv -Tf "$current.new-$$" "$current"
+fi
+printf '%s\n' "$previous" > "$DEVLOOP_STATE/previous"

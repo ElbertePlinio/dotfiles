@@ -1,8 +1,14 @@
 [Unit]
-Description=Build and install %i at its newest commit (devloop)
+Description=Build and install the local nightly for %i
 
 [Service]
 Type=oneshot
-Environment=PATH=%h/.local/bin:%h/.bun/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin
-Nice=10
+Environment=PATH=%h/.bun/bin:%h/.cargo/bin:%h/.pub-cache/bin:%h/ProgramsDev/flutter/bin:/usr/bin:%h/.local/bin
+Environment=ANDROID_HOME=%h/Android/Sdk
+Nice=15
+CPUQuota=200%
+MemoryHigh=6G
+MemoryMax=10G
+IOWeight=20
+TimeoutStartSec=2h
 ExecStart=%h/.local/bin/devloop build %i

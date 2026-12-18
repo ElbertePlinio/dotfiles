@@ -8,6 +8,8 @@
 #   devloop enable NAME | --all     watch the project's ref, then build once
 #   devloop disable NAME            stop watching
 #   devloop fetch                   fetch remotes for projects that track one (timer runs it)
+#   devloop merged SHA              queue this checkout's merged revision
+#   devloop channel NAME nightly | stable TAG   keep one personal Android profile
 #   devloop log NAME                show the last build log
 #
 # Projects live in ~/.config/devloop/NAME.conf, a shell file with:
@@ -15,9 +17,10 @@
 #   ref=REF         a local branch (main) or a remote one (origin/main)
 #   build='...'     run in the build worktree; DEVLOOP_CACHE is a persistent cache dir
 #   install='...'   run in the build worktree after a good build; swap files here
-#   idle='...'      optional; install waits until this command succeeds (up to 10 minutes)
+#   idle='...'      optional; install waits until this command succeeds (retry on the next fetch)
 #   label=NAME      optional display name
 set -euo pipefail
+umask 077
 
 config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/devloop"
 state_root="${XDG_STATE_HOME:-$HOME/.local/state}/devloop"
@@ -31,15 +34,20 @@ load() {
   local name="$1" file="$config_dir/$1.conf"
   [[ "$name" =~ ^[a-z0-9][a-z0-9-]*$ ]] || die "invalid project name: $name"
   [ -f "$file" ] || die "no project $name (expected $file)"
-  repo='' ref='' build='' install='' idle='' label="$name"
+  profile='' repo='' ref='' build='' install='' idle='' label="$name"
   # shellcheck source=/dev/null
   . "$file"
   [ -n "$repo" ] && [ -n "$ref" ] && [ -n "$build" ] && [ -n "$install" ] \
     || die "$file needs repo, ref, build, and install"
   repo="${repo/#\~/$HOME}"
-  state="$state_root/$name"
-  cache="$cache_root/$name"
-  worktree="$HOME/Projects/.worktrees/$(basename "$repo")/devloop"
+  local slot=$name
+  if [[ -n $profile ]]; then
+    [[ $profile == personal && $name == @(construapp|picklog) ]] || die "unsupported data profile"
+    slot="$name-personal"
+  fi
+  state="$state_root/$slot"
+  cache="$cache_root/$slot"
+  worktree="$HOME/Projects/.worktrees/$(basename "$repo")/devloop-$slot"
 }
 
 common_dir() { git -C "$repo" rev-parse --path-format=absolute --git-common-dir; }
@@ -60,11 +68,20 @@ remote_of() {
   esac
 }
 
-target_sha() { git -C "$repo" rev-parse --verify --quiet "$(ref_path)^{commit}"; }
+target_sha() {
+  local selection
+  selection=$(field channel)
+  if [[ -n $selection ]]; then
+    [[ $selection =~ ^(capture360-)?v[0-9]+\.[0-9]+\.[0-9]+\ ([0-9a-f]{40})$ ]] || die "invalid channel receipt"
+    printf '%s\n' "${BASH_REMATCH[2]}"
+  else
+    git -C "$repo" rev-parse --verify --quiet "$(ref_path)^{commit}"
+  fi
+}
 
 field() { [ -f "$state/$1" ] && cat "$state/$1" || true; }
 
-set_field() { mkdir -p "$state"; printf '%s\n' "$2" > "$state/$1.tmp"; mv "$state/$1.tmp" "$state/$1"; }
+set_field() { mkdir -p "$state"; printf '%s\n' "$2" > "$state/$1.$BASHPID"; mv "$state/$1.$BASHPID" "$state/$1"; }
 
 notify() {
   command -v notify-send >/dev/null || return 0
@@ -72,76 +89,127 @@ notify() {
 }
 
 prepare_worktree() {
-  local sha="$1"
-  if [ ! -e "$worktree/.git" ]; then
+  if [[ ! -e $worktree ]]; then
     mkdir -p "$(dirname "$worktree")"
-    git -C "$repo" worktree add --detach --force "$worktree" "$sha" >/dev/null
-  else
-    git -C "$worktree" checkout --detach --force "$sha" >/dev/null 2>&1
+    git -C "$repo" worktree add --detach "$worktree" "$sha"
   fi
-  # Keep ignored files (node_modules, build caches); drop anything else left behind.
-  git -C "$worktree" clean -fdq
-}
-
-wait_idle() {
-  [ -n "$idle" ] || return 0
-  local waited=0
-  until (cd "$worktree" && bash -c "$idle") >/dev/null 2>&1; do
-    [ "$waited" -ge 600 ] && return 0
-    sleep 5
-    waited=$((waited + 5))
-  done
+  [[ -f $worktree/.git ]]
+  [[ $(git -C "$worktree" rev-parse --path-format=absolute --git-common-dir) == "$(common_dir)" ]]
+  if git -C "$worktree" symbolic-ref -q HEAD; then die "reserved checkout has a branch"; fi
+  if [[ $build == devloop-android* && -f $cache/overlay ]]; then
+    local dir
+    read -r _ _ dir _ <<<"$build"
+    (cd "$worktree/$dir"
+     if sha256sum --status -c "$cache/overlay"; then
+       local files=(android/app/build.gradle.kts android/app/src/main/AndroidManifest.xml)
+       if [[ $name == construapp && -z $profile ]]; then files+=(lib/firebase_options.dart); fi
+       git restore --source=HEAD -- "${files[@]}"
+     fi)
+  fi
+  local changes
+  changes=$(git -C "$worktree" status --porcelain -- . ':(exclude,glob)**/android/.kotlin/**')
+  if [[ -n $changes ]]; then
+    die "reserved checkout is busy or dirty: $worktree"
+  fi
+  git -C "$worktree" switch --detach "$sha"
+  [[ $(git -C "$worktree" rev-parse HEAD) == "$sha" ]]
 }
 
 run_step() {
-  local step="$1" commands="$2"
-  printf '\n== %s (%s)\n' "$step" "$(date -Is)" >>"$state/build.log"
-  (cd "$worktree" && DEVLOOP_CACHE="$cache" DEVLOOP_SHA="$sha" bash -euo pipefail -c "$commands") \
-    >>"$state/build.log" 2>&1
+  # A tool started by a recipe can outlive the build. Only Devloop owns the locks.
+  if [[ $1 == install || $1 == idle ]]; then
+    (cd "$worktree" && bash -euo pipefail -c "$2" 8>&- 9>&-) >"$state/$1.log" 2>&1
+    return
+  fi
+  printf '\n== %s (%s)\n' "$1" "$(date -Is)" >>"$state/build.log"
+  (cd "$worktree" && bash -euo pipefail -c "$2" 8>&- 9>&-) >>"$state/build.log" 2>&1
 }
 
-build_once() {
-  local force="$1"
-  sha=$(target_sha) || die "$label: ref $ref does not exist in $repo"
-  if [ "$force" = 0 ] && [ "$sha" = "$(field installed)" ]; then
-    return 1
-  fi
-  local short subject
-  short=$(git -C "$repo" rev-parse --short "$sha")
-  subject=$(git -C "$repo" log -1 --format=%s "$sha")
-  mkdir -p "$state" "$cache"
-  : >"$state/build.log"
-  set_field building "$sha"
-  set_field state building
-  prepare_worktree "$sha"
-  if run_step build "$build" && wait_idle && run_step install "$install"; then
-    set_field installed "$sha"
-    set_field state ok
-    set_field updated_at "$(date +%s)"
-    notify "$label updated" "$short · $subject"
-  else
-    set_field failed "$sha"
-    set_field state failed
-    notify -u critical "$label build failed" "$short · $subject — devloop log ${name}"
-  fi
-  rm -f "$state/building"
-  return 0
+failed_build() {
+  set_field failed "$sha"
+  set_field state failed
+  notify -u critical "$label build failed" "devloop log $name"
+  exit 1
 }
 
 cmd_build() {
-  local force=0 name=""
+  local force=0 arg pin result
+  name=""
   for arg in "$@"; do
     case "$arg" in --force) force=1 ;; *) name="$arg" ;; esac
   done
-  [ -n "$name" ] || die "usage: devloop build NAME [--force]"
   load "$name"
-  mkdir -p "$state"
+  mkdir -p "$state" "$cache"
   exec 9>"$state/lock"
-  flock -n 9 || { echo "$label: a build is already running" >&2; exit 0; }
-  # Commits that land during a build are picked up by the next pass.
-  build_once "$force" || true
-  while [ "$(target_sha)" != "$(field installed)" ] && [ "$(target_sha)" != "$(field failed)" ]; do
-    build_once 0 || break
+  flock -n 9 || die "$name is busy"
+  exec 8>"$state_root/queue"
+  flock 8
+  export DEVLOOP_CACHE="$cache" DEVLOOP_STATE="$state" DEVLOOP_REPO="$repo"
+  export CARGO_TARGET_DIR="$cache/target" CARGO_BUILD_JOBS=2
+  while true; do
+    sha=$(target_sha) || die "$ref missing"
+    pin=$(field pin)
+    if [[ -n $pin ]] && ! git -C "$repo" merge-base --is-ancestor "$pin" "$sha"; then
+      set_field state pinned
+      return 0
+    fi
+    if [[ -n $pin ]]; then set_field pin ""; fi
+    if [[ $force == 0 && $sha == "$(field installed)" ]]; then
+      set_field state ok
+      return 0
+    fi
+    # A fetch is not proof of a green merge. Require an exact local receipt.
+    local channel
+    channel=$(field channel)
+    if [[ -z $channel && $(field approved) != "$sha" ]]; then
+      set_field state unverified
+      return 0
+    fi
+    if [[ $build == devloop-android\ * && -n $(field installed) ]]; then
+      if ! git -C "$repo" merge-base --is-ancestor "$(field installed)" "$sha"; then
+        set_field failed "$sha"
+        set_field state failed
+        die "refusing Android profile downgrade"
+      fi
+    fi
+    export DEVLOOP_SHA="$sha"
+    set_field building "$sha"
+    trap 'set_field building ""' EXIT
+    if [[ $force == 0 && $(field state) == waiting && $(field prepared) == "$sha" ]]; then
+      [[ $(git -C "$worktree" rev-parse HEAD) == "$sha" ]] || failed_build
+    else
+      : > "$state/build.log"
+      set_field state building
+      trap failed_build ERR
+      (set -e; prepare_worktree) >>"$state/build.log" 2>&1
+      trap - ERR
+      run_step build "$build" || failed_build
+      set_field prepared "$sha"
+    fi
+    force=0
+    [[ $(target_sha) == "$sha" && ( -n $channel || $(field approved) == "$sha" ) ]] || continue
+    if [[ -n $idle ]] && ! run_step idle "$idle"; then
+      set_field state waiting
+      return 0
+    fi
+    # Lalia may wait for the last paste. Keep its per-app lock throughout,
+    # but let the next build run while the recorder finishes.
+    if [[ $name == pickscribe ]]; then flock -u 8; fi
+    result=0
+    run_step install "$install" || result=$?
+    if [[ $result == 75 ]]; then set_field state waiting; return 0; fi
+    [[ $result == 0 ]] || failed_build
+    if [[ $sha != "$(field installed)" ]]; then set_field prior "$(field installed)"; fi
+    set_field installed "$sha"
+    set_field state ok
+    set_field updated_at "$(date +%s)"
+    set_field failed ""
+    if command -v devloop-prune >/dev/null; then
+      devloop-prune "$name" "$(field prior)" || echo "devloop: kept older packages" >&2
+    fi
+    notify "$label Nightly" "${sha:0:10}"
+    [[ $(target_sha) != "$sha" ]] || return 0
+    if [[ $name == pickscribe ]]; then flock 8; fi
   done
 }
 
@@ -153,14 +221,16 @@ status_json() {
   if [ "$current" = ok ] && [ -n "$target" ] && [ "$target" != "$installed" ]; then
     current=behind
   fi
-  jq -cn --arg name "$name" --arg label "$label" --arg ref "$ref" \
+  local selected
+  selected=$(field channel)
+  jq -cn --arg name "$name" --arg label "$label" --arg ref "${selected%% *}" --arg default_ref "$ref" \
     --arg state "${current:-never}" \
     --arg installed "${installed:0:7}" --arg target "${target:0:7}" \
     --arg building "$(field building | cut -c1-7)" \
     --arg subject "$( [ -n "$installed" ] && git -C "$repo" log -1 --format=%s "$installed" 2>/dev/null || true)" \
     --arg updated "$(field updated_at)" \
     --arg watching "$(systemctl --user is-active "devloop-$name.path" 2>/dev/null || true)" \
-    '{name: $name, label: $label, ref: $ref, state: $state,
+    '{name: $name, label: $label, ref: (if $ref == "" then $default_ref else $ref end), state: $state,
       installed: ($installed | select(. != "") // null), target: ($target | select(. != "") // null),
       building: ($building | select(. != "") // null), subject: $subject,
       updated_at: ($updated | tonumber? // null), watching: ($watching == "active")}'
@@ -223,16 +293,138 @@ cmd_disable() {
   systemctl --user daemon-reload
 }
 
+green_checks() {
+  local url slug
+  url=$(git -C "$repo" remote get-url origin) || return 1
+  [[ $url =~ ^(git@github.com:|https://github.com/)(pickforge|ElbertePlinio)/[[:alnum:]_.-]+$ ]] || return 1
+  slug=${url#*github.com?}
+  slug=${slug%.git}
+  GH_PROMPT_DISABLED=1 timeout 15 gh api "repos/$slug/commits/$target/check-runs?per_page=100" |
+    jq -e --arg sha "$target" '
+      .total_count == (.check_runs | length) and
+      any(.check_runs[]; .app.slug == "github-actions" and .conclusion == "success") and
+      all(.check_runs[]; .head_sha == $sha and .status == "completed" and
+        (.conclusion == "success" or .conclusion == "skipped"))' >/dev/null
+}
+
+
+# Select published source for the existing personal installation. Do not install
+# a public APK beside it or rewind data to an older schema.
+cmd_channel() {
+  local name=${1:-}
+  load "${1:?usage: devloop channel NAME nightly | stable TAG}"
+  [[ $build == devloop-android\ * ]] || die "channel selection is for Android"
+  mkdir -p "$state"
+  exec 9>"$state/lock"
+  flock -n 9 || die "$name is busy"
+  local tag=${3:-} target slug url current
+  [[ $ref == origin/main ]] || die "expected origin/main"
+  export GH_PROMPT_DISABLED=1 GIT_TERMINAL_PROMPT=0
+  timeout 30 git -C "$repo" fetch --quiet --no-tags origin refs/heads/main:refs/remotes/origin/main ||
+    die "could not refresh main; channel unchanged"
+  case ${2:-} in
+    stable)
+      if [[ $name == capture360 ]]; then
+        [[ $tag =~ ^capture360-v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "expected capture360-vX.Y.Z"
+      else
+        [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "expected vX.Y.Z"
+      fi
+      [[ -z $(field pin) ]] || die "preview pinned"
+      url=$(git -C "$repo" remote get-url origin)
+      [[ $url =~ ^(git@github.com:|https://github.com/)(pickforge|ElbertePlinio)/[[:alnum:]_.-]+$ ]] || die "unexpected origin"
+      slug=${url#*github.com?}
+      slug=${slug%.git}
+      timeout 20 gh api "repos/$slug/releases/tags/$tag" |
+        jq -e --arg tag "$tag" '.tag_name == $tag and .draft == false and .prerelease == false and .published_at != null' >/dev/null ||
+        die "expected a published stable release"
+      target=$(timeout 20 git -C "$repo" ls-remote --tags origin "refs/tags/$tag" "refs/tags/$tag^{}" |
+        awk -v tag="refs/tags/$tag" '$2 == tag {a=$1} $2 == tag "^{}" {b=$1} END {print b ? b : a}') ||
+        die "could not resolve release tag"
+      [[ $target =~ ^[a-f0-9]{40}$ ]] || die "expected a commit tag"
+      git -C "$repo" merge-base --is-ancestor "$target" "$(ref_path)" || die "tag outside verified branch"
+      current=$(field installed)
+      if [[ -n $current ]]; then
+        git -C "$repo" merge-base --is-ancestor "$current" "$target" ||
+          die "release is older than installed data. Keeping current build"
+      fi
+      green_checks || die "release checks not green"
+      set_field channel "$tag $target"
+      ;;
+    nightly)
+      current=$(field installed)
+      if [[ -n $current ]]; then
+        git -C "$repo" merge-base --is-ancestor "$current" "$(ref_path)" || die "nightly would rewind this profile"
+      fi
+      target=$(git -C "$repo" rev-parse "$(ref_path)")
+      if [[ $(field approved) != "$target" ]]; then
+        green_checks || die "nightly checks not green; channel unchanged"
+        set_field approved "$target"
+      fi
+      set_field channel ""
+      ;;
+    *) die "expected nightly or stable TAG" ;;
+  esac
+  set_field failed ""
+  flock -u 9
+  systemctl --user start --no-block "devloop@$name.service"
+  cmd_status "$name"
+}
+
 cmd_fetch() {
+  local file name remote target here='' expected="${1:-}" matched=0
+  declare -A fetched=()
+  if [[ -n $expected ]]; then
+    [[ $expected =~ ^[0-9a-f]{40}$ ]] || die "expected a full merge SHA"
+    here=$(git rev-parse --path-format=absolute --git-common-dir)
+  fi
   for file in "$config_dir"/*.conf; do
-    [ -e "$file" ] || continue
-    load "$(basename "$file" .conf)"
-    [ -d "$repo" ] || continue
-    local remote; remote=$(remote_of)
-    [ -n "$remote" ] || continue
-    # Updating the remote-tracking ref triggers the path unit.
-    GIT_TERMINAL_PROMPT=0 timeout 120 git -C "$repo" fetch --quiet "$remote" "${ref#*/}" || true
+    [[ -f $file ]] || continue
+    name=$(basename "$file" .conf)
+    load "$name"
+    [[ -d $repo ]] || continue
+    if [[ -n $here && $(common_dir) != "$here" ]]; then continue; fi
+    systemctl --user is-active --quiet "devloop-$name.path" || continue
+    matched=1
+    remote=$(remote_of)
+    if [[ -z $expected && $(field state) == waiting && $(field prepared) == "$(target_sha)" &&
+          ( -n $(field channel) || $(field approved) == "$(target_sha)" ) ]]; then
+      systemctl --user start --no-block "devloop@$name.service"
+    fi
+    if [[ -n $remote && -z ${fetched[$repo/$ref]:-} ]]; then
+      if ! GIT_TERMINAL_PROMPT=0 timeout 30 git -C "$repo" fetch --quiet --no-tags "$remote" "refs/heads/${ref#*/}:refs/remotes/$ref"; then
+        [[ -z $expected ]] || die "fetch failed for $name"
+        echo "devloop: fetch failed for $name" >&2
+        continue
+      fi
+      fetched[$repo/$ref]=yes
+    fi
+    if [[ -n $(field channel) ]]; then
+      if [[ $(field installed) != "$(target_sha)" && $(field failed) != "$(target_sha)" ]]; then
+        systemctl --user start --no-block "devloop@$name.service"
+      fi
+      if [[ -n $expected ]]; then cmd_status "$name"; fi
+      continue
+    fi
+    target=$(target_sha) || continue
+    if [[ -n $expected ]]; then
+      [[ $expected == "$target" ]] || die "merge SHA differs from $ref"
+      set_field approved "$expected"
+      set_field failed ""
+    elif [[ -n $remote && $target != "$(field installed)" && $target != "$(field approved)" &&
+            $target != "$(field failed)" ]] && green_checks; then
+      set_field approved "$target"
+    fi
+    if [[ -n $(field pin) ]] && ! git -C "$repo" merge-base --is-ancestor "$(field pin)" "$target"; then
+      if [[ -n $expected ]]; then cmd_status "$name"; fi
+      continue
+    fi
+    if [[ $target != "$(field installed)" && $target != "$(field failed)" &&
+          ( $target == "$(field approved)" || $(field state) != @(unverified|pinned) ) ]]; then
+      systemctl --user start --no-block "devloop@$name.service"
+    fi
+    if [[ -n $expected ]]; then cmd_status "$name"; fi
   done
+  [[ -z $expected || $matched == 1 ]] || die "no active recipe for this checkout"
 }
 
 case "${1:-}" in
@@ -240,7 +432,10 @@ case "${1:-}" in
   build) shift; cmd_build "$@" ;;
   enable) shift; cmd_enable "$@" ;;
   disable) shift; cmd_disable "$@" ;;
+  channel) shift; cmd_channel "$@" ;;
   fetch) cmd_fetch ;;
-  log) load "${2:?usage: devloop log NAME}"; cat "$state/build.log" ;;
+  merged) cmd_fetch "${2:?usage: devloop merged SHA}" ;;
+  log) load "${2:?usage: devloop log NAME}"
+    for step in build idle install; do if [[ -f $state/$step.log ]]; then cat "$state/$step.log"; fi; done ;;
   *) sed -n '2,20p' "$self" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

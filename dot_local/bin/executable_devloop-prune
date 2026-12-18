@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# Limit only generated packages. Follow neither directory links nor app data links.
+set -eu
+name=$1
+state=$DEVLOOP_STATE
+cache=$DEVLOOP_CACHE
+root="$HOME/.local/share/devloop/$name"
+keep=$(cat "$state/previous" 2>/dev/null || true)
+unused() {
+  python3 - "$1" <<'PYTHON'
+import os, sys
+target = os.fsencode(sys.argv[1])
+def matches(path):
+    return path == target or path.startswith(target + b'/')
+for pid in os.listdir(b'/proc'):
+    if not pid.isdigit() or int(pid) == os.getpid():
+        continue
+    base = b'/proc/' + pid
+    try:
+        if os.stat(base).st_uid != os.getuid():
+            continue
+        with open(base + b'/cmdline', 'rb') as stream:
+            if any(matches(arg) for arg in stream.read().split(b'\x00')):
+                sys.exit(1)
+        for item in (b'cwd', b'exe'):
+            if matches(os.readlink(base + b'/' + item)):
+                sys.exit(1)
+        with os.scandir(base + b'/fd') as entries:
+            for entry in entries:
+                try:
+                    if matches(os.readlink(entry.path)):
+                        sys.exit(1)
+                except FileNotFoundError:
+                    pass
+    except (FileNotFoundError, ProcessLookupError):
+        continue
+    except PermissionError:
+        # Only same-user, readable processes expose the paths used by these launchers.
+        continue
+PYTHON
+}
+for apk in "$cache"/*.apk; do
+  [[ -f $apk && ! -L $apk && -f $apk.sha256 ]] || continue
+  id=${apk##*/}
+  [[ $id =~ ^[a-f0-9]{40}\.apk$ && $id != "$DEVLOOP_SHA.apk" && $id != "$2.apk" ]] || continue
+  if unused "$apk"; then rm -- "$apk" "$apk.sha256"; fi
+done
+for dir in "$root"/*.*; do
+  [[ -d $dir && ! -L $dir && -f $dir/.devloop-package ]] || continue
+  [[ ${dir##*/} =~ ^[a-f0-9]{40}\.[[:alnum:]]{8}$ ]] || continue
+  [[ ! $dir -ef $root/current && $dir != "$keep" ]] || continue
+  if [[ $name == pickforge && $dir/lib/brontes -ef $HOME/.local/lib/brontes ]]; then continue; fi
+  if unused "$dir"; then rm -rf --one-file-system -- "$dir"; fi
+done
+if [[ $name == pickforge ]]; then
+  for dir in "$HOME/.local/lib"/.brontes.????????; do
+    [[ -d $dir && ! -L $dir && -f $dir/brontes/.devloop-package && $dir/brontes != "$keep" ]] || continue
+    if unused "$dir/brontes"; then rm -rf --one-file-system -- "$dir/brontes"; fi
+  done
+fi
