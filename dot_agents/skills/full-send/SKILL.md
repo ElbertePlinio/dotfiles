@@ -11,12 +11,14 @@ Grant. A full-send request lets you merge the PR when the merge gate passes, and
 
 Use [the delivery contract](../kickoff/references/delivery.md) at intake, on every wake and before handback. Follow [Brontes recovery](../kickoff/references/brontes.md) for a suspected lab failure.
 
+For owner projects follow the [merge window](../kickoff/references/merge-window.md). Keep focused proof and review parallel. Reserve and update the target before final checks in step 3. Keep the window through required CI. Recheck before step 6. Release on failure, other waits or verified merge.
+
 Steps.
 
 1. Finish the change with the smallest change that works. Fix the case that happened, not every case that could. On the default branch, branch first in `~/Projects/.worktrees/<repo>/<branch>`. Load the repo's lessons with the review-lessons recall step before you edit.
 2. Prove it, as the proof paragraph describes.
 3. Use [review-loop](../review-loop/SKILL.md) to select the independent review or council. Run repository checks and PickCheck before publication. Never resume a worker idle for more than 5 minutes; start a fresh worker with the diff and findings instead.
-4. File the PR with the file-pr skill, after a rebase on the latest default branch.
+4. File the PR with the file-pr skill, on the checked head. Update against the target before final checks. Never rebase between validation and filing.
 5. Compact a long thread before watching, then babysit it with the babysit-pr skill. Fix real findings and CI failures. Prove each fix and recheck affected behavior within the tier's cumulative review round budget in [review-loop](../review-loop/SKILL.md) before you push.
 6. Merge when the merge gate passes.
 7. Report the PR link, the merge commit, your proof, the review verdict, and each decision you made for the user. Use the native format. For changes under review, include [measured impact](../kickoff/references/impact.md) or state what remains unmeasured.
