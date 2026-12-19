@@ -1,7 +1,7 @@
 ---
 name: final-reviewer
-description: Final review of routine code PRs.
-model: fable
+description: Final review of routine non-Claude PRs. For Claude-authored diffs, use Astra or Neon instead.
+model: opus
 effort: medium
 tools: Read, Grep, Glob
 skills:

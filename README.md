@@ -16,8 +16,7 @@ mkdir -p ~/.config/chezmoi
 # ...copy your saved key.txt to ~/.config/chezmoi/key.txt...
 chmod 0600 ~/.config/chezmoi/key.txt
 
-# 3. Authenticate GitHub SSH before apply (the Pi bootstrap clones
-#    the standalone pi-kit repository)
+# 3. Authenticate GitHub SSH before apply to clone AgentMemory.
 ssh -T git@github.com
 
 # 4. Initialize from this repo. The template creates the age config.
@@ -68,7 +67,7 @@ chezmoi cd                           # open the source repository
   - Shared policy: `.chezmoitemplates/agents-shared*.md`
   - Global Claude adapter: `~/.claude/CLAUDE.md` (unrestricted `claude` shell wrapper)
   - Global Codex adapter: `~/.codex/AGENTS.md` (unrestricted `codex` shell wrapper)
-  - Other harness adapters: Grok, Pi, OMP
+  - Antigravity uses the shared policy. Legacy adapters stay available for explicit use.
   - Portable skills: `~/.agents/skills` (canonical). Each harness gets a skill through a `symlink_<skill>` file in its skills directory; `dot_agents/skill-targets.json.tmpl` derives the registry from those links
   - Sync CLI: `agent-config-sync` (`check` | `check-live` | `apply` | `sync` | `doctor` | `parity` | `connect`)
   - Skills, prompts, and harness configuration are plaintext and meant to be read. See [Secrets](#secrets-age-encryption) for the encrypted key bundle.
@@ -105,6 +104,19 @@ Use `--limpar-midia` for one run or create `limpar-midia` under
 `${XDG_STATE_HOME:-$HOME/.local/state}/liberar-espaco` to opt into scheduled cleanup.
 The `preservar-midia` marker there always wins.
 
+### Scoped agent changes
+
+Run `agent-config-sync status --json` to see pending public agent files. Use
+`agent-config-sync audit --json` for counts and `agent-config-sync parity` for client coverage.
+Preview one scope with `agent-config-sync plan --scope motion --json`.
+Pass its plan ID to `agent-config-sync apply --scope motion --plan ID`.
+Use the printed backup ID with `agent-config-sync restore BACKUP` to recover.
+A local edit or stale plan blocks the write. A plain apply still targets the whole machine.
+See [scope limits and recovery](dot_agents/skills/agent-config-sync/references/operations.md).
+
+Use [motion-frames](dot_agents/motion-recordings.md) for optional recording comparisons.
+Ordinary UI edits follow the app’s interaction patterns.
+
 ### Shared agent services
 
 Use Python 3.11 or later. Run `agent-config-sync parity` to compare local declarations.
@@ -112,86 +124,42 @@ Run `agent-config-sync connect` after initializing the default profiles, then ru
 A missing registration can fail the live check after apply has installed the managed files.
 The separate connect step only adds missing services. Review [client ownership and recovery](docs/agent-parity.md) first.
 
+### Model and effort selection
+
+Use the helper only for allowed personal accounts in Personal or Pickforge. Pass the main project path with `--project` outside its checkout. `agent-route code` prints one T3
+`modelSelection`. For a child, `agent-route bounded --child --lead anthropic`
+prints a `target`. The helper never sends a prompt or starts a task.
+Respect explicit choices, project accounts and approvals. Check the live provider
+catalog for tool support, model ID and effort. Pass `--skip NAME` for excluded
+models before dispatch. A failed launch does not authorize a substitute.
+
+Use low for short verifiable extraction (`triage`) or a known fix (`bounded`).
+Use medium for `code`, `research`, `visual`, `review` and `visual-review`.
+Use high for hard diagnosis (`diagnose`) or interacting risks (`critical`).
+Use `--author` once per author family on reviews. The council retains its
+own review rules. Use `--lead` on execution children to favor their family
+when fit and capacity permit. Families are `openai`, `anthropic` and `google`.
+Check short extractions against the source. Keep decisions with the owner.
+
+The helper reads the active display record in `~/.local/state/omarchy/agents/usage`.
+Ignore multi-account records, expired windows and samples older than 15 minutes.
+The usage meters are local hints. They do not identify T3 accounts or billable
+usage. Missing weekly readings require serial work and an availability check. Never pool team accounts.
+Routine work protects the last 20% of the weekly window. The short window stops
+routine selection at 70% used for Codex and 80% elsewhere. The reserve tapers to zero over the last day. The short cap rises only during its last hour within that day. Use `agent-route code --budget google` to read fractions and time left. Unknown windows return null. The preferred weekly
+pace is 80% over seven days with ten points of tolerance. A higher pressure
+band overrides family preference. If no route qualifies, do not launch.
+
 ### Agent doctor
 
-Each computer declares only the harnesses, Pi providers, MCP servers, and
-standalone pi-kit lane routes it requires in `~/.config/agent-config-sync/doctor.json`.
-The example checks optional lane availability. It does not select a route.
-Use T3 first, then native providers. Pi requires an explicit request.
-Claude Code uses its own agents.
+`agent-config-sync doctor` checks Claude Code, Codex and Antigravity using
+`~/.config/agent-config-sync/doctor.json`. Use `--online` for supported login
+probes and `--deep` for HTTP checks. Neither option runs a model. The doctor
+does not verify quota. Run `bash scripts/check-agent-doctor.sh` for its fixtures.
 
-```json
-{
-  "version": 1,
-  "harnesses": ["claude", "codex", "pi", "ollama"],
-  "providers": {"pi": ["openai-codex"]},
-  "mcp": {"claude": ["agentmemory-vault"]},
-  "lanes": {
-    "pi": ["openai-codex/gpt-6.3-astra", "openai-codex/gpt-6.1-sol"],
-    "claude-code": ["anthropic/claude-fable-5-2", "anthropic/claude-opus-5-5"]
-  }
-}
-```
-
-Unlisted tools are ignored. `lanes` is optional and backward compatible: a
-machine that omits it (or any prior requirements file written before lanes
-existed) gets no lane checks at all. When `lanes.pi` is nonempty, `pi` must be
-in `harnesses`; when `lanes["claude-code"]` is nonempty, `claude` must be in
-`harnesses` too — the doctor rejects an inconsistent requirements file before
-running any checks.
-
-For each required lane selector the doctor statically reads and parses the
-pi-kit runtime's `MODEL_TABLE` as text — via a local, no-network
-`bun --no-install` invocation of a doctor-owned parser that only does
-`readFile`/regex/brace-depth scanning and never imports, requires, or
-evaluates the runtime file — and confirms the selector exists, is declared on
-the expected route, and carries the `pi` origin — every `lanes.pi` and
-`lanes["claude-code"]` selector is a Pi native lane, so a route match with a
-missing or different origin still fails. The table contents are never
-printed, only pass/fail per selector, and a malformed table (missing
-declaration, unbalanced braces, unquoted/duplicate fields) is reported as a
-required failure rather than silently accepted. It
-also checks that the runtime package directory, `package.json`, and each
-catalog-declared required runtime file (the lane extension, the Pi and Claude
-Code adapters, the model table, and the MCP server entry point) are present,
-that `package.json`'s `.pi.extensions` actually declares the lane extension,
-and that `~/.pi/agent/settings.json` loads the pi-kit package. Each required
-Pi lane selector's provider is derived directly from the selector itself —
-the substring before its first `/` — with no separate catalog-side mapping to
-keep in sync; a selector with no `/` or with an `anthropic` prefix (Anthropic
-is routed through Claude Code, never through `providers.pi`) is rejected
-outright, and any other derived provider must be present in `providers.pi`.
-For `claude-code` selectors it independently finds at least one eligible
-Claude Code executable on `PATH` — rejecting wrapper scripts whose shebang'd
-body contains the known literal bypass flags `--dangerously-skip-permissions`
-or `--permission-mode=bypassPermissions` (or the space-separated form), the
-same way the runtime adapter does — and checks that its version is at least
-`2.1.216`. This is a known-bypass-wrapper check, not an exhaustive safety
-guarantee: it does not detect every possible way a wrapper could grant
-bypass permissions. None of this is a login check: use `agent-config-sync
-doctor --online` for that.
-
-```bash
-agent-config-sync doctor                 # local installation, configuration, and lane wiring
-agent-config-sync doctor --online        # add noninteractive login-status probes
-agent-config-sync doctor --deep          # add safe HTTP MCP reachability checks
-agent-config-sync doctor --only pi       # one required harness (and its lane checks, if any)
-agent-config-sync doctor --json          # stable machine-readable results
-agent-config-sync doctor --ascii         # ASCII symbols for limited terminals
-```
-
-Human output uses symbols and automatic terminal colors. `NO_COLOR` and
-`--color=never` disable color. The doctor never logs in, installs packages,
-starts MCP OAuth, executes stdio MCP servers or configured credential commands,
-dispatches a real Pi or Claude Code lane, prints credential values, wrapper
-contents, or child process output, or claims that locally detected
-credentials are remotely valid. Requiring `agentmemory-vault` under
-`mcp.claude` reuses the existing generic MCP static check: it verifies the
-server is registered and its command is executable, nothing more — `--deep`
-still refuses to execute stdio MCP transports. Live lane dispatch (actually
-running a Pi or Claude Code lane end to end) is a separate manual
-verification, not something the doctor runs by default. Run the full
-hermetic validation explicitly with `bash scripts/check-agent-doctor.sh`.
+Pi, OMP and Lanes are optional. They have no role in normal dispatch.
+Old installations stay in place. To bootstrap the legacy Pi checkout on a
+machine that still needs it, set `AGENT_BOOTSTRAP_PI=1` during setup.
 
 ## Secrets (age encryption)
 

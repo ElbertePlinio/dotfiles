@@ -1,26 +1,6 @@
 {
   "version": 1,
-  "harnesses": [
-    "claude",
-    "codex",
-    "grok",
-    "pi",
-    "omp"
-  ],
-  "providers": {
-    "pi": [
-      "openai-codex"
-    ]
-  },
-  "mcp": {},
-  "lanes": {
-    "pi": [
-      "openai-codex/gpt-6.3-astra",
-      "openai-codex/gpt-6.1-sol"
-    ],
-    "claude-code": [
-      "anthropic/claude-fable-5-2",
-      "anthropic/claude-opus-5-5"
-    ]
-  }
+  "harnesses": ["claude", "codex", "antigravity"],
+  "providers": {},
+  "mcp": {}
 }

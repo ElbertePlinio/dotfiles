@@ -1,7 +1,7 @@
 ---
 name: final-reviewer-xhigh
-description: Final review at xhigh effort, used when a workflow such as kickoff explicitly requests it.
-model: fable
+description: Extra-high-effort Opus 5.5 review for council security, auth, money, or migration diffs not authored by Claude. Use Fable only on explicit user request.
+model: opus
 effort: xhigh
 tools: Read, Grep, Glob
 skills:

@@ -24,7 +24,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 [[ -n "$repo" ]] || usage
-[[ -n "$model" ]] || model=sol
+[[ -n "$model" ]] || model=astra
 case "$model" in sol|astra) ;; *) echo "codex-run: model must be sol or astra" >&2; exit 64 ;; esac
 case "$effort" in low|medium|high|xhigh) ;; *) echo "codex-run: effort must be low, medium, high, or xhigh" >&2; exit 64 ;; esac
 
@@ -60,7 +60,7 @@ else
 fi
 
 # Resolve the slug in the workdir, where a mise shim may pick a different Codex version.
-# Sol stays pinned for routine review signal-to-noise; Astra tracks GPT-6.3 Astra.
+# Keep explicit Sol requests on the approved revision.
 latest_model() { (cd "$workdir" && "$HOME/.local/bin/latest-model" "$1"); }
 if [[ "$model" == sol ]]; then slug=gpt-6.1-sol; else slug=gpt-6.3-astra; fi
 newest=$(latest_model "$model" 2>/dev/null || true)

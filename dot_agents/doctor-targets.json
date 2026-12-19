@@ -8,6 +8,12 @@
     "age"
   ],
   "harnesses": {
+    "antigravity": {
+      "displayName": "Antigravity",
+      "binary": "agy",
+      "versionArgs": ["--version"],
+      "configPaths": ["~/.gemini/GEMINI.md"]
+    },
     "claude": {
       "displayName": "Claude",
       "binary": "claude",

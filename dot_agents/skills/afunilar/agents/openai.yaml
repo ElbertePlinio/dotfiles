@@ -1,0 +1,4 @@
+interface:
+  display_name: "Afunilar"
+  short_description: "Teste fluxos e movimento com componentes reais"
+  default_prompt: "Use $afunilar para testar esta interação na prévia mais simples, comparar alternativas e validar o movimento antes de integrar."

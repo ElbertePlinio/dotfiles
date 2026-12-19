@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+"""Rank included personal routes before a launch. No prompt, login or network access."""
+import argparse
+import json
+import math
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+# Family, personal T3 instance, effort option, local usage meter.
+PROVIDERS = {
+    "openai": ("codex", "reasoningEffort", "codex"),
+    "anthropic": ("claudeAgent", "effort", "claude"),
+    "google": ("antigravity", "thought_level", "agy"),
+}
+MODELS = {
+    "luna": ("openai", "gpt-6-luna"),
+    "helium": ("google", "gemini-helium"),
+    "haiku": ("anthropic", "claude-haiku-5-5"),
+    "sonnet": ("anthropic", "claude-sonnet-5-5"),
+    "opus": ("anthropic", "claude-opus-5-5"),
+    "astra": ("openai", "gpt-6.3-astra"),
+    "neon": ("google", "gemini-4-neon"),
+}
+# Only peers suitable for the job. Earlier entries win close decisions.
+JOBS = {
+    "triage": ("low", "haiku helium luna"),
+    "bounded": ("low", "sonnet astra neon"),
+    "research": ("medium", "neon sonnet astra"),
+    "code": ("medium", "astra opus neon"),
+    "visual": ("medium", "neon opus astra"),
+    "diagnose": ("high", "astra opus neon"),
+    "critical": ("high", "astra opus neon"),
+    "review": ("medium", "astra neon opus"),
+    "visual-review": ("medium", "neon astra opus"),
+}
+FRESH = 15 * 60
+
+
+def usage(directory, meter, now):
+    """Return (used fraction, fraction elapsed) per live window. Never sum accounts."""
+    # Use the default provider's display record only. Never enumerate per-account
+    # caches, combine seats or take another identity when the active one is stale.
+    path = directory / f"{meter}.json"
+    try:
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > 65536:
+            return {}
+        obj = json.loads(path.read_text())
+        if (not isinstance(obj, dict) or obj.get("schemaVersion") != 1
+                or obj.get("id") != meter or obj.get("ready") is not True
+                or obj.get("limitsStale") is not False or obj.get("accounts")
+                or not 0 <= now.timestamp() - obj["limitsFetchedAt"] / 1000 <= FRESH):
+            return {}
+        limits = obj["limits"]
+    except (OSError, ValueError, KeyError, TypeError, OverflowError):
+        return {}
+    if not isinstance(limits, list):
+        return {}
+    result = {}
+    for label, hours in (("Weekly (7-day)", 168), ("Session (5-hour)", 5)):
+        matches = [v for v in limits if isinstance(v, dict) and v.get("label") == label]
+        if len(matches) != 1:
+            continue
+        try:
+            used = matches[0]["percent"]
+            reset = datetime.fromisoformat(matches[0]["resetsAt"].replace("Z", "+00:00"))
+            left = (reset - now).total_seconds() / (3600 * hours)
+            if type(used) in (int, float) and math.isfinite(used) and 0 <= used <= 1 and 0 < left <= 1 + 60 / (3600 * hours):
+                result[hours] = (used, max(0.0, 1 - left))
+        except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
+            continue
+    return result
+
+
+def budget(job, family, windows):
+    """Release the routine reserve gradually toward each reset. Never spend to a goal."""
+    week = windows.get(168)
+    release = max(0.0, 7 * week[1] - 6) if week else 0.0
+    result = {"weekly": None, "session": None}
+    for name, hours in (("weekly", 168), ("session", 5)):
+        if hours not in windows:
+            continue
+        used, elapsed = windows[hours]
+        left = hours * (1 - elapsed)
+        if hours == 168:
+            cap = 0.8 + 0.2 * release
+        else:
+            base = 0.7 if family == "openai" else 0.8
+            cap = base + (1 - base) * release * max(0.0, 1 - left)
+        result[name] = {"used": used, "cap": 1.0 if job == "critical" else round(cap, 8),
+                        "remainingHours": left}
+    return result
+
+
+def personal(project):
+    root = Path.home() / "Projects"
+    return any(project.resolve().is_relative_to(root / group) for group in ("Personal", "Pickforge"))
+
+
+def rank(job, meters, authors=(), skip=(), lead=None, rotation=0):
+    _, names = JOBS[job]
+    if job.endswith("review") and not authors:
+        raise ValueError("Reviews require --author for each author family")
+    ranked = []
+    for order, name in enumerate(names.split()):
+        family, _ = MODELS[name]
+        # Luna is only opted in for a verifiable collection under an OpenAI lead.
+        if name == "luna" and lead != "openai":
+            continue
+        if name in skip or family in authors:
+            continue
+        windows = meters.get(family, {})
+        week = windows.get(168)
+        session = windows.get(5)
+        caps = budget(job, family, windows)
+        if any(w and w["used"] >= w["cap"] for w in caps.values()):
+            continue
+        # Missing data supports only a small, checked assignment. It does not
+        # outrank an observed provider on pace. Avoid a single default on ties.
+        pressure = max(0, week[0] - 0.8 * week[1] - 0.1) if week else 0
+        if session:
+            pressure = max(pressure, session[0] - session[1] - 0.10)
+        affinity = lead == family and not job.endswith("review")
+        tie = (order - rotation) % len(names.split())
+        # Only interchangeable leads balance by broad bands of remaining capacity.
+        # A one-point difference must not override tool fit or the light worker.
+        reserve_band = 0
+        if job == "code" and week:
+            reserve_band = int(2 * week[0] / caps["weekly"]["cap"])
+        ranked.append((int(pressure * 10), not week, not affinity, reserve_band, tie, name))
+    return [row[-1] for row in sorted(ranked)]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("job", choices=JOBS)
+    parser.add_argument("--author", choices=PROVIDERS, action="append", default=[])
+    parser.add_argument("--skip", choices=MODELS, action="append", default=[])
+    parser.add_argument("--child", action="store_true", help="return a T3 delegate_task target")
+    parser.add_argument("--lead", choices=PROVIDERS, help="prefer this family for eligible child work")
+    parser.add_argument("--budget", choices=PROVIDERS, help="only show local window estimates")
+    parser.add_argument("--project", type=Path, default=Path.cwd(), help="main project root")
+    args = parser.parse_args()
+    if not args.budget and (not args.project.is_dir() or not personal(args.project)):
+        parser.error("Use --project with the main root under ~/Projects/Personal or ~/Projects/Pickforge")
+    if args.budget and (args.child or args.lead or args.skip or args.author):
+        parser.error("--budget does not select workers")
+    if args.lead and not args.child:
+        parser.error("--lead is for child work only")
+    now = datetime.now(timezone.utc)
+    cache = Path.home() / ".local/state/omarchy/agents/usage"
+    meters = {family: usage(cache, row[2], now) for family, row in PROVIDERS.items()}
+    if args.budget:
+        print(json.dumps(budget(args.job, args.budget, meters[args.budget]), separators=(",", ":")))
+        return
+    # Stable across a batch. Rotate only otherwise equivalent heavy lead choices.
+    rotate = (int(now.timestamp() // 3600) + sum(args.project.resolve().name.encode())) % 3
+    if args.child or args.job != "code":
+        rotate = 0
+    try:
+        choices = rank(args.job, meters, args.author, args.skip, args.lead, rotate)
+    except ValueError as error:
+        parser.error(str(error))
+    if not choices:
+        parser.error("No eligible route. Check capacity, independence and tool access.")
+    family, model = MODELS[choices[0]]
+    if 168 not in meters[family]:
+        print("Weekly usage unknown. Verify availability and keep work serial.", file=sys.stderr)
+    instance, key, _ = PROVIDERS[family]
+    selection = {"providerInstanceId" if args.child else "instanceId": instance,
+                 "model": model, "options": {key: JOBS[args.job][0]}}
+    print(json.dumps(selection, separators=(",", ":")))
+
+
+if __name__ == "__main__":
+    main()

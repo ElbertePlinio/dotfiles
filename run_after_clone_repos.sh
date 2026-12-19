@@ -48,6 +48,8 @@ ensure_clone() {
 status=0
 ensure_clone ElbertePlinio/AgentMemory "$HOME/AgentMemory" || status=1
 
+# Legacy installations stay intact. Do not provision a second runtime by default.
+[ "${AGENT_BOOTSTRAP_PI:-0}" = 1 ] || exit "$status"
 pi_kit="$HOME/Projects/Personal/pi-kit"
 if ! ensure_clone ElbertePlinio/pi-kit "$pi_kit"; then
   status=1

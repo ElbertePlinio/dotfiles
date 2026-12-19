@@ -3,8 +3,13 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF' >&2
-Usage: agent-config-sync <check|check-live|apply|sync|doctor|parity|connect>
+Usage: agent-config-sync <audit|status|plan|apply|restore|check|check-live|sync|doctor|parity|connect>
 
+  audit       Count skills, hooks, shared MCP services and local pilot signals [--json]
+  status      Show drift for public agent files [--scope NAME] [--json]
+  plan        Preview --scope routing|motion|cli|instructions|skill:NAME [--json]
+  apply       Apply a preview with --scope NAME --plan ID
+  restore     Undo a scoped apply with its backup ID
   check       Validate the dotfiles source
   check-live  Read-only checks of live agent configuration
   apply       Source check, full guarded chezmoi apply, then live check
@@ -15,14 +20,17 @@ Usage: agent-config-sync <check|check-live|apply|sync|doctor|parity|connect>
 
 Every full apply runs scripts/apply-guard.sh first. It stops the apply when a
 target holds local edits or a retired directory still contains data.
-Only doctor accepts extra arguments. Sync exit code: 76 dotfiles
+Sync exit code: 76 dotfiles
 source is not clean on main or could not be fast-forwarded.
 EOF
   exit 1
 }
 
-# Only doctor accepts subcommand options. Fail before resolving any target.
-[[ $# -eq 1 || "${1:-}" == doctor ]] || usage
+case "${1:-}" in
+  audit|status|plan|restore|doctor) ;;
+  apply) [[ $# -eq 1 || "${2:-}" == --scope* || "${2:-}" == --plan* || "${2:-}" == --json ]] || usage ;;
+  *) [[ $# -eq 1 ]] || usage ;;
+esac
 
 resolve_source() {
   if [[ -n "${CHEZMOI_SOURCE_DIR:-}" && -d "${CHEZMOI_SOURCE_DIR}" ]]; then
@@ -166,9 +174,14 @@ cmd_apply() {
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
   case "${1:-}" in
+    audit) shift; exec python3 -I "$SOURCE/scripts/check/agent-audit.py" "$@" ;;
+    status|plan|restore) exec python3 -I "$SOURCE/scripts/check/scopes.py" "$@" ;;
+    apply) if [[ $# -gt 1 ]]; then
+      exec python3 -I "$SOURCE/scripts/check/scopes.py" "$@"
+    fi
+    cmd_apply ;;
     check) cmd_check ;;
     check-live) cmd_check_live ;;
-    apply) cmd_apply ;;
     sync) cmd_sync ;;
     parity) python3 -B "$SOURCE/scripts/check/parity.py" "$SOURCE" ;;
     connect) python3 -B "$SOURCE/scripts/check/connect_mcp.py" "$SOURCE" ;;

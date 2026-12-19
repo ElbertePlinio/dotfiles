@@ -1,7 +1,7 @@
 ---
 name: final-reviewer-high
-description: Final review of substantive code PRs involving architecture, security, or complex behavior.
-model: fable
+description: High-effort review of substantive non-Claude PRs involving architecture or complex behavior. Uses Opus 5.5 to preserve the weekly Fable/Mythos cap.
+model: opus
 effort: high
 tools: Read, Grep, Glob
 skills:

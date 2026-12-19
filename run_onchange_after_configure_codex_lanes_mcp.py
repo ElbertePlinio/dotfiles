@@ -1,45 +1,62 @@
 #!/usr/bin/env python3
-"""Register Codex lanes without replacing unrelated or customized MCP entries."""
+"""Disable only the exact Codex MCP entry installed by the old bootstrap."""
 import os
 from pathlib import Path
-import shutil
-import signal
-import subprocess
+import stat
 import sys
+import tempfile
 import tomllib
 
 
+HEADER = b"[mcp_servers.pickforge-lanes]"
+MANAGED = {"command": "pickforge-lanes-mcp", "args": ["--origin", "codex"]}
+
+
 def configure():
-    executable = shutil.which("codex")
-    if not executable:
-        print("warning: Codex CLI unavailable; lanes registration skipped", file=sys.stderr)
+    config = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")) / "config.toml"
+    try:
+        original = config.lstat()
+    except FileNotFoundError:
         return 0
-    config = Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex"))) / "config.toml"
-    data = tomllib.loads(config.read_text()) if config.exists() else {}
-    current = data.get("mcp_servers", {}).get("pickforge-lanes")
-    if current is not None:
-        if current.get("command") == "pickforge-lanes-mcp" and current.get("args") == ["--origin", "codex"] and current.get("enabled", True):
-            return 0
-        print("error: existing Codex pickforge-lanes entry differs; preserved for review", file=sys.stderr)
-        return 1
-    command = [executable, "mcp", "add", "pickforge-lanes", "--", "pickforge-lanes-mcp", "--origin", "codex"]
-    with subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True) as process:
-        try:
-            status = process.wait(timeout=15)
-        except subprocess.TimeoutExpired:
-            os.killpg(process.pid, signal.SIGKILL)
-            process.wait()
-            print("error: Codex lanes registration timed out", file=sys.stderr)
-            return 1
-    if status:
-        print("error: Codex lanes registration failed; command output withheld", file=sys.stderr)
-        return 1
+    if not stat.S_ISREG(original.st_mode) or original.st_nlink != 1 or original.st_uid != os.getuid():
+        print("warning: preserved nonstandard Codex configuration", file=sys.stderr)
+        return 0
+
+    raw = config.read_bytes()
+    data = tomllib.loads(raw.decode())
+    entry = data.get("mcp_servers", {}).get("pickforge-lanes")
+    # Extra keys (including an explicit enabled flag) belong to the user.
+    if entry != MANAGED:
+        if entry is not None and entry != {**MANAGED, "enabled": False}:
+            print("warning: preserved custom Codex Lanes registration", file=sys.stderr)
+        return 0
+
+    # Insert one line. Preserve other settings, comments, whitespace and line endings.
+    newline = b"\r\n" if b"\r\n" in raw else b"\n"
+    marker = HEADER + newline
+    if raw.count(marker) != 1:
+        print("warning: preserved nonstandard Codex Lanes table", file=sys.stderr)
+        return 0
+    updated = raw.replace(marker, marker + b"enabled = false" + newline, 1)
+    entry["enabled"] = False
+    if tomllib.loads(updated.decode()) != data:
+        raise ValueError("unexpected Codex configuration change")
+
+    with tempfile.TemporaryDirectory(dir=config.parent) as directory:
+        staged = Path(directory) / "config.toml"
+        staged.write_bytes(updated)
+        staged.chmod(0o600)
+        current = config.lstat()
+        if (not os.path.samestat(current, original) or current.st_ctime_ns != original.st_ctime_ns
+                or config.read_bytes() != raw):
+            raise ValueError("concurrent configuration update")
+        os.replace(staged, config)
     return 0
 
 
 if __name__ == "__main__":
     try:
         sys.exit(configure())
-    except (OSError, ValueError):
-        print("error: cannot inspect Codex configuration safely", file=sys.stderr)
+    except (OSError, ValueError, AttributeError):
+        print("error: cannot safely disable Codex Lanes, configuration preserved", file=sys.stderr)
         sys.exit(1)
