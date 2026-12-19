@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "id": "elberte.panteao",
+  "name": "Panteão",
+  "author": "elberte",
+  "version": "1.0.0",
+  "description": "Toggle Panteão game mode and route heavy work to Boat.",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "barWidget": { "displayName": "Panteão", "category": "System", "aliases": ["game", "jogo", "boat"], "allowMultiple": false, "defaultSection": "right" }
+}

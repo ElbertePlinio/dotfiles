@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""Steer each live T3 run once using the local Hermes MCP connection."""
+import asyncio
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from urllib.parse import urlsplit
+
+RUN = Path(os.environ["XDG_RUNTIME_DIR"])
+MESSAGE = (
+    "Modo jogo. Enquanto existir $XDG_RUNTIME_DIR/modo-jogo, envie o próximo trabalho pesado "
+    "compatível para o Boat. Verifique t3-workers route --probe e use t3-workers queue add "
+    "--dir <raiz Git> -- <comando> apenas com entradas autorizadas, sem segredos, sessões ou "
+    "dados privados. A fila aguarda capacidade dentro da cota. Não interrompa nem duplique "
+    "tarefas. Preserve as permissões e a revisão. Não transfira a conversa. Se depender do "
+    "desktop local, evite carga pesada até sair do modo jogo. Continue a tarefa original."
+)
+
+
+def eligible(row):
+    return (row.get("status") == "running" and row.get("interactionMode") != "plan"
+            and row.get("threadId") and row.get("latestRunId")
+            and not any(row.get(k) for k in ("readOnly", "waitingForInput", "blockedOnThreadWait",
+                                             "settled", "snoozed", "parentThreadId", "delegatedFrom")))
+
+
+async def steer(call, seen, active, generation):
+    cursor = 0
+    failed = False
+    while active():
+        page = await call("t3_thread_list", dict(allProjects=True, statuses=["running"],
+                                                includeSubagents=False, cursor=cursor, limit=50))
+        for row in page["threads"]:
+            if not eligible(row):
+                continue
+            key = (row["threadId"], row["latestRunId"])
+            if key in seen:
+                failed |= not seen[key]
+                continue
+            if not active():
+                continue
+            request = f"game-{generation}-{key[1]}"
+            try:
+                result = await call("t3_thread_send", dict(threadId=key[0], mode="steer",
+                                                         clientRequestId=request, message=MESSAGE))
+            except (RuntimeError, TimeoutError):
+                result = None
+            seen[key] = bool(result and result.get("delivery") == "steered")
+            failed |= not seen[key]
+        cursor = page.get("nextCursor")
+        if cursor is None:
+            return failed
+
+
+def runtime():
+    # Use the installed runtime and its non-interactive OAuth client. Never read a token.
+    command = json.loads(subprocess.check_output(["hermes", "--print-runtime-command"], timeout=10))
+    home = Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes-next")
+    os.environ["HERMES_HOME"] = str(home)
+    os.execv(command[0], [command[0], "-I", __file__, "--runtime", *sys.argv[1:]])
+
+
+async def main():
+    sys.path.insert(0, str(Path(os.environ["HERMES_HOME"]) / "hermes-agent"))
+    import hermes_bootstrap  # noqa: F401
+    from tools.mcp.auth import suppress_interactive_oauth
+    from tools.mcp.manager import _connect_server
+    from tools.mcp.transport import _load_mcp_config
+
+    config = _load_mcp_config()["t3"]
+    url = urlsplit(config["url"])
+    if url.hostname not in ("localhost", "127.0.0.1", "::1") or url.scheme not in ("http", "https"):
+        raise ValueError("Expected local T3")
+    flag = RUN / "modo-jogo"
+    dry = "--check" in sys.argv
+    generation = 0 if dry else flag.stat().st_mtime_ns
+
+    def active():
+        try:
+            return dry or flag.stat().st_mtime_ns == generation
+        except FileNotFoundError:
+            return False
+
+    with suppress_interactive_oauth():
+        server = await asyncio.wait_for(_connect_server("t3", config), timeout=35)
+        try:
+            async def call(name, args):
+                if dry and name == "t3_thread_send":
+                    return {"delivery": "steered"}
+                result = await asyncio.wait_for(server.session.call_tool(name, args), timeout=12)
+                if result.is_error:
+                    raise RuntimeError("T3 declined the call")
+                return result.structured_content or json.loads(result.content[0].text)
+
+            seen = {}
+            while active():
+                failed = await steer(call, seen, active, generation)
+                if dry:
+                    print(f"{len(seen)} eligible runs, no message sent")
+                    return
+                state = RUN / "panteao-jogo.state"
+                value = "warning" if failed else "on"
+                if active() and (not state.exists() or state.read_text().strip() != value):
+                    state.write_text(value + "\n")
+                await asyncio.sleep(10)
+        finally:
+            await server.shutdown()
+
+
+if __name__ == "__main__":
+    if "--runtime" not in sys.argv:
+        runtime()
+    asyncio.run(main())

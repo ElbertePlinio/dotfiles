@@ -1,0 +1,13 @@
+[Unit]
+Description=Route heavy T3 work while game mode is active
+PartOf=modo-jogo.service
+After=modo-jogo.service
+
+[Service]
+ExecStart=%h/.local/bin/panteao-jogo watch
+ExecStopPost=%h/.local/bin/panteao-jogo restore
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=12
+CPUWeight=20

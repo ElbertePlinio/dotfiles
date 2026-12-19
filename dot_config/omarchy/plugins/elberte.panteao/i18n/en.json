@@ -1,0 +1,6 @@
+{
+  "off": "Panteão · Enable game mode",
+  "on": "Panteão · Disable game mode",
+  "warning": "Game mode on. T3 unavailable. Click to disable.",
+  "failed": "Panteão · Could not switch modes. Click to retry."
+}
