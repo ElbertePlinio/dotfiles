@@ -174,6 +174,13 @@ else
   err 'Agent routing tests failed'
 fi
 
+if python3 -IB "$ROOT/scripts/test-agent-metrics.py" >"$TMP/agent-metrics.log" 2>&1; then
+  pass 'Delivery metrics count merged work and answered decisions once'
+else
+  err 'Delivery metrics tests failed'
+  cat "$TMP/agent-metrics.log" >&2
+fi
+
 for routing_rule in \
   'A lead, worker, effort or reviewer I explicitly request takes precedence' \
   'use agent-route JOB --project ROOT' \
