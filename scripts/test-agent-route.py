@@ -16,6 +16,9 @@ rank, usage = route["rank"], route["usage"]
 class Routes(unittest.TestCase):
     def test_cli_scope_and_contracts(self):
         with tempfile.TemporaryDirectory() as tmp:
+            # macOS exposes its temporary directory through a symlink.
+            tmp = str(Path(tmp).resolve())
+
             def invoke(*args, cwd=tmp):
                 return subprocess.run([sys.executable, str(SCRIPT), *args], cwd=cwd,
                                       capture_output=True, env={"HOME": tmp})
