@@ -5,6 +5,7 @@ ConditionPathExists=%h/.hermes-next/hermes-agent/.venv/bin/python
 
 [Service]
 Type=oneshot
+Environment=HERMES_DISABLE_LAZY_INSTALLS=1
 ExecStart=%h/.hermes-next/hermes-agent/.venv/bin/python -IB %h/.agents/skills/kickoff/scripts/merge_panel.py
 TimeoutStartSec=40
 Nice=12

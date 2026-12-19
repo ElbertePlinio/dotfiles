@@ -187,7 +187,8 @@ def snapshot(state):
             for r in state["queue"]]
 
 
-def enqueue(state, ctx, base, ticket, now, pr=None, issue=None):
+def enqueue(state, ctx, args, ticket, now):
+    base, pr, issue = args.base, args.pr, args.issue
     for r in state["queue"]:
         if r["repo"] != ctx["repo"]:
             continue
@@ -223,7 +224,7 @@ def receipt(row, now):
 def reserve(ctx, args):
     ticket = secrets.token_hex(16)
     with transaction() as (state, now):
-        row = enqueue(state, ctx, args.base, ticket, now, args.pr, args.issue)
+        row = enqueue(state, ctx, args, ticket, now)
         claim(state, row, now)
         return receipt(row, now)
 
@@ -281,8 +282,9 @@ def pull(row, pr):
     require(not row["pr"] or row["pr"] == pr, "different PR")
     fields = "number,headRefOid,headRefName,isCrossRepository,baseRefOid,baseRefName,state,mergeable,isDraft,mergeCommit"
     data = json.loads(run("gh", "pr", "view", str(pr), "-R", row["repo"], "--json", fields))
-    require(not data["isCrossRepository"] and data["number"] == pr and data["baseRefName"] == row["base"]
-            and data["headRefOid"] == row["head"] and fingerprint(data["headRefName"]) == row["source"],
+    require(not data["isCrossRepository"] and data["number"] == pr and data["baseRefName"] == row["base"],
+            "PR or revision changed")
+    require(data["headRefOid"] == row["head"] and fingerprint(data["headRefName"]) == row["source"],
             "PR or revision changed")
     return data
 
@@ -291,8 +293,8 @@ def verify_mergeable(row, data, pr):
     if data["mergeable"] == "UNKNOWN":
         alternate = json.loads(run("gh", "api", f'repos/{row["repo"]}/pulls/{pr}'))
         require(alternate.get("mergeable") is True and alternate["head"]["sha"] == row["head"]
-                and alternate["base"]["sha"] == row["revision"] and alternate["state"] == "open"
-                and not alternate["draft"], "unconfirmed mergeability")
+                and alternate["base"]["sha"] == row["revision"], "unconfirmed mergeability")
+        require(alternate["state"] == "open" and not alternate["draft"], "unconfirmed mergeability")
     else:
         require(data["mergeable"] == "MERGEABLE", "cannot merge")
 
