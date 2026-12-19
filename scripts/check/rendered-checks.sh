@@ -114,6 +114,12 @@ check_portable_home_literals() {
 # Persistent state for isolated temp destination applies (not live HOME).
 TMP_SRC=("${SRC[@]}" --persistent-state "$TMP/temp-state.boltdb")
 
+if python3 -IB "$ROOT/scripts/test-kickoff-pilot.py" >"$TMP/kickoff-pilot.log" 2>&1; then
+  pass "kickoff bounds retries and requires recovery proof"
+else
+  err "kickoff pilot tests failed"
+  cat "$TMP/kickoff-pilot.log" >&2
+fi
 check_retired_target_removals
 check_active_retired_references
 check_retired_reference_scanner_regressions
