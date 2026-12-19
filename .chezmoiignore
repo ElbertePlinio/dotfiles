@@ -133,3 +133,12 @@ scripts
 # AGENT_CONFIG_SYNC_SOURCE_CHECK, so they test the repository, not the machine.
 {{- $localIgnore := joinPath .chezmoi.homeDir ".config/chezmoi/ignore.local" }}
 {{ if and (stat $localIgnore) (not (env "AGENT_CONFIG_SYNC_SOURCE_CHECK")) }}{{ include $localIgnore }}{{ end }}
+
+# Only supply portable links to an existing secondary Hermes home.
+{{ if not (stat (joinPath .chezmoi.homeDir ".hermes-next/skills")) }}
+.hermes-next
+{{ end }}
+# Keep the nightly pilot on its existing Linux host.
+{{ if or (ne .chezmoi.os "linux") (not (stat (joinPath .chezmoi.homeDir ".local/state/kickoff-pilot/state.json"))) }}
+.hermes-next/scripts/impact_readability.py
+{{ end }}
