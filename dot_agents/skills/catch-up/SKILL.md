@@ -14,10 +14,16 @@ Com código, confira a base remota atual, o estado do PR e da issue, os testes e
 
 Recomende encerrar apenas com prova. Em dúvida, mantenha o trabalho aberto e indique a menor verificação decisiva. Se o objetivo vale e a solução envelheceu, sugira a menor adaptação antes de publicar.
 
-Pedir contexto só autoriza consulta. Não dispare agentes nem altere estado por causa do resumo. Se o usuário também pediu execução, preserve o escopo e as permissões já concedidas. Conclua a ação autorizada antes de resumir.
+O resumo é uma consulta. Não dispare agentes. A única exceção é o settle descrito abaixo. Se o usuário também pediu execução, preserve o escopo e as permissões já concedidas. Conclua a ação autorizada antes de resumir.
 
 Ao atualizar uma branch com autorização, preserve edições locais, compare as séries com `git range-diff` e rode os testes pertinentes. Reescrever histórico exige autorização. Se houver push de rebase autorizado, use a trava `--force-with-lease` com o SHA remoto observado antes da operação.
 
 Com autorização para encerrar, feche somente PRs e issues próprios desta tarefa que ficaram obsoletos. Preserve a issue compartilhada se o substituto ainda estiver aberto. Deixe o motivo e a mensagem de transição com links em rascunho. Não publique comentários pelo usuário.
 
-Libere apenas recursos exclusivos da tarefa pelo identificador registrado e confirme o dono. Preserve dados compartilhados. Remova o acompanhamento do PR encerrado. No T3, só peça settle da conversa atual se for elegível, como última chamada. Uma falha ou pendência mantém a conversa aberta.
+Na limpeza autorizada, libere apenas recursos exclusivos da tarefa pelo identificador registrado e confirme o dono. Preserve dados compartilhados. Remova o acompanhamento do PR encerrado.
+
+No T3, um pedido explícito de catch-up da conversa atual, por comando ou por extenso, inclui settle automático se a entrega estiver comprovada. Perguntas comuns de status, menções, consultas sobre outra conversa e pedidos para só resumir ficam em modo de leitura.
+
+Antes de encerrar, confira cada resultado pedido, inclusive testes, merge, issue e instalação quando exigidos. Verifique o estado atual no T3, mesmo após um pedido anterior de settle. Só prossiga na conversa principal do perfil padrão, aberta, sem fixação, adiamento ou coordenação. Exclua filhos e automações. Confira fila, agentes ativos, tarefas em segundo plano, perguntas, aprovações, PRs abertos da tarefa, acompanhamentos e reservas de merge. Se faltar prova ou houver pendência, mantenha a conversa aberta.
+
+Se elegível, chame `t3_thread_organize(action="settle")` uma vez, sem indicar outra conversa, como última chamada antes de responder. O pedido só vale ao fim do turno. Uma nova mensagem pode impedir o settle. Não anuncie sucesso antecipado. Se falhar, inclua o impedimento no resumo.
