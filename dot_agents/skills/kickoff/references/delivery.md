@@ -1,0 +1,23 @@
+Carry the user's current request through its agreed endpoint. A plan, approved design, green review, PR or completed turn is a checkpoint. Keep the goal, accepted choices, remaining proof, head, next action and wake owner in the native plan or issue. Recheck it after every answer, handoff, compaction and wake. Use a native goal only when explicitly requested and supported. Never replace a goal or depend on one for a wake.
+
+For independent batches, use [parallel work](parallel.md) before dispatch. Skip fan-out when the same context or decision drives every step.
+
+Apply the following to a main owner thread in T3. Keep the same parent responsible for all required work. Before the first long unattended step, read [the pilot](pilot.md) once. It is optional protection. Continue the normal delivery when the pilot declines.
+
+1. Continue safe work now. Fix local failures, answer bots, rerun affected checks and finish independent work while a decision waits. Overlap independent proof and review of a frozen diff when permitted. Reuse checks on identical inputs. Never duplicate a build, watcher or review just because a turn ended.
+2. Bound retries. For an actual failed recovery, run P failure cause:attempt as defined in [the pilot](pilot.md). Without a registration keep the same counters in the plan. Ignore duplicate notifications. After the first failure change the approach. After two failed attempts for one cause or three total failed recoveries, stop that automatic path, disarm and raise one native decision on the remaining blocker. Include both attempts and evidence, recommend the safe option and wait. Never ask to bypass a gate or repeat an authorization. Skip retries for hard stops. A stricter local or tool limit wins.
+3. Waiting for a PR, child or other event requires a confirmed wake. Disarm the pilot. Use babysit-pr for PRs, the tool's own wait for delegates, and t3_thread_wait for a separate repair. Recheck evidence on wake. Do not settle or call a wait a delivery.
+4. On pause, stop or changed scope, disarm first. For an owner decision disarm, use a persistent native question with context and the recommended option first, then wait. A returned request ID is not an answer. Keep approvals and secret requests in their own channels. Never send a second question through another bot. If native input is unavailable, end with the marker, recommendation, actual question and choices on separate lines as below. This lets Panteão detect a text decision. Never claim a card arrived without confirmation.
+
+       T3_NEEDS_INPUT {"next":"action"}
+       Recomendação: Lista
+       Qual opção você prefere para a tela inicial?
+       - Lista
+       - Grade
+
+5. Before settle, compare each requested outcome with fresh proof. Check the actual merge SHA and closed issue when required, final checks, QA on the delivered revision, required install and every dependency. Resolve or report any missing proof. Account for queued work, active children, open PRs for this task, watch state, questions and pending approvals. A missing required item keeps the delivery open. Use the narrower endpoint for design only, review only or full-stop. Never turn an assessment into delivery.
+6. Disarm. Finish the report. Only on verified completion, in an eligible unpinned, unsnoozed main thread without coordination duties, request t3_thread_organize(action="settle") for this thread as the last action before the final reply. Respect local policy. The request takes effect at turn end. Never claim a pending settle succeeded or settle another thread for it. A child returns evidence to its parent.
+
+After an interruption, check current owner intent, default branch, PR, issue and overlapping deliveries before spending another attempt. Verify whether the original problem still exists. If another change solved it, prove the outcome and finish only the remaining obligations. Do not reopen work, close a competing PR, rewrite history or stop unrelated processes. Identify resources by the exact saved handle and verified owner. A status request alone authorizes no change. For a catch-up, give three sentences. Explain the goal and relevance, link current evidence, then state the gap and next action.
+
+Before review compare [impact](impact.md) for each PR and independently selectable change. For risky changes state the baseline, failure signal, stop condition, rollback owner and reversible action. Test the exact change in isolation, then verify the authorized nightly or small rollout when applicable. Keep an existing flag reversible. On regression stop expansion and recheck the known good build. Never widen release rights or turn a nightly success into stable approval. Stop the automatic path on a safety violation.
