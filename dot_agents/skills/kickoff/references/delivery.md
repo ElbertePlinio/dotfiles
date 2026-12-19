@@ -1,5 +1,7 @@
 Carry the user's current request through its agreed endpoint. A plan, approved design, green review, PR or completed turn is a checkpoint. Keep the goal, accepted choices, remaining proof, head, next action and wake owner in the native plan or issue. Recheck it after every answer, handoff, compaction and wake. Use a native goal only when explicitly requested and supported. Never replace a goal or depend on one for a wake.
 
+Every authorized owner project merge uses the [merge window](merge-window.md) before final validation. Only the owner lead reserves it. Hold it through required CI on the pinned revision. Release before other waits or pauses, on failure or after a verified merge. Never settle while holding or waiting for a turn.
+
 For independent batches, use [parallel work](parallel.md) before dispatch. Skip fan-out when the same context or decision drives every step.
 
 Apply the following to a main owner thread in T3. Keep the same parent responsible for all required work. Before the first long unattended step, read [the pilot](pilot.md) once. It is optional protection. Continue the normal delivery when the pilot declines.

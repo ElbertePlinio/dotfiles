@@ -120,6 +120,12 @@ else
   err "kickoff pilot tests failed"
   cat "$TMP/kickoff-pilot.log" >&2
 fi
+if python3 -IB "$ROOT/scripts/test-merge-window.py" >"$TMP/merge-window.log" 2>&1; then
+  pass "merge windows isolate destinations and reject stale owners"
+else
+  err "merge window tests failed"
+  cat "$TMP/merge-window.log" >&2
+fi
 check_retired_target_removals
 check_active_retired_references
 check_retired_reference_scanner_regressions
