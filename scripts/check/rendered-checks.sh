@@ -180,6 +180,13 @@ else
   err 'Agent routing tests failed'
 fi
 
+if python3 -IB "$ROOT/scripts/test-t3-workers.py" >"$TMP/t3-workers.log" 2>&1; then
+  pass 'Remote workers route by state and run each queued job once'
+else
+  err 'Remote worker tests failed'
+  cat "$TMP/t3-workers.log" >&2
+fi
+
 if python3 -IB "$ROOT/scripts/test-agent-metrics.py" >"$TMP/agent-metrics.log" 2>&1; then
   pass 'Delivery metrics count merged work and answered decisions once'
 else

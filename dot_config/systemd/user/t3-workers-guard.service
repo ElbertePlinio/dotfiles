@@ -1,0 +1,8 @@
+[Unit]
+Description=Keep a busy Boat worker on, or warn before it stops
+ConditionPathExists=%h/.config/t3-workers.json
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin
+ExecStart=%h/.local/bin/t3-workers guard

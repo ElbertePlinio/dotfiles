@@ -1,0 +1,9 @@
+[Unit]
+Description=Drain the T3 worker queue every five minutes
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=5min
+
+[Install]
+WantedBy=timers.target

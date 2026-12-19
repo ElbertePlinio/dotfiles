@@ -65,3 +65,6 @@ dot_context7/
 
 # The static key bundle must never have a plaintext source copy.
 .secrets.json
+
+# Python bytecode from running tests.
+__pycache__/

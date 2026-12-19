@@ -1,0 +1,9 @@
+[Unit]
+Description=Check Boat workers for an early stop every two minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=2min
+
+[Install]
+WantedBy=timers.target
