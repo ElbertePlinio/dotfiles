@@ -1,0 +1,10 @@
+[Unit]
+Description=Run queued heavy jobs on a ready T3 worker
+ConditionPathExists=%h/.config/t3-workers.json
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin
+# Exit 75 means jobs still wait for a worker or for the plan pace.
+SuccessExitStatus=75
+ExecStart=%h/.local/bin/t3-workers queue run --parallel 4

@@ -1,0 +1,1254 @@
+#!/usr/bin/env python3
+"""Show remote T3 workers, route heavy work, and queue it until a worker is ready.
+
+Usage:
+  t3-workers status [--probe] [--json]
+  t3-workers route [--probe]
+  t3-workers queue add [--key KEY] [--dir DIR] [--ephemeral] -- CMD...
+  t3-workers queue list [--json]
+  t3-workers queue run [--parallel N]
+  t3-workers queue retry KEY
+  t3-workers queue remove KEY
+  t3-workers pin-host-key NAME
+  t3-workers start NAME
+  t3-workers guard
+  t3-workers fetch NAME REMOTE_DIR [--into DIR]
+
+Workers come from ~/.config/t3-workers.json, in order of preference:
+  {"allowStarts": true, "reserve": 0.1,
+   "workers": [{"name": "minipc", "environmentId": "<T3 id>", "sshHost": "minipc",
+                "provider": {"kind": "always-on"}},
+               {"name": "boat", "environmentId": "<T3 id>", "sshHost": "boat-worker", "slots": 4,
+                "provider": {"kind": "boat", "sandbox": "<id>", "minIncludedHours": 20,
+                             "autoStart": true, "pinHostKey": true},
+                "projects": ["/home/user/Projects/app"]}],
+   "guard": {"extendBelowSeconds": 900},
+   "ephemeral": {"maxSandboxes": 4, "type": "large", "multiplier": 2, "timeoutSeconds": 3600},
+   "local": {"maxLoadPerCpu": 0.75, "minMemGb": 6, "slots": 1}}
+Boat machines start only inside the included plan and the daily pace that spreads it until the
+period ends. A start that could bill the wallet or pay for extra starts never happens.
+"""
+import argparse
+import fcntl
+import fnmatch
+import hashlib
+import json
+import os
+import re
+import secrets
+import shlex
+import shutil
+import socket
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from pathlib import Path
+
+HOME = Path.home()
+CONFIG = Path(os.environ.get("T3_WORKERS_CONFIG", HOME / ".config/t3-workers.json"))
+STATE = Path(os.environ.get("T3_WORKERS_STATE", HOME / ".local/state/t3-workers"))
+RUN = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
+T3 = os.environ.get("T3_WORKERS_T3", "t3")
+BOAT = os.environ.get("T3_WORKERS_BOAT", "boat")
+SSH = os.environ.get("T3_WORKERS_SSH", "ssh")
+RSYNC = os.environ.get("T3_WORKERS_RSYNC", "rsync")
+KEYSCAN = os.environ.get("T3_WORKERS_KEYSCAN", "ssh-keyscan")
+BOAT_DEV = os.environ.get("T3_WORKERS_BOAT_DEV", "boat-dev")
+LINK_WAIT = int(os.environ.get("T3_WORKERS_LINK_WAIT", "180"))
+BOAT_RUNNING = {"provisioned", "ready", "idle", "running"}
+# Credit seconds per second for each Boat machine type. Unknown types start nothing.
+MIN_RATE = {"small": 1, "default": 1, "large": 2, "xlarge": 4}
+MAX_ATTEMPTS = 3
+EX_TEMPFAIL = 75
+# T3 thread states that mean an agent still works on a worker.
+ACTIVE_THREADS = {"running", "starting", "preparing", "queued"}
+# Never copied to a worker, even when Git tracks them. Matched without regard to case.
+SECRET_NAMES = (".env", ".env.*", ".envrc", "*.pem", "*.key", "*secret*", "*credential*", "*token*", "id_rsa*",
+                "id_ecdsa*", "id_ed25519*", ".npmrc", ".pypirc", ".netrc", "_netrc", ".git-credentials",
+                ".dockercfg", "auth.json", "*.keystore", "*.jks", "*.p12", "*.pfx", "*.kdbx", "*.tfstate*",
+                "*.tfvars", "kubeconfig", "*.ovpn", "service-account*.json", "google-services.json",
+                "GoogleService-Info.plist", "key.properties", "local.properties",
+                # Whole directories that hold logins.
+                ".docker", ".kube", ".aws", ".azure", ".ssh", ".gnupg", "gcloud", ".terraform.d")
+
+# Both scripts run on the worker under one lock per job key and generation. The job runs in the
+# background, writes its output to a file and records its own exit code, so it finishes intact
+# when the connection drops. A later attempt sees the lock while it runs and replays the stored
+# result after it ends, so one generation never runs twice. The nonce marks the real result line.
+REMOTE_PREPARE = (
+    'd="$HOME/.t3-workers/jobs"; mkdir -p "$d"; '
+    'exec 9>"$d/"{key}".lock"; flock -n 9 || {{ echo "T3W-{nonce} busy"; exit 0; }}; '
+    'if [ -f "$d/"{key}".done" ]; then echo "T3W-{nonce} done"; '
+    'else mkdir -p "$HOME/.t3-workers/work/"{key}"/src" && echo "T3W-{nonce} free"; fi'
+)
+REMOTE_RUN = (
+    'd="$HOME/.t3-workers/jobs"; w="$HOME/.t3-workers/work/"{key}; k={key}; '
+    'exec 9>"$d/$k.lock"; flock -n 9 || {{ echo "T3W-{nonce} busy"; exit 0; }}; '
+    'if [ -f "$d/$k.done" ]; then cat "$d/$k.log" 2>/dev/null; echo "t3-workers: $k already ran on this worker"; '
+    # A start marker without a result means the worker stopped mid-run. Never run it again blind.
+    'elif [ -f "$d/$k.started" ]; then echo "T3W-{nonce} interrupted"; exit 0; '
+    'elif ! {{ : >"$d/$k.started" && sync "$d/$k.started"; }}; then echo "T3W-{nonce} interrupted"; exit 0; '
+    'else '
+    '( trap "" HUP; cd "$w/src" && bash -lc {cmd}; echo $? >"$d/$k.tmp" && mv "$d/$k.tmp" "$d/$k.done"; '
+    'rm -rf "$w" ) >"$d/$k.log" 2>&1 & p=$!; '
+    'tail -n +1 -f --pid="$p" "$d/$k.log" 2>/dev/null; wait "$p"; fi; '
+    'echo "T3W-{nonce} result $(cat "$d/$k.done" 2>/dev/null || echo 1)"'
+)
+
+
+def sh(cmd, timeout=20, **kw):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, **kw)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return subprocess.CompletedProcess(cmd, 127, "", str(exc))
+
+
+def load_json(text):
+    try:
+        return json.loads(text)
+    except (TypeError, ValueError):
+        return None
+
+
+def config():
+    try:
+        data = json.loads(CONFIG.read_text())
+    except FileNotFoundError:
+        return {"workers": [], "local": {}}
+    except ValueError as exc:
+        sys.exit(f"t3-workers: {CONFIG} is not valid JSON: {exc}")
+    if not isinstance(data.get("workers", []), list):
+        sys.exit(f"t3-workers: {CONFIG} needs a workers list")
+    return data
+
+
+def local_state(cfg):
+    lim = cfg.get("local", {})
+    cpus = os.cpu_count() or 1
+    load1 = os.getloadavg()[0]
+    mem_gb = 0.0
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                mem_gb = int(line.split()[1]) / 1048576
+    except OSError:
+        pass
+    game = RUN / "modo-jogo"
+    reasons = []
+    if game.exists():
+        reasons.append("game mode: " + (game.read_text().strip() or "on"))
+    if load1 / cpus > lim.get("maxLoadPerCpu", 0.75):
+        reasons.append(f"load {load1:.1f} on {cpus} CPUs")
+    if mem_gb and mem_gb < lim.get("minMemGb", 6):
+        reasons.append(f"{mem_gb:.1f} GB RAM free")
+    return {"cpus": cpus, "load1": round(load1, 2), "memAvailableGb": round(mem_gb, 1),
+            "busy": bool(reasons), "reasons": reasons}
+
+
+def t3_links():
+    res = sh([T3, "environment", "list", "--json"])
+    links = load_json(res.stdout) if res.returncode == 0 else None
+    return {link.get("environmentId"): link for link in links} if isinstance(links, list) else None
+
+
+def now():
+    return float(os.environ.get("T3_WORKERS_NOW", time.time()))
+
+
+def boat_limits():
+    return load_json(sh([BOAT, "limits", "--json", "--no-update"]).stdout) or {}
+
+
+def paid_risk(limits):
+    return limits.get("nextStartDollars") != 0 or (limits.get("keepGoing") or {}).get("enabled") is not False
+
+
+class Pace:
+    """Today's share of the included machine time, in Boat credit seconds.
+
+    The time left is spread over the days left in the period, minus a reserve. Every start in
+    one run reserves its worst case from the same pool. Missing data, an ended period or any
+    chance of a charge leaves nothing to spend.
+    """
+
+    def __init__(self, limits, reserve=0.1, held=0):
+        self.info, self.headroom, self.period_left = None, 0, 0
+        left = limits.get("subscriptionRemainingSeconds")
+        end = limits.get("subscriptionCurrentPeriodEnd") or (limits.get("planIncluded") or {}).get("periodEnd")
+        try:
+            end_ts = datetime.fromisoformat(str(end).replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            return
+        usage = [limits.get(k) for k in ("last24hUsageSeconds", "liveUsageSeconds")]
+        if not all(isinstance(v, (int, float)) for v in [left, *usage]) or end_ts <= now():
+            return
+        self.period_left = end_ts - now()
+        days = self.period_left / 86400
+        spendable = max(left, 0) * (1 - reserve)
+        daily = spendable / max(days, 1)
+        # Boat reports time already used. Reservations hold the rest of each machine started here.
+        used = sum(usage)
+        self.headroom = 0 if paid_risk(limits) else int(max(0, min(daily - used, spendable) - held))
+        self.info = {"creditSecondsLeft": int(left), "daysLeft": round(days, 2), "dailyCreditSeconds": int(daily),
+                     "usedLast24h": int(used), "reserved": int(held), "headroom": self.headroom}
+
+    def take(self, rate, seconds):
+        """Reserve a start of this many seconds at this rate, if it fits today and in the period."""
+        if self.info is None or rate < 1 or seconds <= 0 or seconds > self.period_left:
+            return False
+        if rate * seconds > self.headroom:
+            return False
+        self.headroom -= rate * seconds
+        return True
+
+
+def reservations(update=None):
+    """Read, and optionally change, the starts whose remaining lifetime is still reserved."""
+    path = STATE / "reservations.json"
+    STATE.mkdir(parents=True, exist_ok=True)
+    with open(STATE / ".reservations.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        rows = load_json(path.read_text()) if path.exists() else []
+        rows = [r for r in rows or [] if r.get("until", 0) > now()]
+        if update:
+            rows = update(rows)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(rows, indent=2))
+            tmp.replace(path)
+        return rows
+
+
+def held_credit(skip=None):
+    return sum(r["rate"] * (r["until"] - now()) for r in reservations() if r["id"] != skip)
+
+
+def release(name):
+    """Drop a reservation for a start that was cancelled before anything started."""
+    reservations(lambda rows: [r for r in rows if r["id"] != name])
+
+
+def hold(name, rate, seconds):
+    reservations(lambda rows: [r for r in rows if r["id"] != name]
+                 + [{"id": name, "rate": rate, "until": now() + seconds}])
+
+
+def current_pace(cfg, limits=None):
+    return Pace(boat_limits() if limits is None else limits, cfg.get("reserve", 0.1), held_credit())
+
+
+def money_reasons(provider, limits, hours):
+    reasons = []
+    if not isinstance(hours, (int, float)) or hours < provider.get("minIncludedHours", 20):
+        reasons.append(f"included hours left: {hours}")
+    if paid_risk(limits):
+        reasons.append("a start could bill beyond the included plan")
+    return reasons
+
+
+def start_blockers(out, provider, pace, allow_starts):
+    why_not = []
+    if not allow_starts or not provider.get("autoStart"):
+        why_not.append("automatic starts are off")
+    if out["startCost"] is None:
+        why_not.append("sandbox lifetime unknown")
+    elif pace.headroom < out["startCost"]:
+        why_not.append(f"daily pace has {pace.headroom} credit s, a start needs {out['startCost']}")
+    elif out["ttlSeconds"] > pace.period_left:
+        why_not.append("the sandbox lifetime runs past the end of the plan")
+    return why_not
+
+
+def boat_state(provider, limits, pace, allow_starts, link_problems=()):
+    sandbox = provider.get("sandbox", "")
+    info = load_json(sh([BOAT, "info", sandbox, "--json", "--no-update"]).stdout) or {}
+    box = info.get("sandbox") or {}
+    out = {"state": box.get("state"), "health": box.get("health"), "type": box.get("type"),
+           "vcpu": box.get("vcpu"), "memoryGb": box.get("memoryGB"), "ttlSeconds": box.get("ttlSeconds"),
+           "multiplier": box.get("billingMultiplier") or 2, "stopsAt": box.get("archiveAfter"),
+           "includedHoursLeft": (limits.get("planIncluded") or {}).get("vmHoursRemaining"),
+           "walletDollars": (limits.get("wallet") or {}).get("balanceDollars"),
+           "nextStartDollars": limits.get("nextStartDollars"),
+           "paidExtraStarts": (limits.get("keepGoing") or {}).get("enabled"),
+           "budget": pace.info}
+    money = money_reasons(provider, limits, out["includedHoursLeft"])
+    down = [] if out["state"] in BOAT_RUNNING else [f"Boat sandbox is {out['state'] or 'unknown'}"]
+    # A stopped sandbox may start on its own only with pace left for its whole lifetime.
+    ttl = out["ttlSeconds"]
+    valid = isinstance(ttl, int) and ttl > 0 and out["multiplier"] >= 1
+    out["startCost"] = out["multiplier"] * ttl if valid else None
+    why_not = money + list(link_problems) + start_blockers(out, provider, pace, allow_starts)
+    out["startable"] = bool(down) and out["state"] == "stopped" and not why_not
+    out["startBlockers"] = why_not if down else []
+    # A sandbox that already runs costs the same busy or idle until it stops by itself, so the
+    # pace never blocks it. Only the plan checks do.
+    return out, money + down
+
+
+def ssh_opts(worker):
+    opts = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5"]
+    provider = worker.get("provider")
+    if worker.get("pinHostKey") or (isinstance(provider, dict) and provider.get("pinHostKey")):
+        # Pinned keys live in this tool's own file under a fixed alias. ~/.ssh/known_hosts stays untouched.
+        opts += ["-o", f"UserKnownHostsFile={STATE / 'known_hosts'}", "-o", "StrictHostKeyChecking=yes",
+                 "-o", f"HostKeyAlias=t3w-{worker['name']}"]
+    return opts
+
+
+def probe(worker):
+    host = worker["sshHost"]
+    res = sh([SSH, *ssh_opts(worker), host,
+              "nproc; cut -d' ' -f1 /proc/loadavg; awk '/MemAvailable/{print $2}' /proc/meminfo; "
+              "df -Pk \"$HOME\" | awk 'NR==2{print $4}'"], timeout=15)
+    parts = res.stdout.split()
+    if res.returncode != 0 or len(parts) < 4:
+        return None, f"ssh {host} failed: {(res.stderr or 'no answer').strip()[:160]}"
+    cpus, load1, mem_kb, disk_kb = int(parts[0]), float(parts[1]), int(parts[2]), int(parts[3])
+    cap = {"cpus": cpus, "load1": load1, "memAvailableGb": round(mem_kb / 1048576, 1),
+           "diskFreeGb": round(disk_kb / 1048576, 1)}
+    if load1 / max(cpus, 1) > 0.9:
+        return cap, f"worker load {load1} on {cpus} CPUs"
+    if mem_kb < 1048576 or disk_kb < 2 * 1048576:
+        return cap, f"worker has {cap['memAvailableGb']} GB RAM and {cap['diskFreeGb']} GB disk free"
+    return cap, None
+
+
+def boat_host_key(provider):
+    inside = load_json(sh([BOAT, "exec", provider["sandbox"], "--no-update", "--json", "--",
+                           "cat", "/etc/ssh/ssh_host_ed25519_key.pub"], timeout=90).stdout) or {}
+    return (inside.get("stdout") or "").split()[:2]
+
+
+def served_host_key(host, port):
+    served = [line.split() for line in sh([KEYSCAN, "-T", "5", "-p", port, "-t", "ed25519", host]).stdout.splitlines()
+              if line.strip() and not line.startswith("#")]
+    return served[0][1:3] if len(served) == 1 and len(served[0]) >= 3 else []
+
+
+def save_pinned_key(alias, key):
+    known = STATE / "known_hosts"
+    STATE.mkdir(parents=True, exist_ok=True)
+    lines = known.read_text().splitlines(keepends=True) if known.exists() else []
+    entry = f"{alias} {key[0]} {key[1]}\n"
+    if entry in lines:
+        return False
+    kept = [line for line in lines if line.split(" ", 1)[0] != alias]
+    tmp = known.with_suffix(".tmp")
+    tmp.write_text("".join(kept) + entry)
+    tmp.chmod(0o600)
+    tmp.replace(known)
+    return True
+
+
+def pin_host_key(worker):
+    """Trust a Boat worker's new SSH host key only when two separate channels agree on it.
+
+    Boat gives a resumed sandbox fresh host keys. The Boat API, which needs the account login,
+    reports the key from inside the sandbox. The tailnet serves a key too. Only a match replaces
+    the worker's entry in this tool's known_hosts file. A mismatch leaves SSH blocked.
+    """
+    provider = worker.get("provider") or {}
+    if provider.get("kind") != "boat" or not provider.get("pinHostKey"):
+        return None
+    opts = dict(line.split(" ", 1) for line in sh([SSH, "-G", worker["sshHost"]]).stdout.splitlines() if " " in line)
+    host, port = opts.get("hostname", worker["sshHost"]), opts.get("port", "22")
+    boat_key = boat_host_key(provider)
+    if len(boat_key) != 2 or boat_key != served_host_key(host, port):
+        return f"host key for {host} from the tailnet does not match the one Boat reports; SSH stays blocked"
+    if save_pinned_key(f"t3w-{worker['name']}", boat_key):
+        print(f"t3-workers: pinned the new host key for {worker['name']} after checking it with Boat", file=sys.stderr)
+    return None
+
+
+def expires_later(stamp):
+    try:
+        return datetime.fromisoformat(str(stamp).replace("Z", "+00:00")).timestamp() > now()
+    except ValueError:
+        return False
+
+
+def identity(worker):
+    return {"environmentId": worker.get("environmentId"), "sshHost": worker.get("sshHost"),
+            "sandbox": (worker.get("provider") or {}).get("sandbox")}
+
+
+def link_reasons(links, link):
+    if links is None:
+        return ["cannot read T3 links (t3 environment list)"]
+    if not link:
+        return ["not linked in T3"]
+    reasons = []
+    if link.get("status") != "reachable":
+        reasons.append(f"T3 link is {link.get('status')}")
+    if link.get("access") != "full-access":
+        reasons.append(f"T3 link access is {link.get('access')}")
+    if not expires_later(link.get("expiresAt")):
+        reasons.append(f"T3 link expires at {link.get('expiresAt')}")
+    return reasons
+
+
+def provider_reasons(w, row, limits, pace, cfg, reasons):
+    provider = w.get("provider") or {"kind": "always-on"}
+    row["provider"], row["pinHostKey"] = provider.get("kind"), bool(provider.get("pinHostKey"))
+    if provider.get("kind") == "always-on":
+        return []
+    if provider.get("kind") != "boat":
+        return [f"unknown provider kind {provider.get('kind')}"]
+    row["sandboxId"] = provider.get("sandbox")
+    # A stopped sandbox's link is unreachable by nature. Its access, expiry and host must still hold.
+    fixed = [r for r in reasons if not r.startswith("T3 link is ")]
+    row["boat"], more = boat_state(provider, limits, pace, cfg.get("allowStarts", True), fixed)
+    if row["boat"]["vcpu"]:
+        row["slots"] = min(row["slots"], max(1, row["boat"]["vcpu"] // 2))
+    return more
+
+
+def ssh_reasons(w, row, with_probe, pin):
+    if pin:
+        problem = pin_host_key(w)
+        if problem:
+            print(f"t3-workers: {problem}", file=sys.stderr)
+            return [problem]
+    if not with_probe or not w.get("sshHost"):
+        return []
+    row["capacity"], why = probe(w)
+    if row["capacity"]:
+        row["slots"] = min(row["slots"], max(1, row["capacity"]["cpus"] // 2))
+    if not why:
+        return []
+    if (w.get("provider") or {}).get("pinHostKey") and "host key" in why.lower():
+        why += f"; run t3-workers pin-host-key {w['name']}, or let queue run check it"
+    return [why]
+
+
+def workers_state(cfg, with_probe, pace=None, pin=False):
+    links = t3_links()
+    boats = any((w.get("provider") or {}).get("kind") == "boat" for w in cfg.get("workers", []))
+    limits = boat_limits() if boats else {}
+    pace = pace or current_pace(cfg, limits)
+    rows = []
+    for w in cfg.get("workers", []):
+        row = {"name": w.get("name"), "environmentId": w.get("environmentId"),
+               "sshHost": w.get("sshHost"), "slots": w.get("slots", 2)}
+        link = (links or {}).get(w.get("environmentId"))
+        row["link"] = link and {k: link.get(k) for k in ("status", "access", "expiresAt", "lastReachedAt")}
+        reasons = link_reasons(links, link) + ([] if w.get("sshHost") else ["no sshHost"])
+        reasons += provider_reasons(w, row, limits, pace, cfg, reasons)
+        if not reasons:
+            reasons = ssh_reasons(w, row, with_probe, pin)
+        row["eligible"], row["reasons"] = not reasons, reasons
+        rows.append(row)
+    return rows
+
+
+def decide(cfg, with_probe):
+    here = local_state(cfg)
+    rows = workers_state(cfg, with_probe) if here["busy"] else []
+    pick = next((r for r in rows if r["eligible"]), None)
+    decision = "local" if not here["busy"] else "remote" if pick else "queue"
+    return {"decision": decision, "local": here, "worker": pick, "workers": rows}
+
+
+def jobs_dir():
+    path = STATE / "queue"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def read_job(path):
+    return json.loads(path.read_text())
+
+
+def save_if_current(job):
+    """Write a job only if its record still has the same run id and generation."""
+    with open(jobs_dir() / ".mutate", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        path = jobs_dir() / f"{job['key']}.json"
+        try:
+            disk = read_job(path)
+        except (OSError, ValueError):
+            return False
+        if (disk.get("runId"), disk.get("generation")) != (job.get("runId"), job.get("generation")):
+            return False
+        write_job(job)
+        return True
+
+
+def write_job(job):
+    path = jobs_dir() / f"{job['key']}.json"
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(job, indent=2))
+    tmp.replace(path)
+
+
+def allowed_files(directory):
+    """Tracked and untracked files Git does not ignore, minus secret-looking names."""
+    res = subprocess.run(["git", "-C", directory, "ls-files", "-co", "--exclude-standard", "-z"],
+                         capture_output=True)
+    if res.returncode != 0:
+        sys.exit(f"t3-workers: {directory} must be a Git checkout: {res.stderr.decode().strip()}")
+    names = sorted({n for n in res.stdout.decode().split("\0") if n})
+    return [n for n in names if not any(fnmatch.fnmatch(part.lower(), pat.lower())
+                                        for part in Path(n).parts for pat in SECRET_NAMES)]
+
+
+def tree_digest(root):
+    """Hash the names, modes and contents of every file under root."""
+    digest = hashlib.sha256()
+    for path in sorted(p for p in Path(root).rglob("*") if p.is_file() or p.is_symlink()):
+        rel = path.relative_to(root).as_posix()
+        if path.is_symlink():
+            body = ("link:" + os.readlink(path)).encode()
+        else:
+            body = path.read_bytes()
+        digest.update(f"{rel}\0{path.lstat().st_mode & 0o111}\0".encode() + hashlib.sha256(body).digest())
+    return digest.hexdigest()[:16]
+
+
+def make_snapshot(directory, dest):
+    for name in allowed_files(directory):
+        src, out = Path(directory) / name, dest / name
+        if not (src.is_file() or src.is_symlink()):
+            continue  # A deleted file Git still lists.
+        out.parent.mkdir(parents=True, exist_ok=True)
+        if src.is_symlink():
+            out.symlink_to(os.readlink(src))
+        else:
+            shutil.copy2(src, out)
+    dest.mkdir(parents=True, exist_ok=True)
+    return tree_digest(dest)
+
+
+def queue_add(args):
+    directory = str(Path(args.dir).resolve())
+    cmd = args.cmd[1:] if args.cmd[:1] == ["--"] else args.cmd
+    if not cmd:
+        sys.exit("t3-workers: missing command after --")
+    command = cmd[0] if len(cmd) == 1 else shlex.join(cmd)
+    head = sh(["git", "-C", directory, "rev-parse", "HEAD"])
+    if head.returncode != 0:
+        sys.exit(f"t3-workers: {directory} needs a Git commit")
+    if args.key and not args.key.replace("-", "").replace("_", "").isalnum():
+        sys.exit("t3-workers: key may use letters, digits, - and _ only")
+    staging = STATE / "snapshots" / f".new-{os.getpid()}-{secrets.token_hex(4)}"
+    shutil.rmtree(staging, ignore_errors=True)
+    digest = make_snapshot(directory, staging / "src")
+    revision = f"{head.stdout.strip()}+{digest}"
+    key = args.key or hashlib.sha256(f"{directory}\0{command}\0{revision}".encode()).hexdigest()[:16]
+    path = jobs_dir() / f"{key}.json"
+    mutate = open(jobs_dir() / ".mutate", "w")
+    fcntl.flock(mutate, fcntl.LOCK_EX)
+    if path.exists():
+        shutil.rmtree(staging, ignore_errors=True)
+        print(json.dumps({"key": key, "state": read_job(path)["state"], "duplicate": True}))
+        return 0
+    # Each created job owns its snapshot path, so a removed and re-added key never swaps the
+    # files under a runner that still holds the old job.
+    run_id = secrets.token_hex(6)
+    snapshot = STATE / "snapshots" / run_id
+    staging.replace(snapshot)
+    write_job({"key": key, "dir": directory, "snapshot": str(snapshot / "src"), "command": command,
+               "revision": revision, "digest": digest, "ephemeral": bool(args.ephemeral),
+               "runId": run_id,
+               "state": "queued", "attempts": 0, "generation": 0, "createdAt": time.time()})
+    print(json.dumps({"key": key, "state": "queued", "revision": revision}))
+    return 0
+
+
+def queue_list(args):
+    jobs = sorted((read_job(p) for p in jobs_dir().glob("*.json")), key=lambda j: j["createdAt"])
+    if args.json:
+        print(json.dumps(jobs, indent=2))
+    for j in [] if args.json else jobs:
+        print(f"{j['key']}  {j['state']:<11} try {j['attempts']}  {j.get('worker') or '-':<8} {j['dir']} :: {j['command']}")
+    return 0
+
+
+def owner_alive(job):
+    run = job.get("runner") or {}
+    if run.get("host") != socket.gethostname():
+        return True  # Another machine owns it. Leave it alone.
+    try:
+        os.kill(run.get("pid", 0), 0)
+        return True
+    except (OSError, TypeError):
+        return False
+
+
+def wait_for_link(row):
+    deadline = time.time() + LINK_WAIT
+    while time.time() < deadline:
+        if ((t3_links() or {}).get(row["environmentId"]) or {}).get("status") == "reachable":
+            return True
+        time.sleep(min(5, max(0.0, deadline - time.time())))
+    print(f"t3-workers: {row['name']} started but its T3 link did not answer", file=sys.stderr)
+    return False
+
+
+def resume_one(row, pace):
+    boat = row["boat"]
+    if not pace.take(boat["multiplier"], boat["ttlSeconds"]):
+        return False
+    # Hold the whole lifetime now, so later runs see it before Boat counts it as used.
+    own = f"resume-{row['sandboxId']}"
+    hold(own, boat["multiplier"], boat["ttlSeconds"])
+    cfg = config()  # Reloaded right before the start, so turning starts off applies at once.
+    floor = next((w.get("provider", {}).get("minIncludedHours", 20) for w in cfg.get("workers", [])
+                  if w.get("name") == row["name"]), 20)
+    if not start_still_allowed(cfg, boat["multiplier"], boat["ttlSeconds"], own, floor):
+        release(own)
+        return False
+    print(f"t3-workers: starting {row['name']} inside the included plan", file=sys.stderr)
+    if sh([BOAT, "resume", row["sandboxId"], "--no-update", "--json"], timeout=600).returncode != 0:
+        print(f"t3-workers: {row['name']} did not start", file=sys.stderr)
+        return False
+    return wait_for_link(row)
+
+
+def try_autostart(rows, pace, only=None):
+    """Resume the first stopped Boat worker that the plan and the daily pace allow."""
+    for row in rows:
+        if not (row.get("boat") or {}).get("startable"):
+            continue
+        if only is not None and row["name"] not in only:
+            continue
+        if resume_one(row, pace):
+            return True
+    return False
+
+
+def remote_call(worker, script, out):
+    """Run a script on the worker. Return the tagged status words, or None when the link failed."""
+    nonce = secrets.token_hex(8)
+    proc = subprocess.Popen([SSH, *ssh_opts(worker), worker["sshHost"], "bash -c " + shlex.quote(script(nonce))],
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    status = None
+    for line in proc.stdout:
+        if line.startswith(f"T3W-{nonce} "):
+            status = line.split()[1:]
+        else:
+            (out or sys.stdout).write(line)
+    proc.wait()
+    return status
+
+
+def run_key(job):
+    # A fresh id per created job, so a removed and re-added key never replays an old result.
+    return f"{job.get('runId', job['key'])}-{job['generation']}"
+
+
+def run_remote(job, worker, out):
+    """Return ("result", code), ("busy", None), ("interrupted", None) or ("lost", None)."""
+    key = shlex.quote(run_key(job))
+    prep = remote_call(worker, lambda n: REMOTE_PREPARE.format(key=key, nonce=n), out)
+    if not prep:
+        return "lost", None
+    if prep[0] == "busy":
+        return "busy", None
+    if prep[0] == "free":
+        dest = f"{worker['sshHost']}:.t3-workers/work/{run_key(job)}/src/"
+        sync = subprocess.run([RSYNC, "-a", "-e", shlex.join([SSH, *ssh_opts(worker)]), job["snapshot"] + "/", dest],
+                              stdout=out, stderr=out)
+        if sync.returncode != 0:
+            return "lost", None
+    res = remote_call(worker, lambda n: REMOTE_RUN.format(key=key, nonce=n, cmd=shlex.quote(job["command"])), out)
+    if not res:
+        return "lost", None
+    if res[0] in ("busy", "interrupted"):
+        return res[0], None
+    return "result", int(res[1])
+
+
+def run_job(job, target, cfg, log):
+    kind, worker = target
+    out = open(log, "a") if log else None
+    try:
+        if kind == "remote":
+            return run_remote(job, worker, out)
+        if kind == "ephemeral":
+            eph = cfg.get("ephemeral") or {}
+            own = f"sandbox-{run_key(job)}"
+            if not start_still_allowed(cfg, *ephemeral_terms(eph), own):
+                release(own)
+                return "skipped", None
+            cmd = [BOAT_DEV, "run", "--backend", "boat", "--allow-direct-egress",
+                   "--type", eph.get("type", "large"), "--timeout", str(eph.get("timeoutSeconds", 3600)),
+                   "--dir", job["snapshot"], "--", job["command"]]
+            # The reservation stays until the sandbox lifetime ends, because a failed delete in
+            # boat-dev would leave the sandbox running.
+            return "result", subprocess.run(cmd, stdout=out, stderr=out).returncode
+        # A throwaway copy keeps the queued snapshot unchanged for a later retry.
+        work = STATE / "work" / run_key(job)
+        shutil.rmtree(work, ignore_errors=True)
+        shutil.copytree(job["snapshot"], work, symlinks=True)
+        try:
+            return "result", subprocess.run(["bash", "-lc", job["command"]], cwd=work,
+                                            stdout=out, stderr=out).returncode
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+    finally:
+        if out:
+            out.close()
+
+
+def runnable_jobs():
+    jobs = []
+    for path in sorted(jobs_dir().glob("*.json"), key=lambda p: read_job(p)["createdAt"]):
+        job = read_job(path)
+        if job["state"] == "running" and not owner_alive(job):
+            # The runner died. A worker job stays tied to the same worker and generation, whose
+            # lock and stored result settle it. A local or fresh-sandbox job left no such record,
+            # so a person decides.
+            if job.get("target") == "remote":
+                job["state"], job["pin"] = "queued", job.get("worker")
+            else:
+                job["state"] = "interrupted"
+            job.pop("runner", None)
+            write_job(job)
+        if job["state"] != "queued":
+            continue
+        if not Path(job["snapshot"]).is_dir() or tree_digest(job["snapshot"]) != job["digest"]:
+            job["state"], job["note"] = "stale", "the queued snapshot is missing or changed"
+            save_if_current(job)
+            continue
+        jobs.append(job)
+    return jobs
+
+
+def ephemeral_terms(eph):
+    """Return (rate, seconds) for a fresh sandbox, or (0, 0) when the config cannot be priced safely."""
+    eph = eph or {}
+    rate, seconds = eph.get("multiplier", 2), eph.get("timeoutSeconds", 3600)
+    floor = MIN_RATE.get(eph.get("type", "large"))
+    if floor is None or not isinstance(rate, (int, float)) or not isinstance(seconds, int) or seconds <= 0:
+        return 0, 0
+    return max(rate, floor), seconds
+
+
+def start_still_allowed(cfg, rate, seconds, own, min_hours=0):
+    """Recheck right before a machine starts, after its reservation is held.
+
+    Fresh limits and every other reservation must still leave room for this start today, the
+    switch must be on, nothing may bill, and the lifetime must end before the plan does.
+    """
+    if not config().get("allowStarts", True):
+        return False
+    limits = boat_limits()
+    fresh = Pace(limits, cfg.get("reserve", 0.1), held_credit(skip=own))
+    hours = (limits.get("planIncluded") or {}).get("vmHoursRemaining")
+    if not isinstance(hours, (int, float)) or hours < min_hours:
+        return False
+    return not paid_risk(limits) and fresh.take(rate, seconds)
+
+
+def take_worker(rows, free, match):
+    row = next((r for r in rows if match(r) and free.get(r["name"], 0) > 0), None)
+    if not row:
+        return None
+    free[row["name"]] -= 1
+    return ("remote", row)
+
+
+def take_sandbox(job, budget, pace):
+    rate, seconds = budget["terms"]
+    if budget["sandboxes"] <= 0 or not config().get("allowStarts", True) or not pace.take(rate, seconds):
+        return None
+    hold(f"sandbox-{run_key(job)}", rate, seconds)
+    budget["sandboxes"] -= 1
+    return ("ephemeral", None)
+
+
+def pick_target(job, rows, budget, pace):
+    if job.get("pin"):
+        return take_worker(rows, budget["free"], lambda r: r["name"] == job["pin"])
+    if budget["local"] > 0:
+        budget["local"] -= 1
+        return ("local", None)
+    target = take_worker(rows, budget["free"], lambda r: True)
+    if target or not job.get("ephemeral"):
+        return target
+    return take_sandbox(job, budget, pace)
+
+
+def plan_wave(pending, here, rows, cfg, pace, parallel):
+    eph = cfg.get("ephemeral")
+    budget = {
+        "free": {r["name"]: min(parallel, r["slots"]) for r in rows if r["eligible"]},
+        # One local job at a time by default keeps this PC responsive.
+        "local": 0 if here["busy"] else min(parallel, cfg.get("local", {}).get("slots", 1)),
+        "sandboxes": (eph or {}).get("maxSandboxes", 4) if eph and cfg.get("allowStarts", True) else 0,
+        "terms": ephemeral_terms(eph),
+    }
+    wave, rest = [], []
+    for job in pending:
+        target = pick_target(job, rows, budget, pace) if len(wave) < parallel else None
+        (wave.append((job, target)) if target else rest.append(job))
+    return wave, rest
+
+
+def same_worker(job, cfg):
+    """A pinned job may settle only on the machine that ran it. Anything else needs a person."""
+    if not job.get("pin"):
+        return True
+    worker = next((w for w in cfg.get("workers", []) if w.get("name") == job["pin"]), None)
+    if worker and identity(worker) == job.get("workerIdentity"):
+        return True
+    job["state"], job["note"] = "interrupted", f"worker {job['pin']} changed or left the config before it reported"
+    save_if_current(job)
+    return False
+
+
+def runner_lock():
+    lock = open(jobs_dir() / ".lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("t3-workers: another queue runner is active", file=sys.stderr)
+        return None
+    return lock
+
+
+def wave_pace(cfg):
+    uses_boat = cfg.get("ephemeral") or any((w.get("provider") or {}).get("kind") == "boat"
+                                            for w in cfg.get("workers", []))
+    return current_pace(cfg) if uses_boat else Pace({})
+
+
+def prepare_wave(cfg, pending, started):
+    """Read this wave's pace, local load and workers, bringing a worker back once if work waits."""
+    pace, here = wave_pace(cfg), local_state(cfg)
+    # Automatic runs always probe SSH and capacity before they send work.
+    rows = workers_state(cfg, True, pace, pin=True)
+    if started:
+        return pace, here, rows, started
+    ready = {r["name"] for r in rows if r["eligible"]}
+    homeless = here["busy"] and not ready and any(not j.get("pin") for j in pending)
+    waiting_pins = {j["pin"] for j in pending if j.get("pin") and j["pin"] not in ready}
+    if not homeless and not waiting_pins:
+        return pace, here, rows, started
+    # Unpinned work with nowhere to run may bring back any worker. Otherwise only the
+    # workers that pinned jobs wait for.
+    if try_autostart(rows, pace, None if homeless else waiting_pins):
+        rows = workers_state(cfg, True, pace, pin=True)
+    return pace, here, rows, True
+
+
+def claim_wave(wave, cfg):
+    claimed = []
+    for job, (kind, worker) in wave:
+        job.update(state="running", attempts=job["attempts"] + 1, startedAt=time.time(), target=kind,
+                   worker=worker["name"] if worker else kind,
+                   runner={"host": socket.gethostname(), "pid": os.getpid()})
+        if kind == "remote" and not job.get("pin"):
+            cfg_worker = next(w for w in cfg["workers"] if w.get("name") == worker["name"])
+            job["workerIdentity"] = identity(cfg_worker)
+        if save_if_current(job):  # Someone may have removed or replaced it meanwhile.
+            claimed.append((job, (kind, worker)))
+        elif kind == "ephemeral":
+            release(f"sandbox-{run_key(job)}")  # Nothing started for a job that is gone.
+    return claimed
+
+
+def run_wave(wave, cfg):
+    logs = STATE / "logs"
+    if len(wave) > 1:
+        logs.mkdir(parents=True, exist_ok=True)
+    log_for = (lambda job: logs / f"{job['key']}.log") if len(wave) > 1 else (lambda job: None)
+    with ThreadPoolExecutor(max_workers=len(wave)) as pool:
+        return list(pool.map(lambda jt: run_job(jt[0], jt[1], cfg, log_for(jt[0])), wave))
+
+
+def settle(job, status, code):
+    """Record one outcome. Return (finished, stop_this_run)."""
+    job.pop("runner", None)
+    job["endedAt"] = time.time()
+    finished, stop = 0, False
+    if status == "result":
+        job["state"], job["exitCode"], finished = ("done" if code == 0 else "failed"), code, 1
+        job.pop("pin", None)
+    elif status == "skipped":
+        # The switch, billing or plan end changed after planning. Nothing started.
+        job["state"], job["attempts"], stop = "queued", job["attempts"] - 1, True
+    elif status == "interrupted":
+        job["state"], job["note"] = "interrupted", "the worker stopped mid-run before it saved a result"
+        job.pop("pin", None)
+    elif status == "busy":
+        # Still running on the worker. Settle it there in a later run.
+        job["state"], job["attempts"], job["pin"], stop = "queued", job["attempts"] - 1, job["worker"], True
+    elif job["attempts"] >= MAX_ATTEMPTS:
+        job["state"], job["note"] = "interrupted", "the worker link kept failing"
+    else:
+        # The link failed. The same generation goes back to the same worker, never elsewhere.
+        job["state"], job["pin"], stop = "queued", job["worker"], True
+    save_if_current(job)
+    return finished, stop
+
+
+def run_one_wave(pending, started, parallel):
+    """Plan, claim, run and settle one wave. Return (rest, started, finished, stop)."""
+    cfg = config()  # Fresh each wave, so allowStarts=false or a spent pace applies at once.
+    pending = [j for j in pending if same_worker(j, cfg)]
+    if not pending:
+        return [], started, 0, True
+    pace, here, rows, started = prepare_wave(cfg, pending, started)
+    wave, rest = plan_wave(pending, here, rows, cfg, pace, parallel)
+    if not wave:
+        return rest, started, 0, True
+    wave = claim_wave(wave, cfg)
+    if not wave:
+        return rest, started, 0, False  # Drop the gone jobs and go on with the rest.
+    finished, stop = 0, False
+    for (job, _), (status, code) in zip(wave, run_wave(wave, cfg)):
+        done, halt = settle(job, status, code)
+        finished, stop = finished + done, stop or halt
+    return rest, started, finished, stop
+
+
+def queue_run(args):
+    lock = runner_lock()
+    if lock is None:
+        return EX_TEMPFAIL
+    pending, ran, started = runnable_jobs(), 0, False
+    while pending:
+        pending, started, finished, stop = run_one_wave(pending, started, args.parallel)
+        ran += finished
+        if stop:
+            break
+    waiting = sum(1 for p in jobs_dir().glob("*.json") if read_job(p)["state"] == "queued")
+    print(json.dumps({"ran": ran, "waiting": waiting}))
+    return EX_TEMPFAIL if waiting else 0
+
+
+def queue_retry(args):
+    path = jobs_dir() / f"{args.key}.json"
+    if not path.exists():
+        sys.exit(f"t3-workers: no job {args.key}")
+    job = read_job(path)
+    if job["state"] in ("running", "queued"):
+        sys.exit(f"t3-workers: {args.key} is {job['state']}")
+    # A new generation runs it again on purpose instead of replaying the stored result.
+    for field in ("runner", "pin", "note", "exitCode"):
+        job.pop(field, None)
+    job.update(state="queued", attempts=0, generation=job.get("generation", 0) + 1)
+    write_job(job)
+    print(json.dumps({"key": args.key, "state": "queued", "generation": job["generation"]}))
+    return 0
+
+
+def queue_remove(args):
+    path = jobs_dir() / f"{args.key}.json"
+    if not path.exists():
+        sys.exit(f"t3-workers: no job {args.key}")
+    mutate = open(jobs_dir() / ".mutate", "w")
+    fcntl.flock(mutate, fcntl.LOCK_EX)
+    job = read_job(path)
+    if job["state"] == "running":
+        sys.exit(f"t3-workers: {args.key} is running")
+    shutil.rmtree(Path(job["snapshot"]).parent, ignore_errors=True)
+    path.unlink()
+    print(json.dumps({"key": args.key, "removed": True}))
+    return 0
+
+
+def seconds_until(stamp):
+    try:
+        return datetime.fromisoformat(str(stamp).replace("Z", "+00:00")).timestamp() - now()
+    except ValueError:
+        return None
+
+
+def alert(message, key):
+    """Tell the owner and every agent that reads the log. Never fails the caller.
+
+    The log keeps every warning. The desktop sees each kind of warning at most once an hour.
+    T3_WORKERS_NOTIFY=0 turns desktop notices off, which the tests do.
+    """
+    print(f"t3-workers: {message}", file=sys.stderr)
+    STATE.mkdir(parents=True, exist_ok=True)
+    with open(STATE / "guard.log", "a") as log:
+        log.write(f"{datetime.now().isoformat(timespec='seconds')} {message}\n")
+    if os.environ.get("T3_WORKERS_NOTIFY", "1") == "0" or not shutil.which("notify-send"):
+        return
+    seen_path = STATE / "notified.json"
+    seen = load_json(seen_path.read_text()) if seen_path.exists() else {}
+    seen = seen if isinstance(seen, dict) else {}
+    if time.time() - seen.get(key, 0) < 3600:
+        return
+    seen[key] = time.time()
+    seen_path.write_text(json.dumps(seen))
+    sh(["notify-send", "-u", "critical", "T3 workers", message])
+
+
+def active_threads(worker):
+    """Count agent threads still working on the worker, from its own T3 CLI. None when unknown."""
+    projects = worker.get("projects") or []
+    if not projects:
+        return None
+    script = ('export PATH="$HOME/.t3/bin:$HOME/.local/bin:$PATH"; for p in ' + " ".join(map(shlex.quote, projects))
+              + '; do t3 thread list --project "$p" --json || echo null; done')
+    res = sh([SSH, *ssh_opts(worker), worker["sshHost"], "bash -c " + shlex.quote(script)], timeout=30)
+    if res.returncode != 0:
+        return None
+    lists = [load_json(line) for line in res.stdout.splitlines() if line.strip()]
+    if len(lists) != len(projects) or not all(isinstance(rows, list) for rows in lists):
+        return None  # Every project must answer, or the count means nothing.
+    return sum(1 for rows in lists for t in rows if isinstance(t, dict) and t.get("status") in ACTIVE_THREADS)
+
+
+def holds_worker(job, name):
+    """A running job, or one tied to the worker after a lost link, may still run there."""
+    if job.get("worker") != name:
+        return False
+    if job.get("state") == "running":
+        return True
+    return job.get("state") == "queued" and job.get("pin") == name
+
+
+def extend_worker(cfg, provider, box):
+    """Extend a running sandbox by its own lifetime if the plan and pace allow. True when Boat agreed."""
+    rate, ttl = box.get("billingMultiplier") or 2, box.get("ttlSeconds")
+    floor = provider.get("minIncludedHours", 20)
+    limits = boat_limits()
+    hours = (limits.get("planIncluded") or {}).get("vmHoursRemaining")
+    if not cfg.get("allowStarts", True) or not provider.get("autoStart"):
+        return False
+    if not isinstance(ttl, int) or ttl <= 0 or not isinstance(hours, (int, float)) or hours < floor:
+        return False
+    if not current_pace(cfg, limits).take(rate, ttl):
+        return False
+    # Each attempt gets its own hold, so a later refusal never drops an earlier unclear extend.
+    own = f"extend-{provider['sandbox']}-{secrets.token_hex(4)}"
+    hold(own, rate, ttl)
+    if not start_still_allowed(cfg, rate, ttl, own, floor):
+        release(own)  # Refused before anything was asked of Boat.
+        return False
+    # A failed or timed-out extend may still have happened, so its reservation stays.
+    return sh([BOAT, "extend", provider["sandbox"], "--ttl", str(ttl), "--no-update", "--json"]).returncode == 0
+
+
+def guard_worker(cfg, w, below, all_jobs):
+    provider, name = w["provider"], w["name"]
+    box = (load_json(sh([BOAT, "info", provider.get("sandbox", ""), "--json", "--no-update"]).stdout) or {}).get("sandbox") or {}
+    if not box.get("state"):
+        alert(f"cannot read the state of {name} from Boat; check it before relying on it", f"unread-{name}")
+        return
+    if box["state"] not in BOAT_RUNNING:
+        return
+    left = seconds_until(box.get("archiveAfter"))
+    if left is None:
+        alert(f"{name} runs but Boat reports no stop time; check it before relying on it", f"nostop-{name}")
+        return
+    if left > below:
+        return
+    threads = active_threads(w)
+    jobs = sum(1 for j in all_jobs if holds_worker(j, name))
+    if threads == 0 and jobs == 0:
+        return  # Idle: let it stop and save the plan.
+    if threads is None and jobs == 0:
+        alert(f"{name} stops in {int(left // 60)} min and its threads could not be read; "
+              f"bring its work back with t3-workers fetch {name} REMOTE_DIR, or run t3-workers start {name} after it stops",
+              f"threads-{name}")
+        return
+    if extend_worker(cfg, provider, box):
+        print(f"t3-workers: kept {name} on for {box['ttlSeconds'] // 60} more min; "
+              f"{threads or 0} threads and {jobs} jobs are active")
+        return
+    alert(f"{name} stops in {int(left // 60)} min with {threads or 0} active threads and {jobs} jobs, "
+          f"and the plan pace cannot keep it on; bring its work back now with t3-workers fetch {name} REMOTE_DIR "
+          "or a pushed branch", f"stopping-{name}")
+
+
+def guard(args):
+    """Keep a busy Boat worker alive inside the pace, and warn early when it will stop on work."""
+    cfg = config()
+    below = (cfg.get("guard") or {}).get("extendBelowSeconds", 900)
+    all_jobs = [read_job(p) for p in jobs_dir().glob("*.json")]
+    for w in cfg.get("workers", []):
+        if (w.get("provider") or {}).get("kind") == "boat":
+            guard_worker(cfg, w, below, all_jobs)
+    return 0
+
+
+# Runs on the worker. Commits the folder's current state, uncommitted and untracked files included,
+# through a throwaway index, so the worker's own index, branch and files stay as they were.
+REMOTE_SNAPSHOT = (
+    'set -e; cd {path}; head=$(git rev-parse --verify HEAD); idx=$(git rev-parse --git-path index); '
+    'tmp=$(mktemp); trap \'rm -f "$tmp"\' EXIT; [ -f "$idx" ] && cp "$idx" "$tmp"; '
+    'GIT_INDEX_FILE="$tmp" git add -A; tree=$(GIT_INDEX_FILE="$tmp" git write-tree); '
+    'c=$(git -c user.name=t3-workers -c user.email=t3-workers@localhost commit-tree "$tree" -p "$head" '
+    '-m "t3-workers snapshot of uncommitted work"); git update-ref refs/t3-workers/{ref} "$c"; '
+    'echo "T3W-{nonce} $c $head"'
+)
+
+
+def fetch_branch(worker_name, remote_dir):
+    """Name the local branch for a worker folder. A cleaned-up name gets a stable suffix."""
+    name = Path(remote_dir).name
+    folder = re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip(".-") or "root"
+    if folder != name:  # So two folders never share a branch.
+        folder += "-" + hashlib.sha256(remote_dir.encode()).hexdigest()[:6]
+    branch = f"boat/{worker_name}/{folder}"
+    if sh(["git", "check-ref-format", "--branch", branch]).returncode != 0:
+        sys.exit(f"t3-workers: cannot name a branch {branch!r}")
+    return branch
+
+
+def fetch(args):
+    """Bring a worker folder's work to this PC. The PC connects to the worker, never the other way."""
+    worker = next((w for w in config().get("workers", []) if w.get("name") == args.name), None)
+    if not worker or not worker.get("sshHost"):
+        sys.exit(f"t3-workers: no worker {args.name} with an sshHost")
+    into = str(Path(args.into).resolve())
+    if sh(["git", "-C", into, "rev-parse", "--git-dir"]).returncode != 0:
+        sys.exit(f"t3-workers: {into} is not a Git checkout")
+    branch = fetch_branch(args.name, args.remote_dir)
+    problem = pin_host_key(worker)
+    if problem:
+        sys.exit(f"t3-workers: {problem}")
+    nonce = secrets.token_hex(8)
+    ref = f"snapshot-{nonce}"  # One ref per attempt, so two fetches never swap results.
+    script = REMOTE_SNAPSHOT.format(path=shlex.quote(args.remote_dir), nonce=nonce, ref=ref)
+    res = sh([SSH, *ssh_opts(worker), worker["sshHost"], "bash -c " + shlex.quote(script)], timeout=120)
+    line = next((l.split() for l in res.stdout.splitlines() if l.startswith(f"T3W-{nonce} ")), None)
+    if res.returncode != 0 or not line:
+        sys.exit(f"t3-workers: snapshot on {args.name} failed: {(res.stderr or res.stdout).strip()[:300]}")
+    snapshot, head = line[1], line[2]
+    env = dict(os.environ, GIT_SSH_COMMAND=shlex.join([SSH, *ssh_opts(worker)]))
+    got = subprocess.run(["git", "-C", into, "fetch", "--no-tags", f"{worker['sshHost']}:{args.remote_dir}",
+                          f"+refs/t3-workers/{ref}:refs/heads/{branch}"], env=env, capture_output=True, text=True)
+    drop = f"cd {shlex.quote(args.remote_dir)} && git update-ref -d refs/t3-workers/{ref}"
+    if sh([SSH, *ssh_opts(worker), worker["sshHost"], "bash -c " + shlex.quote(drop)], timeout=30).returncode != 0:
+        print(f"t3-workers: could not remove refs/t3-workers/{ref} on {args.name}; it is harmless", file=sys.stderr)
+    if got.returncode != 0:
+        sys.exit(f"t3-workers: fetch from {args.name} failed: {got.stderr.strip()[:300]}")
+    if sh(["git", "-C", into, "rev-parse", f"refs/heads/{branch}"]).stdout.strip() != snapshot:
+        sys.exit(f"t3-workers: {branch} does not hold the snapshot {snapshot}")
+    print(json.dumps({"worker": args.name, "branch": branch, "snapshot": snapshot, "workerHead": head}))
+    return 0
+
+
+def start_worker(args):
+    """Bring one stopped Boat worker up on demand, inside the plan and the pace."""
+    cfg = config()
+    worker = next((w for w in cfg.get("workers", []) if w.get("name") == args.name), None)
+    if not worker:
+        sys.exit(f"t3-workers: no worker {args.name}")
+    pace = current_pace(cfg)
+    row = next(r for r in workers_state(cfg, False, pace) if r["name"] == args.name)
+    if row["eligible"]:
+        problem = pin_host_key(worker)  # Ready means SSH works too.
+        if problem:
+            sys.exit(f"t3-workers: {problem}")
+        print(json.dumps({"worker": args.name, "state": "ready"}))
+        return 0
+    if not (row.get("boat") or {}).get("startable") or not try_autostart([row], pace):
+        reasons = row["reasons"] + (row.get("boat") or {}).get("startBlockers", [])
+        sys.exit(f"t3-workers: {args.name} cannot start: " + "; ".join(reasons))
+    problem = pin_host_key(worker)
+    if problem:
+        sys.exit(f"t3-workers: {problem}")
+    print(json.dumps({"worker": args.name, "state": "started"}))
+    return 0
+
+
+def boat_line(b):
+    line = f" boat={b['state']} {b['vcpu']}vCPU/{b['memoryGb']}GB, {b['includedHoursLeft']} h included left"
+    if b.get("budget"):
+        g = b["budget"]
+        line += (f", pace {g['dailyCreditSeconds'] / 3600:.1f} credit h/day for {g['daysLeft']} days,"
+                 f" {g['usedLast24h'] / 3600:.1f} used in 24 h")
+    if b.get("startable"):
+        line += ", can start"
+    stops = seconds_until(b.get("stopsAt"))
+    if b["state"] in BOAT_RUNNING and stops is not None:
+        line += f", stops in {max(0, int(stops // 60))} min"
+    return line
+
+
+def worker_line(r):
+    extra = boat_line(r["boat"]) if r.get("boat") else ""
+    if r.get("capacity"):
+        c = r["capacity"]
+        extra += f" ssh: load {c['load1']} on {c['cpus']} CPUs, {c['memAvailableGb']} GB, {c['diskFreeGb']} GB disk"
+    mark = "ready" if r["eligible"] else "not ready: " + "; ".join(r["reasons"])
+    return f"{r['name']}: link={(r['link'] or {}).get('status', '-')}{extra} -> {mark}"
+
+
+def show_status(args):
+    cfg = config()
+    out = {"local": local_state(cfg), "workers": workers_state(cfg, args.probe)}
+    if args.json:
+        print(json.dumps(out, indent=2))
+        return 0
+    here = out["local"]
+    print(f"local: load {here['load1']} on {here['cpus']} CPUs, {here['memAvailableGb']} GB free"
+          + (f"; busy ({'; '.join(here['reasons'])})" if here["busy"] else "; free"))
+    if not out["workers"]:
+        print(f"no workers configured in {CONFIG}")
+    for r in out["workers"]:
+        print(worker_line(r))
+    return 0
+
+
+def pin_command(args):
+    worker = next((w for w in config().get("workers", []) if w.get("name") == args.name), None)
+    if not worker or not (worker.get("provider") or {}).get("pinHostKey"):
+        sys.exit(f"t3-workers: no Boat worker {args.name} with pinHostKey on")
+    problem = pin_host_key(worker)
+    if problem:
+        sys.exit(f"t3-workers: {problem}")
+    print(json.dumps({"worker": args.name, "hostKey": "pinned"}))
+    return 0
+
+
+def route_command(args):
+    print(json.dumps(decide(config(), args.probe), indent=2))
+    return 0
+
+
+def queue_command(args):
+    actions = {"add": queue_add, "list": queue_list, "run": queue_run, "retry": queue_retry, "remove": queue_remove}
+    return actions[args.action](args)
+
+
+def parser():
+    p = argparse.ArgumentParser(prog="t3-workers", description=__doc__.split("\n")[0])
+    sub = p.add_subparsers(dest="command", required=True)
+    s = sub.add_parser("status")
+    s.add_argument("--probe", action="store_true", help="also check SSH and capacity")
+    s.add_argument("--json", action="store_true")
+    r = sub.add_parser("route")
+    r.add_argument("--probe", action="store_true")
+    q = sub.add_parser("queue").add_subparsers(dest="action", required=True)
+    qa = q.add_parser("add")
+    qa.add_argument("--key")
+    qa.add_argument("--dir", default=".")
+    qa.add_argument("--ephemeral", action="store_true",
+                    help="may also run on a fresh Boat sandbox, which egresses from Boat. No secrets.")
+    qa.add_argument("cmd", nargs=argparse.REMAINDER)
+    ql = q.add_parser("list")
+    ql.add_argument("--json", action="store_true")
+    qr = q.add_parser("run", help="send queued jobs; always checks SSH and capacity first")
+    qr.add_argument("--parallel", type=int, default=1)
+    for name in ("retry", "remove"):
+        q.add_parser(name).add_argument("key")
+    sub.add_parser("pin-host-key", help="check a Boat worker's SSH host key with Boat and pin it").add_argument("name")
+    sub.add_parser("start", help="start a stopped Boat worker inside the plan pace").add_argument("name")
+    sub.add_parser("guard", help="keep a busy Boat worker on inside the pace, or warn before it stops")
+    fe = sub.add_parser("fetch", help="pull a worker folder's work, uncommitted files included, into a local branch")
+    fe.add_argument("name")
+    fe.add_argument("remote_dir")
+    fe.add_argument("--into", default=".")
+    return p
+
+
+def main(argv=None):
+    args = parser().parse_args(argv)
+    commands = {"status": show_status, "route": route_command, "queue": queue_command, "pin-host-key": pin_command,
+                "start": start_worker, "guard": guard, "fetch": fetch}
+    return commands[args.command](args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
