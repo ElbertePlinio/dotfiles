@@ -1,0 +1,4 @@
+interface:
+  display_name: "Catch-up"
+  short_description: "Retome a conversa em três frases, com evidências"
+  default_prompt: "Use $catch-up para me situar nesta conversa e indicar o próximo passo."
