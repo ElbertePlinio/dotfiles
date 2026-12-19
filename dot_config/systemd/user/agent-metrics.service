@@ -1,0 +1,11 @@
+[Unit]
+Description=Update private T3 delivery indicators
+ConditionPathExists=%h/.t3/userdata/statev2.sqlite
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/agent-metrics --save
+UMask=0077
+Nice=10
+NoNewPrivileges=yes
+TimeoutStartSec=60

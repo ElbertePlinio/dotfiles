@@ -1,0 +1,233 @@
+#!/usr/bin/env python3
+"""Read local T3 projections and report two complete seven-day windows."""
+import argparse
+import json
+import os
+import sqlite3
+import stat
+import sys
+import tempfile
+from collections import Counter, defaultdict
+from contextlib import closing, contextmanager
+from datetime import datetime, timedelta
+from functools import cache
+from pathlib import Path
+from statistics import median
+from zoneinfo import ZoneInfo
+
+ZONE = ZoneInfo("America/Sao_Paulo")
+FAMILIES = {"codex": "OpenAI", "claudeAgent": "Anthropic", "antigravity": "Google"}
+WEEK = timedelta(days=7)
+
+# Never select prompt text, answer values or whole payloads.
+ROOTS = """
+SELECT t.thread_id, w.workspace_root
+FROM orchestration_v2_projection_threads t JOIN projection_projects w USING (project_id)
+WHERE t.thread_id = json_extract(t.payload_json,'$.lineage.rootThreadId')
+"""
+RUNS = """
+SELECT thread_id, requested_at, ordinal, provider_instance_id
+FROM orchestration_v2_projection_runs
+WHERE thread_id IN (SELECT value FROM json_each(?))
+"""
+LINKS = """
+SELECT json_extract(t.payload_json,'$.lineage.rootThreadId'), t.created_at,
+       lower(p.value ->> '$.repository'), p.value ->> '$.number',
+       p.value ->> '$.linkedAt', p.value ->> '$.source',
+       p.value ->> '$.snapshot.mergedAt', lower(p.value ->> '$.snapshot.author.login'),
+       p.value ->> '$.snapshot.headBranch'
+FROM orchestration_v2_projection_threads t, json_each(t.payload_json,'$.pullRequests') p
+WHERE lower(p.value ->> '$.host') = 'github.com'
+  AND (t.thread_id = json_extract(t.payload_json,'$.lineage.rootThreadId')
+       OR json_extract(t.payload_json,'$.lineage.relationshipToParent') = 'subagent')
+"""
+ANSWERS = """
+SELECT DISTINCT q.runtime_request_id, q.thread_id, q.resolved_at, r.provider_instance_id
+FROM orchestration_v2_projection_runtime_requests q
+JOIN orchestration_v2_projection_nodes n ON n.node_id = q.node_id
+JOIN orchestration_v2_projection_runs r ON r.run_id = n.run_id AND r.thread_id = q.thread_id
+WHERE q.kind = 'user_input' AND q.status = 'resolved' AND q.resolved_at >= ? AND q.resolved_at < ?
+  AND json_type(q.payload_json,'$.answers') = 'object'
+  AND EXISTS (SELECT 1 FROM json_each(q.payload_json,'$.answers'))
+"""
+
+
+def instant(raw):
+    if not isinstance(raw, str):
+        return None
+    try:
+        stamp = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return stamp if stamp.tzinfo else None
+
+
+def lead_runs(db, home):
+    allowed = [(home / name).resolve() for name in ("Projects/Personal", "Projects/Pickforge", ".t3/scratch")]
+
+    @cache
+    def eligible(path):
+        if not path or not Path(path).is_absolute():
+            return False
+        workspace = Path(path).resolve()
+        return any(workspace.is_relative_to(base) for base in allowed)
+
+    roots = {key: [] for key, path in db.execute(ROOTS) if eligible(path)}
+    for key, raw, ordinal, provider in db.execute(RUNS, (json.dumps(list(roots)),)):
+        roots[key].append((instant(raw), ordinal, provider))
+    # An unknown run time makes attribution ambiguous for this root only.
+    for runs in roots.values():
+        if any(run[0] is None for run in runs):
+            runs.clear()
+        else:
+            runs.sort(key=lambda run: run[:2])
+    if not any(roots.values()):
+        raise ValueError("no supported runs")
+    return roots
+
+
+def original_links(db, end):
+    candidates = defaultdict(list)
+    by_root = defaultdict(set)
+    for root, created, repo, number, raw, source, merged, author, branch in db.execute(LINKS):
+        if not repo or not repo.startswith(("elberteplinio/", "pickforge/")) or not number:
+            continue
+        if not raw or source not in ("agent", "created"):
+            continue
+        link, opened = instant(raw), instant(created)
+        if not link or not opened or link < opened or link >= end:
+            continue
+        key = (repo, number)
+        by_root[root].add(key)
+        # Keep ineligible origins until after deduplication. A later link cannot claim them.
+        candidates[key].append((source != "created", link, root, merged, author, branch))
+    return candidates, by_root
+
+
+def delivery(links, by_root, leads):
+    # Creation identifies the owner even when a second thread linked the PR first.
+    _, linked, root, _, _, _ = min(links, key=lambda item: item[:3])
+    merges = {instant(m) for _, _, _, m, a, b in links
+              if m and a == "elberteplinio" and b and not b.startswith(("release/", "devloop-release"))}
+    if len(merges) != 1 or None in merges or root not in leads:
+        return None
+    merged = merges.pop()
+    runs = [run for run in leads[root] if run[0] <= linked]
+    if merged < linked or not runs or runs[-1][2] not in FAMILIES:
+        return None
+    start = None
+    if len(by_root[root]) == 1 and all(p in FAMILIES for _, _, p in runs):
+        start = runs[0][0]
+    return merged, FAMILIES[runs[-1][2]], linked, start
+
+
+def timing(seconds):
+    return {"median_seconds": median(seconds) if seconds else None, "n": len(seconds)}
+
+
+def period(start, deliveries, answers):
+    end = start + WEEK
+    rows = [item for item in deliveries if start <= item[0] < end]
+    counts = Counter(row[1] for row in rows)
+    return {
+        "from": start.date().isoformat(), "through": (end - timedelta(days=1)).date().isoformat(),
+        "accepted": {name: counts[name] for name in FAMILIES.values()},
+        "lead_to_merge": timing([(m - s).total_seconds() for m, _, _, s in rows if s]),
+        "link_to_merge": timing([(m - link).total_seconds() for m, _, link, _ in rows]),
+        "answered": sum(start <= stamp < end for stamp in answers),
+    }
+
+
+def collect(home, now):
+    end = now.astimezone(ZONE).replace(hour=0, minute=0, second=0, microsecond=0)
+    path = home / ".t3/userdata/statev2.sqlite"
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=3)) as db:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN")
+        leads = lead_runs(db, home)
+        links, roots = original_links(db, end)
+        # Pad both dates for offsets. period() applies the precise São Paulo cutoffs.
+        bounds = tuple((end + timedelta(days=n)).date().isoformat() for n in (-15, 2))
+        answers = [stamp for _, root, at, p in db.execute(ANSWERS, bounds)
+                   if root in leads and p in FAMILIES and (stamp := instant(at))]
+    rows = [delivery(group, roots, leads) for group in links.values()]
+    valid = [row for row in rows if row]
+    return {"as_of": end.date().isoformat(), "timezone": ZONE.key,
+            "current": period(end - WEEK, valid, answers),
+            "previous": period(end - WEEK * 2, valid, answers)}
+
+
+def duration(sample):
+    if not sample["n"]:
+        return "sem amostra"
+    minutes = round(sample["median_seconds"] / 60)
+    label = f"{minutes // 60}h {minutes % 60:02}min" if minutes >= 60 else f"{minutes} min"
+    return f"{label if minutes else '<1 min'} (n={sample['n']})"
+
+
+def summary(result):
+    current, prev = result["current"], result["previous"]
+    periods = [current, prev]
+    labels = [f"{s['from'][8:10]}/{s['from'][5:7]} a {s['through'][8:10]}/{s['through'][5:7]}" for s in periods]
+    rows = [["Indicador", *labels], [":---", "---:", "---:"],
+            ["PRs integrados", *(sum(s["accepted"].values()) for s in periods)]]
+    for name in FAMILIES.values():
+        rows.append([name, *(s["accepted"][name] for s in periods)])
+    rows.extend([["Início até integração", *(duration(s["lead_to_merge"]) for s in periods)],
+                 ["Vínculo até integração", *(duration(s["link_to_merge"]) for s in periods)],
+                 ["Pedidos respondidos", *(s["answered"] for s in periods)]])
+    table = "\n".join("| " + " | ".join(map(str, row)) + " |" for row in rows)
+    return (f"Indicadores do T3 até 00h de {result['as_of']} em São Paulo\n\n{table}\n\n"
+            "Cada PR conta uma vez na assinatura que liderava no vínculo.\n"
+            "Os tempos são medianas. O início é a primeira execução em conversas com um só PR.\n"
+            "Os pedidos incluem respostas nativas em trabalhos abertos. Permissões e mensagens livres ficam fora.\n")
+
+
+@contextmanager
+def staged(path, content):
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as f:
+        temp = Path(f.name)
+        try:
+            f.write(content)
+            f.close()
+            yield temp
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def save(home, result):
+    state = home / ".local/state/agent-metrics"
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = state.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o077 or info.st_uid != os.getuid():
+        raise ValueError("private directory required")
+    archive = state / (result["as_of"] + ".json")
+    latest = state / "latest.md"
+    with staged(archive, json.dumps(result, indent=2) + "\n") as data, staged(latest, summary(result)) as text:
+        data.replace(archive)
+        text.replace(latest)
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    mode = cli.add_mutually_exclusive_group()
+    mode.add_argument("--save", action="store_true", help="write the private daily snapshot quietly")
+    mode.add_argument("--json", action="store_true", help="print aggregate JSON")
+    args = cli.parse_args()
+    try:
+        result = collect(Path.home(), datetime.now(ZONE))
+    except (sqlite3.Error, OSError, ValueError) as error:
+        sys.exit(f"Falha ao ler os dados locais do T3 ({type(error).__name__}).")
+    if not args.save:
+        print(json.dumps(result, indent=2) if args.json else summary(result), end="\n" if args.json else "")
+        return
+    try:
+        save(Path.home(), result)
+    except ValueError:
+        sys.exit("A pasta de indicadores deve ser privada, sem link simbólico e do usuário atual.")
+    except OSError as error:
+        sys.exit(f"Falha ao salvar os indicadores. Confira espaço e permissões (erro {error.errno}).")
+
+
+if __name__ == "__main__":
+    main()
