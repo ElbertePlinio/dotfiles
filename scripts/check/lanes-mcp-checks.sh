@@ -1,10 +1,10 @@
 check_pickforge_lanes_deployment() {
   if python3 "$ROOT/scripts/test-codex-lanes-config.py" >"$TMP/codex-lanes-config.log" 2>&1; then
-    pass "Codex lanes registration preserves configuration and handles failures"
+    pass "Codex disables only the default Lanes registration"
   else
-    err "Codex lanes registration tests failed"
+    err "Codex Lanes retirement tests failed"
   fi
-  local skill settings_file
+  local skill
   local fake_home="$TMP/pickforge-lanes-home"
   local fake_bin="$TMP/pickforge-lanes-bin"
   local fake_log="$TMP/pickforge-lanes-claude.log"
@@ -218,8 +218,11 @@ EOF
         ;;
     esac
   done
+  check_claude_defaults
+}
 
-
+check_claude_defaults() {
+  local settings_file
   settings_file="$(mktemp "$TMP/claude-settings.XXXXXX")"
   chmod 0600 "$settings_file"
   if chezmoi "${SRC[@]}" cat "$HOME/.claude/settings.json" >"$settings_file" 2>/dev/null \
@@ -233,8 +236,10 @@ assert stat.S_IMODE(os.stat(sys.argv[1]).st_mode) == 0o600
 with open(sys.argv[1], encoding="utf-8") as source:
     settings = json.load(source)
 assert isinstance(settings, dict)
-assert settings["model"] == "fable[1m]"
+assert settings["model"] == "claude-opus-5-5"
 assert settings["effortLevel"] == "medium"
+assert settings["modelSettings"]["claude-sonnet-5-5"]["effortLevel"] == "medium"
+assert settings["modelSettings"]["claude-opus-5-5"]["effortLevel"] == "medium"
 assert settings["modelSettings"]["claude-fable-5-2"]["effortLevel"] == "medium"
 assert isinstance(settings.get("permissions"), dict)
 allow = settings["permissions"].get("allow")

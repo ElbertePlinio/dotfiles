@@ -36,7 +36,9 @@ if [[ "$MODE" == live ]]; then
   OMP_CONFIG_LIVE="${HOME}/.omp/agent/config.yml"
   OMP_MCP_LIVE="${HOME}/.omp/agent/mcp.json"
 
-  if mcp_ignored "$GROK_CONFIG_LIVE"; then
+  if ! active_harness grok && ! command -v grok >/dev/null; then
+    echo 'SKIP inactive Grok configuration'
+  elif mcp_ignored "$GROK_CONFIG_LIVE"; then
     pass "live config ignored locally: $GROK_CONFIG_LIVE"
   elif [[ ! -e "$GROK_CONFIG_LIVE" ]]; then
     err "live Grok config missing: $GROK_CONFIG_LIVE"
@@ -47,7 +49,9 @@ if [[ "$MODE" == live ]]; then
     err 'live Grok config default or effort is stale'
   fi
 
-  if [[ ! -e "$OMP_CONFIG_LIVE" ]]; then
+  if ! active_harness omp; then
+    echo 'SKIP inactive OMP profile'
+  elif [[ ! -e "$OMP_CONFIG_LIVE" ]]; then
     pass "live OMP config not yet applied: $OMP_CONFIG_LIVE"
   elif [[ -L "$OMP_CONFIG_LIVE" ]]; then
     err "live OMP config must be a managed regular file: $OMP_CONFIG_LIVE"
@@ -59,7 +63,9 @@ if [[ "$MODE" == live ]]; then
     err 'live OMP config differs from canonical source'
   fi
 
-  if mcp_ignored "$OMP_MCP_LIVE"; then
+  if ! active_harness omp; then
+    echo 'SKIP inactive OMP connectors'
+  elif mcp_ignored "$OMP_MCP_LIVE"; then
     pass "live config ignored locally: $OMP_MCP_LIVE"
   elif [[ ! -e "$OMP_MCP_LIVE" ]]; then
     pass "live OMP MCP config not yet applied: $OMP_MCP_LIVE"
@@ -83,7 +89,11 @@ if [[ "$MODE" == live ]]; then
     err "manifest missing for live portable checks: $MANIFEST"
   fi
 
-  check_live_pi_enabled_models
+  if active_harness pi; then
+    check_live_pi_enabled_models
+  else
+    echo 'SKIP inactive Pi model choices'
+  fi
   check_live_opencode_config
 
   echo

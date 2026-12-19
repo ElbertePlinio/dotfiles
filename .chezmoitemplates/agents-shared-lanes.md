@@ -1,3 +1,1 @@
-Use lanes_models or pickforge-lanes models for IDs, capabilities, effort and profiles. Treat the catalog's Budget pressure score as a practical API or subscription resource prior. It is neither a price nor a balance. Do not create a managed Pickforge Lanes task just to record a choice to execute directly.
-
-When delegating read-only planning or investigation, use model-backed assessment attempts. Read-only Pi and Claude Code lanes lack shell access. Run checks in the parent, a sandbox or a writable lane with no edits. Verify settled work. Record results and separate tool failures from model errors. Trust persistent task records over generated Markdown.
+{{- /* Retired. Kept empty for older adapters. */ -}}

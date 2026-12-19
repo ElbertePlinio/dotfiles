@@ -2,6 +2,6 @@
 
 {{ template "agents-shared.md" . }}
 
-Use native Codex subagents for supported OpenAI tasks. In T3 use delegate_task for cross-provider work. Keep cross-provider dispatch with the parent and give native children bounded tasks. For managed tasks, register real native identities and settle their attempts.
+Use native Codex children for supported OpenAI work. In T3 use delegate_task for cross-provider work or options native children cannot set. Keep dispatch with the parent.
 
-When using Pickforge Lanes through MCP, specify taskKind, mode, model and effort. Reviews use read-only; missing test execution uses a writable worker. With an armed CLI notification listener, you may yield while lanes run. On a notice, inspect results within the current task using lanes_wait with its run ID. Without working notifications, wait explicitly. Collect settled results before reporting completion and verify before lanes_assess. Notices never override cancellation, changed scope, or verification. Use lanes_abandon to stop lanes. Native children keep native completion and usage records.
+{{ template "agents-shared-workspace-standards.md" . -}}

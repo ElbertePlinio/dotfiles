@@ -113,7 +113,7 @@ check_live_portable_links "$DEST"
 
 grep -Fxq 'existing local instructions' "$DEST/.gemini/GEMINI.md" || err 'Gemini lost local instructions'
 for adapter in "$DEST/.gemini/GEMINI.md" "$DEST/.config/opencode/AGENTS.md" "$DEST/.copilot/copilot-instructions.md"; do
-  [[ "$(grep -Fc 'Prefer GPT-6.3 Astra as coordinator' "$adapter")" == 1 ]] || err "routing missing or repeated: $adapter"
+  [[ "$(grep -Fc 'use agent-route JOB --project ROOT' "$adapter")" == 1 ]] || err "routing missing or repeated: $adapter"
 done
 check_primary_global_live_regressions
 

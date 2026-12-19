@@ -48,14 +48,6 @@ check_absent_hook_tools() {
       err "$template keeps hooks for absent tools or renders invalid JSON"
     fi
   done
-  for template in dot_codex/hooks.json.tmpl; do
-    if chezmoi "${SRC[@]}" execute-template "${AGENT_TOOLS_OFF[@]}" --file "$ROOT/$template" >"$rendered" \
-      && grep -Fq 'pickforge-lanes hook' "$rendered"; then
-      pass "$template keeps lanes hooks without optional tools"
-    else
-      err "$template lost lanes hooks without optional tools"
-    fi
-  done
 }
 
 check_memory_hook_template() {
@@ -91,7 +83,7 @@ check_agent_hook_policy() {
   fi
   if chezmoi "${SRC[@]}" execute-template "${AGENT_TOOLS_ON[@]}" --file "$ROOT/dot_codex/hooks.json.tmpl" >"$codex"; then
     check_hook_document_policy 'Codex hooks' "$codex" \
-      'pickforge-lanes hook codex' '--event stop --agent codex' 'herdr-agent-state.sh'
+      '--event pre-tool-use --agent codex' '--event stop --agent codex' 'herdr-agent-state.sh'
   else
     err 'Codex hooks render failed'
   fi
@@ -276,7 +268,6 @@ check_hook_policy_detection() {
 check_managed_workflow_mode() {
   local managed="$ROOT/dot_config/pickforge-lanes/workflow.json"
   local claude_settings="$TMP/workflow-claude-settings.json"
-  local codex_hooks="$TMP/workflow-codex-hooks.json"
 
   need "$managed"
   if [[ -f "$managed" ]] && jq -e '.mode == "enforce"' "$managed" >/dev/null 2>&1; then
@@ -293,18 +284,6 @@ check_managed_workflow_mode() {
   else
     err 'Claude settings still register a Lanes hook'
   fi
-
-  if chezmoi "${SRC[@]}" execute-template --file "$ROOT/dot_codex/hooks.json.tmpl" \
-      >"$codex_hooks" \
-    && jq -e '
-      any(.hooks.PreToolUse[];
-        (.matcher | contains("apply_patch"))
-        and (.hooks | any(.type == "command" and .command == "pickforge-lanes hook codex")))
-    ' "$codex_hooks" >/dev/null; then
-    pass 'Codex hooks register the workflow mutation gate on PreToolUse'
-  else
-    err 'Codex hooks do not register the workflow mutation gate on PreToolUse'
-  fi
 }
 
 check_live_agent_hook_policy() {
@@ -314,6 +293,8 @@ check_live_agent_hook_policy() {
     [[ -f "$live" ]] || continue
     if ! commands="$(hook_commands "$live" 2>/dev/null)"; then
       err "live hooks are not valid JSON: $live"
+    elif grep -Fq 'pickforge-lanes' <<<"$commands"; then
+      err "live hooks still run Lanes automatically: $live"
     elif grep -Eq "$AGENT_HOOK_FORBIDDEN_PATTERN" <<<"$commands"; then
       err "live hooks still run complexity or delegation automatically: $live"
     else
@@ -333,7 +314,13 @@ check_live_agent_hook_policy() {
     check_opencode_hook_policy "$config" 'live OpenCode config'
   fi
 
-  if grok inspect --json 2>/dev/null | jq -e --arg pattern "$AGENT_HOOK_FORBIDDEN_PATTERN" '
+  check_live_grok_hooks
+}
+
+check_live_grok_hooks() {
+  if ! command -v grok >/dev/null && ! active_harness grok; then
+    echo 'SKIP optional Grok runtime unavailable'
+  elif grok inspect --json 2>/dev/null | jq -e --arg pattern "$AGENT_HOOK_FORBIDDEN_PATTERN" '
     [.hooks[] | select((.target // "") + " " + (.command // "") | test($pattern))] | length == 0
   ' >/dev/null; then
     pass 'Grok loads no complexity or delegation hook'

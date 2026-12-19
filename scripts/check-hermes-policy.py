@@ -22,7 +22,7 @@ for part in ("prefix", "suffix"):
     assert policy.count(text) == 1
 for forbidden in ("lanes_models", "pickforge-lanes models", "named profiles", "assessment attempts", "Task records survive", "Pi lanes", "SOUL.md"):
     assert forbidden not in policy, forbidden
-for required in ("Never expose, commit, or send secrets", "publishing stay drafts", "explicitly request takes precedence", "Execute small tasks directly", "native Hermes orchestration"):
+for required in ("Never expose, commit, or send secrets", "publishing stay drafts", "explicitly request takes precedence for that role", "Execute small tasks directly", "native Hermes orchestration"):
     assert required in policy, required
 # Optional integration test against the installed runtime's real config resolver.
 if len(sys.argv) > 1:

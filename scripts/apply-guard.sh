@@ -82,7 +82,8 @@ load_kept() {
 {{- end }}')"
 }
 
-status="$(cz status --exclude=scripts --path-style=absolute)"
+# Full apply provides no arguments. The scoped CLI passes the exact file list.
+status="$(cz status --exclude=scripts --path-style=absolute -- "$@")"
 managed_dirs=""
 edited=()
 unowned=()

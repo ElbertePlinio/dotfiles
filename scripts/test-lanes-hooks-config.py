@@ -1,76 +1,46 @@
 #!/usr/bin/env python3
-"""Check the managed hooks needed for notification delivery and Stop rearming."""
+"""Retiring Lanes must keep memory and terminal state hooks independent."""
 import json
 from pathlib import Path
-import re
 import subprocess
 import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCES = {
-    "codex": "dot_codex/hooks.json.tmpl",
-}
-CLAUDE_SETTINGS = "dot_claude/settings.json.tmpl"
 
 
-def render(source):
+def render(source, memory="", herdr=""):
+    tools = {"agentTools": {"aiMemory": memory, "herdr": herdr}}
     rendered = subprocess.run(
-        ["chezmoi", "--source", str(ROOT), "execute-template", "--file", str(ROOT / source)],
+        ["chezmoi", "--source", str(ROOT), "execute-template",
+         "--override-data", json.dumps(tools), "--file", str(ROOT / source)],
         check=True, capture_output=True, text=True,
     ).stdout
     return json.loads(rendered)
 
 
-def lane_hooks(harness, event, listen=False):
-    document = render(SOURCES[harness])
-    command = f"pickforge-lanes hook {harness}" + (" --listen" if listen else "")
-    return [
-        (group, hook)
-        for group in document["hooks"][event]
-        for hook in group["hooks"]
-        if hook.get("command") == command
-    ]
-
-
 class LaneHookConfigurationTests(unittest.TestCase):
-    def test_claude_code_registers_no_lane_hooks(self):
-        # Claude Code runs OpenAI models through its codex skill, not Lanes.
-        self.assertNotIn("pickforge-lanes", json.dumps(render(CLAUDE_SETTINGS)))
+    def test_codex_only_registers_available_integrations(self):
+        for memory in ("", "/bin/ai-memory"):
+            for herdr in ("", "/bin/herdr"):
+                with self.subTest(memory=memory, herdr=herdr):
+                    self.check_hooks(memory, herdr)
 
-    def test_lifecycle_tracking_is_synchronous_and_includes_shutdown(self):
-        for harness in SOURCES:
-            for event in ("SessionStart", "PostToolUse", "Stop", "SessionEnd"):
-                with self.subTest(harness=harness, event=event):
-                    entries = lane_hooks(harness, event)
-                    self.assertEqual(len(entries), 1)
-                    group, hook = entries[0]
-                    self.assertFalse(hook.get("async"))
-                    self.assertFalse(hook.get("asyncRewake"))
-                    self.assertFalse(group.get("matcher"))
-                    if event == "Stop":
-                        self.assertGreaterEqual(hook["timeout"], 3)
-
-    def test_listeners_use_the_harness_wake_mechanism_and_rearm_at_stop(self):
-        for harness in SOURCES:
-            flag = "async"
-            for event in ("PostToolUse", "Stop"):
-                with self.subTest(harness=harness, event=event):
-                    entries = lane_hooks(harness, event, listen=True)
-                    self.assertEqual(len(entries), 1)
-                    group, hook = entries[0]
-                    self.assertIs(hook[flag], True)
-                    self.assertGreater(hook["timeout"], 14400)
-                    if event == "Stop":
-                        self.assertFalse(group.get("matcher"))
-                    else:
-                        self.assert_result_matcher(group["matcher"])
-
-    def assert_result_matcher(self, matcher):
-        # Codex code mode emits the same canonical inner MCP name as direct calls.
-        for server in ("pickforge-lanes", "pickforge_lanes"):
-            for tool in ("spawn", "continue", "wait", "status", "abandon"):
-                self.assertIsNotNone(re.search(matcher, f"mcp__{server}__lanes_{tool}"))
+    def check_hooks(self, memory, herdr):
+        events = {
+            "PreToolUse": "pre-tool-use", "PostToolUse": "post-tool-use",
+            "SessionStart": "session-start", "Stop": "stop",
+            "UserPromptSubmit": "user-prompt-submit",
+            "PreCompact": "pre-compact", "SessionEnd": "session-end",
+        }
+        hooks = render("dot_codex/hooks.json.tmpl", memory, herdr)["hooks"]
+        self.assertNotIn("pickforge-lanes", json.dumps(hooks))
+        for event, name in events.items():
+            commands = [hook["command"] for group in hooks[event] for hook in group["hooks"]]
+            self.assertEqual(sum(f"--event {name} --agent codex" in cmd for cmd in commands),
+                             int(bool(memory)))
+            self.assertEqual(sum("herdr-agent-state.sh" in cmd for cmd in commands),
+                             int(bool(herdr) and event == "SessionStart"))
 
 
 if __name__ == "__main__":

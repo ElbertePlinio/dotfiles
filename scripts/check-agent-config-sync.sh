@@ -16,7 +16,15 @@ if [[ "$MODE" == default ]]; then
   export AGENT_CONFIG_SYNC_SOURCE_CHECK=1
   required+=(git bun rg zsh)
 else
-  required+=(grok)
+  command -v jq >/dev/null || { echo "agent-config-sync: live checks require jq on PATH" >&2; exit 1; }
+  profile="$HOME/.config/agent-config-sync/doctor.json"
+  [[ -e "$profile" ]] || profile="$ROOT/dot_config/agent-config-sync/doctor.json"
+  jq -e '.version == 1 and (.harnesses | type == "array" and all(.[]; type == "string"))' "$profile" >/dev/null || {
+    echo 'agent-config-sync: invalid harness profile' >&2
+    exit 1
+  }
+  active_harness() { jq -e --arg client "$1" '.harnesses | index($client) != null' "$profile" >/dev/null; }
+  if active_harness grok; then required+=(grok); fi
 fi
 for tool in "${required[@]}"; do
   if ! command -v "$tool" >/dev/null 2>&1; then

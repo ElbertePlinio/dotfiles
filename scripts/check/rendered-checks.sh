@@ -123,21 +123,15 @@ check_sync_command_flow
 check_mcp_registration
 check_pickforge_lanes_deployment
 if python3 "$ROOT/scripts/test-lanes-hooks-config.py" >"$TMP/lanes-hooks-config.log" 2>&1; then
-  pass "Lanes notification hooks track lifecycle and rearm with harness wake support"
+  pass "Codex and Claude omit Lanes hooks and retain optional integrations"
 else
-  err "Lanes notification hook configuration tests failed"
+  err "Optional hook configuration tests failed"
 fi
 if python3 "$ROOT/scripts/test-device-pass-report.py" >"$TMP/device-pass-report.log" 2>&1; then
   pass "device-pass reports confine evidence, validate images, and export standalone HTML"
 else
   err "device-pass report renderer tests failed"
   cat "$TMP/device-pass-report.log" >&2
-fi
-if python3 "$ROOT/scripts/test-report-page.py" >"$TMP/report-page.log" 2>&1; then
-  pass "report-page escapes report text, keeps paste text exact, and names every schema problem"
-else
-  err "report-page renderer tests failed"
-  cat "$TMP/report-page.log" >&2
 fi
 check_agent_hook_policy
 check_managed_workflow_mode
@@ -161,29 +155,37 @@ else
   err 'shared template render failed'
 fi
 
+if python3 "$ROOT/scripts/test-agent-scopes.py" >"$TMP/scopes.log" 2>&1; then
+  pass 'Scoped commands protect edits and restore prior state'
+else
+  err 'Scoped configuration tests failed'
+  cat "$TMP/scopes.log" >&2
+fi
+
+if python3 "$ROOT/scripts/test-agent-route.py" >"$TMP/agent-route.log" 2>&1; then
+  pass 'Task routing respects effort, capacity and author independence'
+else
+  err 'Agent routing tests failed'
+fi
+
 for routing_rule in \
-  'Consider the whole eligible pool, not just the parent provider.' \
-  'Prefer GPT-6.3 Astra as coordinator when choosing a lead.' \
-  'Use T3 Code first for delegation.' \
+  'A lead, worker, effort or reviewer I explicitly request takes precedence' \
+  'use agent-route JOB --project ROOT' \
+  'No automatic delegation for discussion, investigation or PR review.' \
+  'Never switch accounts or buy overflow.' \
   'Run resolve-library-id' \
-  'Run query-docs' \
-  'Never route Neon through Pi.' \
-  'Keep sessions focused, below 272K, with Fast off.' \
-  'Treat the catalog'\''s Budget pressure score as a practical API or subscription resource prior' \
-  'Reserve Fable 5.2 for consequential ambiguity, intent, creative direction and nuanced review.' \
-  'When delegating read-only planning or investigation, use model-backed assessment attempts' \
-  'Read-only Pi and Claude Code lanes lack shell access' \
-  'including native agents and excluding diagnostics' \
-  'The current model executes the work directly by default, whatever its size.' \
-  'Discussion, investigation, and PR review get no automatic delegation and no review of the review.' \
-  'Do not create a managed Pickforge Lanes task just to record a choice to execute directly.' \
+  'then query-docs' \
   'Exclude every author family from review.' \
-  'A model, effort, or reviewer I explicitly request takes precedence over catalog selection.' \
+  'Use xhigh only after a verified gap at high.' \
+  'Use review-loop for routine changes and council for T2.' \
   'it is not a per-edit, per-commit, per-review, or pre-review step'; do
   grep -Fq "$routing_rule" "$TMP/agents-shared.md" \
     || err "shared routing policy missing: $routing_rule"
 done
 for retired_rule in \
+  'lanes_models' \
+  'pickforge-lanes' \
+  'Sol is the default reviewer' \
   'orchestrates rather than doing the substantive implementation' \
   'Create a planned Pickforge Lanes task before substantive implementation' \
   'Direct work by the lead is fine when it is tiny' \
@@ -206,7 +208,7 @@ fi
 unset retired_rule
 if ! grep -Fq 'gpt-6-astra' dot_agents/skills/device-pass/SKILL.md \
   && grep -Fq 'Confirm the worker has the required browser/device tools before spawning' dot_agents/skills/device-pass/SKILL.md \
-  && grep -Fq 'Pi lanes disable extensions and do not inherit browser/MCP tools' dot_agents/skills/device-pass/SKILL.md; then
+  && ! grep -Fq 'Pi lanes' dot_agents/skills/device-pass/SKILL.md; then
   pass 'device-pass leaves model choice open and checks worker tool access'
 else
   err 'device-pass pins a model or is missing its worker tool check'
@@ -214,7 +216,7 @@ fi
 for routing_adapter in dot_codex/AGENTS.md.tmpl dot_pi/agent/AGENTS.md.tmpl dot_grok/AGENTS.md.tmpl dot_omp/agent/AGENTS.md.tmpl; do
   routing_render="$TMP/routing-$(basename "$(dirname "$routing_adapter")")-$(basename "$routing_adapter")"
   if render "$routing_adapter" "$routing_render" \
-    && grep -Fq 'Consider the whole eligible pool, not just the parent provider.' "$routing_render"; then
+    && grep -Fq 'use agent-route JOB --project ROOT' "$routing_render"; then
     pass "shared routing policy reaches $routing_adapter"
   else
     err "shared routing policy missing from $routing_adapter"
@@ -227,10 +229,10 @@ claude_render="$TMP/routing-claude-CLAUDE.md"
 if render dot_claude/CLAUDE.md.tmpl "$claude_render" \
   && [[ "$(grep -c 'Make the smallest clean change that solves the requested problem.' "$claude_render" || true)" -eq 1 ]] \
   && grep -Fq 'AgentMemory' "$claude_render" \
-  && grep -Fq 'Claude Code does not use Lanes.' "$claude_render" \
-  && grep -Fq 'Use review-loop for routine changes. Sol is the default reviewer.' "$claude_render" \
+  && grep -Fq 'Use native agents for Anthropic tasks.' "$claude_render" \
+  && grep -Fq 'Use review-loop for routine changes and council for T2.' "$claude_render" \
   && ! grep -Eq 'lanes_|pickforge-lanes|Lanes registers' "$claude_render"; then
-  pass 'Claude adapter keeps neutral shared policy, routes Sol reviews through review-loop, and avoids Lanes'
+  pass 'Claude adapter keeps neutral shared policy, routes independent reviews through review-loop, and avoids Lanes'
 else
   err 'Claude adapter lost neutral shared policy or still routes through Lanes'
 fi

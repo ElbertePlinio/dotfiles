@@ -1,5 +1,6 @@
 ---
 name: sol-loop
+disable-model-invocation: true
 description: Use when the user asks for "sol-loop" or "sol loop", the original name of review-loop.
 ---
 
