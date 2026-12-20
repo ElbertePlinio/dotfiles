@@ -128,12 +128,12 @@ class Routing(unittest.TestCase):
         pr = dict(number=17, user={"login": "ElbertePlinio"}, base={"ref": "main"},
                   head={"sha": "b" * 40, "repo": {"id": 1}})
 
-        def cold_start(info, pull):
+        def cold_start(info, pull, receipt):
             worker.return_value = "new"
             return self.sha
 
         with patch.dict(module, fingerprint=worker, verify=Mock(side_effect=cold_start)):
-            record["results"]["main"] = dict(sha=self.sha, allowed=True, state="success", reported=True, runner="old")
+            record["results"]["main"] = dict(sha=self.sha, base=self.sha, allowed=True, state="success", reported=True, runner="old")
             record["results"]["17"] = ci["attempt"](record, pr, False)
             self.assertEqual(record["results"]["main"]["runner"], "old")
             record["results"]["main"] = ci["attempt"](record, None, False)
@@ -162,9 +162,16 @@ class Routing(unittest.TestCase):
                 ci["can_switch"](self.job)
             with patch.dict(files[1], sha="f"*40), self.assertRaises(ValueError):
                 ci["can_switch"](self.job)
-            ci["save"](self.path, dict(self.job, mode="local", results={}))
-            with self.assertRaisesRegex(ValueError, "partial CI"):
+            self.job["state"] = "disabled_manually"
+            main = dict(state="success", tree=self.sha, sha=self.sha, runner="worker")
+            ci["save"](self.path, dict(self.job, mode="local", results=dict(main=main)))
+            self.assertEqual(ci["gate"](self.job["repo"], self.sha), "github")
+            with self.assertRaisesRegex(ValueError, "no complete local gate"):
                 ci["green"](self.job["repo"], self.sha)
+            main["state"] = "failure"
+            ci["save"](self.path, dict(self.job, mode="local", results=dict(main=main)))
+            with self.assertRaisesRegex(ValueError, "untested revision"):
+                ci["gate"](self.job["repo"], self.sha)
 
     def test_required_checks_cannot_be_added_to_review_only_rules(self):
         self.job.update(blob=ci["COVERAGE"])
@@ -191,7 +198,7 @@ class Routing(unittest.TestCase):
         post = Mock()
         api = Mock(side_effect=[dict(total_count=len(files), workflows=workflows), files]*2)
         with patch.dict(module, api=api, call=post):
-            with self.assertRaises(FileNotFoundError):
+            with self.assertRaisesRegex(ValueError, "sibling not managed"):
                 ci["check_workflows"](self.job, "repos/test")
             sibling = dict(self.job, mode="local", workflow_id=8, workflow="ui-tokens.yml", blob=ci["UI_TOKENS"])
             ci["save"](self.path, sibling)
@@ -214,3 +221,51 @@ class Routing(unittest.TestCase):
         with patch("subprocess.run", return_value=Mock(returncode=0)), self.assertRaisesRegex(ValueError, "missing"):
             ci["collect_coverage"](["ssh"], None, self.sha)
         self.assertEqual(report.stat().st_size, 32)
+
+    def test_coverage_uses_live_develop_base_without_changing_main(self):
+        record = dict(self.job, blob=ci["COVERAGE"], mode="local", results={})
+        pr = dict(number=2, user={"login": "ElbertePlinio"}, base={"ref": "develop"},
+                  head={"sha": "b"*40, "repo": {"id": 1}})
+        verify = Mock(return_value="c"*40)
+        api = Mock(side_effect=[{"object": {"sha": value*40}} for value in "dde"])
+        with patch.dict(module, api=api, report=Mock(), verify=verify):
+            for _ in range(3):
+                record["results"]["2"] = ci["attempt"](record, pr, False)
+            self.assertEqual([item.args[0]["sha"] for item in verify.call_args_list], ["d"*40, "e"*40])
+            self.assertEqual(record["sha"], self.sha)
+            self.assertFalse(ci["eligible"](self.job, pr))
+
+    def test_failed_coverage_receipt_and_interrupted_transfer(self):
+        info = dict(self.job, mode="local", results={}, blob=ci["COVERAGE"])
+        rev = "f"*40
+
+        def verify(record, pr, receipt):
+            receipt["tree"] = rev
+            raise ValueError("worker failed (1)")
+
+        with patch.dict(module, verify=verify):
+            result = ci["attempt"](info, None, False)
+        self.assertEqual((result["state"], result["tree"]), ("failure", rev))
+        path = self.root / f"coverage-{rev}.tar.gz"
+        path.write_bytes(b"original")
+
+        def interrupted(argv, stdin, stdout, **kwargs):
+            stdout.write(bytes.fromhex("1f8b") + bytes(24))
+            return Mock(returncode=255)
+
+        with patch("subprocess.run", side_effect=interrupted), self.assertRaises(ValueError):
+            ci["collect_coverage"](["ssh"], None, rev)
+        self.assertEqual(path.read_bytes(), b"original")
+
+    def test_legacy_manifest_prepares_coverage_only_once(self):
+        a, b, c = ["sha256:" + letter*64 for letter in "abc"]
+        ci["save"](self.root / "images", dict(audit=a, rust=b))
+        image = Mock(return_value=c)
+        with patch.dict(module, boat_ready=None, remote=lambda: ["ssh", "t3-boat-vm"],
+                        call=Mock(return_value=""), coverage_image=image):
+            ci["ensure_boat"]()
+            module["boat_ready"] = None
+            ci["ensure_boat"]()
+            image.assert_called_once_with()
+            self.assertEqual(ci["prepared_images"](), (a, b, c))
+            self.assertEqual(ci["job_image"](ci["COVERAGE"]), c)

@@ -294,13 +294,20 @@ cmd_disable() {
 }
 
 green_checks() {
-  local url slug local_green=false
+  local url slug signal local_green=false
   url=$(git -C "$repo" remote get-url origin) || return 1
   [[ $url =~ ^(git@github.com:|https://github.com/)(pickforge|ElbertePlinio)/[[:alnum:]_.-]+$ ]] || return 1
   slug=${url#*github.com?}
   slug=${slug%.git}
-  if command -v devloop-ci >/dev/null && timeout 20 devloop-ci green "$slug" "$target" 2>/dev/null; then
-    local_green=true
+  if command -v devloop-ci >/dev/null; then
+    signal=$(timeout 60 devloop-ci gate "$slug" "$target" 2>/dev/null) || return 1
+    case $signal in
+      local) local_green=true ;;
+      github) ;;
+      *) return 1 ;;
+    esac
+  elif [[ -d $HOME/.local/state/devloop-ci ]]; then
+    return 1
   fi
   GH_PROMPT_DISABLED=1 timeout 15 gh api "repos/$slug/commits/$target/check-runs?per_page=100" |
     jq -e --arg sha "$target" --argjson local_green "$local_green" '
