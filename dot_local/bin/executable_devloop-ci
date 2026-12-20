@@ -1,0 +1,522 @@
+#!/usr/bin/env python3
+"""Test reviewed workflow revisions on a pinned SSH worker. Keep credentials local."""
+import argparse
+import concurrent.futures
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shlex
+import subprocess as sp
+import sys
+import tempfile
+import time
+from pathlib import Path
+from urllib.parse import quote
+
+HOME = Path.home()
+STATE = HOME / ".local/state/devloop-ci"
+NODE = "node@sha256:9e8b1147e80ab337b0f2f41bfac690fea276ca07260da6131096cee403152d63"
+BUN = "oven/bun@sha256:e10577f0db68676a7024391c6e5cb4b879ebd17188ab750cf10024a6d700e5c4"
+WEB = "oven/bun@sha256:1d22548f177f4ff38e0c15baa3c2c46c6c2060ba2d1bc573bb4720b407548f1d"
+# Mirror the pinned composite action, including its no-lockfile and advisory policy.
+AUDIT = """
+echo 'fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8  /opt/osv' | sha256sum -c -
+echo '81caa12fe18813511e212f3b6872cd9c3b4e2af81b65b2dc1d084d532bc86052  /opt/policy.py' | sha256sum -c -
+config=osv-scanner.toml
+if [ ! -f "$config" ]; then config=../empty.toml; : > "$config"; fi
+rc=0
+/opt/osv scan source --recursive --format json --output ../result.json --config "$config" . || rc=$?
+case $rc in
+  0|1) ;;
+  128) echo '{"results":[]}' > ../result.json ;;
+  *) exit "$rc" ;;
+esac
+python3 -I /opt/policy.py ../result.json
+"""
+WEB_STEPS = """cd web
+bun install --frozen-lockfile
+bun run check
+bun run lint
+bun run test
+bun run build"""
+RUST = "rust@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d"
+
+
+def rust_steps(package):
+    manifest = f" --manifest-path packages/{package}/Cargo.toml"
+    steps = ["export CARGO_HOME=/tmp/cargo", "cargo fmt" + manifest + " --check",
+             "cargo clippy" + manifest + " --all-targets -- -D warnings", "cargo test" + manifest]
+    if package == "cli_ui":
+        steps.append("cargo run" + manifest + " --example generate_snippets -- --check")
+    return "\n".join(steps)
+
+
+# Exact reviewed Git blobs. Never execute workflow YAML or interpolate repository input into SSH.
+JOBS = {
+    "6cd7728f6295fe6a63c58da475a539372359156e": (RUST, rust_steps("cli_ui"), "main", True),
+    "cd43905985ba5bce614c870b24fc9f0d7f316114": (RUST, rust_steps("ui_tokens"), "main", True),
+    "3ccdb84c0a3c1c054a65bd6acc8712ec2b12f228": (NODE, AUDIT, "main", True),
+    "964d449959b4c84ae991813c6d0db08c97da3f20": (NODE, AUDIT, "master", True),
+    "99d4cccdf9ec270a2f9460f903781f81a22c5528": (NODE, AUDIT, "main", True),
+    "701dda6f0fc614eb38789972282a6a9b7020e9f3": (NODE, "node scripts/sync-design-tokens.mjs --check", "main", True),
+    "b924dfd1a9295135acdca503306b65b6ecba1822": (BUN, """bun install --frozen-lockfile
+bun run typecheck
+bun run test:coverage
+bun mcp/server.ts </dev/null""", "main", True),
+    "83849cf54b9d115b0bf9eee3bcd4a42c1287e590": (WEB, WEB_STEPS, "main", False),
+    "496ac814ebdd19e8c66f93b943036c9448458e96": (WEB, WEB_STEPS, "main", False),
+}
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def call(*argv, cwd=None, timeout=60):
+    result = sp.run(argv, cwd=cwd, stdin=sp.DEVNULL, capture_output=True, timeout=timeout)
+    if result.returncode:
+        raise ValueError(f"{argv[0]} {argv[1]} failed ({result.returncode})")
+    return result.stdout.decode().strip()
+
+
+def api(route, method="GET"):
+    return json.loads(call("gh", "api", "--method", method, route) or "null")
+
+
+def pages(route):
+    sep = "&" if "?" in route else "?"
+    data = call("gh", "api", "--paginate", "--slurp", route + sep + "per_page=100")
+    return [row for page in json.loads(data) for row in page]
+
+
+def owned(repo):
+    require(re.fullmatch(r"(pickforge|ElbertePlinio)/[a-zA-Z0-9_.-]+", repo), "out of scope")
+    meta = api("repos/" + repo)
+    require(meta["full_name"] == repo and not any(meta[k] for k in ("archived", "fork", "disabled")),
+            "repository moved or ineligible")
+    return meta
+
+
+def describe(repo, workflow):
+    require(re.fullmatch(r"[A-Za-z0-9_-]+\.ya?ml", workflow), "expected workflow filename")
+    meta = owned(repo)
+    prefix = "repos/" + repo
+    branch = meta["default_branch"]
+    sha = api(f"{prefix}/git/ref/heads/{quote(branch, safe='')}")["object"]["sha"]
+    path = ".github/workflows/" + workflow
+    blob = api(f"{prefix}/contents/{path}?ref={sha}")["sha"]
+    require(blob in JOBS and JOBS[blob][2] == branch, "unreviewed workflow or branch")
+    wf = api(f"{prefix}/actions/workflows/{workflow}")
+    require(wf["path"] == path, "workflow moved")
+    return dict(repo=repo, repo_id=meta["id"], workflow=workflow, workflow_id=wf["id"],
+                sha=sha, blob=blob, branch=branch, state=wf["state"])
+
+
+def remote():
+    host = os.environ.get("DEVLOOP_CI_HOST", "t3-boat-vm")
+    require(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.-]*", host), "invalid SSH host")
+    ssh = ["ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oForwardAgent=no",
+           "-oForwardX11=no", "-oClearAllForwardings=yes", "-oConnectTimeout=10",
+           "-oServerAliveInterval=15", "-oServerAliveCountMax=4"]
+    if host == "t3-boat-vm":
+        ssh.extend(["-oHostKeyAlias=t3w-boat", f"-oUserKnownHostsFile={HOME}/.local/state/t3-workers/known_hosts"])
+    return [*ssh, host]
+
+
+def job_image(blob):
+    image, steps, _, _ = JOBS[blob]
+    if steps == AUDIT or image == RUST:
+        path = "audit-image" if steps == AUDIT else "rust-image"
+        image = (STATE / path).read_text().strip()
+        require(re.fullmatch("sha256:[0-9a-f]{64}", image), "run devloop-ci prepare")
+    return image
+
+
+def execute(source, blob):
+    image = job_image(blob)
+    steps = JOBS[blob][1]
+    script = """set -eo pipefail
+cd "$(mktemp -d)"
+mkdir src && cd src
+tar -xzf -
+""" + steps
+    cmd = ["docker", "run", "--rm", "-i", "--init", "--network=devloop-ci", "--user", "1000:1000",
+           "--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit=512",
+           "--memory=6g", "--cpus=4", "-e", "HOME=/tmp", "-e", "CI=true",
+           "--entrypoint", "/usr/bin/timeout", image, "1200", "bash", "-c", script]
+    source.seek(0)
+    # The worker receives the archive on stdin, never a GitHub token or .git directory.
+    # Discard job logs, which can include private source, terminal codes and credentials.
+    result = sp.run([*remote(), shlex.join(cmd)], stdin=source, stdout=sp.DEVNULL,
+                    stderr=sp.DEVNULL, timeout=1320)
+    require(result.returncode == 0, f"worker failed ({result.returncode})")
+
+
+def checkout(directory, info, pull):
+    def git(*args):
+        return call("git", "--no-replace-objects", *args, cwd=directory, timeout=240)
+    git("init", "--bare", "--quiet")
+    owner, name = info["repo"].split("/")
+    workspace = "Personal" if owner == "ElbertePlinio" else "Pickforge"
+    objects = HOME / "Projects" / workspace / name / ".git/objects"
+    if objects.is_dir() and name not in (".", ".."):
+        Path(directory, "objects/info/alternates").write_text(str(objects) + "\n")
+    revision = info["sha"]
+    refs = [revision]
+    if pull:
+        refs.append(pull["head"]["sha"])
+    require(all(re.fullmatch("[0-9a-f]{40}", ref) for ref in refs), "invalid SHA")
+    if pull or sp.run(["git", "cat-file", "-e", revision + "^{commit}"], cwd=directory,
+                      stderr=sp.DEVNULL).returncode:
+        git("-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential",
+            "fetch", "--quiet", "--no-tags", *(["--depth=1"] if not pull else []),
+            "https://github.com/" + info["repo"] + ".git", *refs)
+    if pull:
+        revision = git("merge-tree", "--write-tree", *refs)
+    require(git("rev-parse", revision + ":.github/workflows/" + info["workflow"]) == info["blob"],
+            "workflow changed in tested tree")
+    return revision
+
+
+def verify(info, pull=None):
+    start = time.monotonic()
+    with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryFile() as source:
+        revision = checkout(directory, info, pull)
+        # Only the dependency scanner can omit these binary artwork and audio assets.
+        paths = []
+        if JOBS[info["blob"]][1] == AUDIT:
+            paths = [":(exclude)*." + ext for ext in ("png", "jpg", "ogg", "wav", "ttf", "glb")]
+        sp.run(["git", "archive", "--format=tar.gz", revision, "--", *paths], cwd=directory, stdout=source,
+               stderr=sp.DEVNULL, check=True, timeout=120)
+        require(0 < source.tell() <= 512 * 1024**2, "invalid source archive size")
+        sent = time.monotonic()
+        size = source.tell()
+        execute(source, info["blob"])
+    print(f"checkout {sent-start:.1f}s, {size} bytes, worker {time.monotonic()-sent:.1f}s")
+    print(info["repo"], info["workflow"], revision[:12], "passed", flush=True)
+    return revision
+
+
+def prepare():
+    """Build the audit image from verified public files. No checkout or secrets in the context."""
+    tools = {
+        "osv": ("https://github.com/google/osv-scanner/releases/download/v2.7.1/osv-scanner_linux_amd64",
+                "fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8"),
+        "policy.py": ("https://raw.githubusercontent.com/pickforge/.github/57af730a714b2029a498db92aacc910ce02b3803/actions/dependency-gate/policy.py",
+                      "81caa12fe18813511e212f3b6872cd9c3b4e2af81b65b2dc1d084d532bc86052"),
+    }
+    network = ("docker network inspect devloop-ci >/dev/null 2>&1 || "
+               "docker network create --driver bridge --opt com.docker.network.driver.mtu=1280 "
+               "--opt com.docker.network.bridge.enable_icc=false devloop-ci")
+    call(*remote(), network)
+    with tempfile.TemporaryDirectory() as work, tempfile.TemporaryFile() as archive:
+        for name, (url, digest) in tools.items():
+            path = Path(work, name)
+            call("curl", "--fail", "--silent", "--location", "--output", str(path), url, timeout=180)
+            with path.open("rb") as content:
+                require(hashlib.file_digest(content, "sha256").hexdigest() == digest, "bad tool checksum")
+        Path(work, "Dockerfile").write_text(f"FROM {NODE}\nCOPY osv policy.py /opt/\nRUN chmod 755 /opt/osv && chmod 644 /opt/policy.py\n")
+        sp.run(["tar", "-czf", "-", "Dockerfile", *tools], cwd=work, stdout=archive, check=True)
+        archive.seek(0)
+        image = sp.check_output([*remote(), "docker build --quiet --network=none -"],
+                                stdin=archive, timeout=360).decode().strip()
+        require(re.fullmatch("sha256:[0-9a-f]{64}", image), "unexpected Docker image")
+        (STATE / "audit-image").write_text(image)
+    # The prepared image contains the toolchain only, no repository files.
+    rust = call(*remote(), f"""set -e
+cid=$(docker create --network=devloop-ci {RUST} rustup component add rustfmt clippy)
+trap 'docker rm -f "$cid" >/dev/null' EXIT
+docker start -a "$cid" >&2
+test "$(docker inspect -f '{{{{.State.ExitCode}}}}' "$cid")" = 0
+docker commit "$cid" """.rstrip(), timeout=360)
+    require(re.fullmatch("sha256:[0-9a-f]{64}", rust), "unexpected Rust image")
+    (STATE / "rust-image").write_text(rust)
+
+
+def save(path, value):
+    with tempfile.NamedTemporaryFile(mode="w", dir=STATE, delete=False) as tmp:
+        json.dump(value, tmp, sort_keys=True)
+        tmp.flush()
+        os.fsync(tmp.fileno())
+    os.replace(tmp.name, path)
+    fd = os.open(STATE, os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def filename(repo, workflow):
+    name = hashlib.sha256(f"{repo}/{workflow}".encode()).hexdigest()
+    return STATE / (name + ".json")
+
+
+def same_job(record, live):
+    for key in ("repo_id", "workflow_id", "blob", "branch"):
+        require(record[key] == live[key], "target changed, check rollback")
+
+
+def has_rules(route):
+    result = sp.run(["gh", "api", "--paginate", "--slurp", route], timeout=30, capture_output=True)
+    if result.returncode:
+        unavailable = b"Upgrade to GitHub Pro or make this repository public to enable this feature."
+        if unavailable in result.stderr and b"(HTTP 403)" in result.stderr:
+            return False
+        raise ValueError("cannot verify GitHub rules")
+    return any(json.loads(result.stdout))
+
+
+def can_switch(info):
+    prefix = "repos/" + info["repo"]
+    require(not pages(prefix + "/branches?protected=true"), "protected branch present")
+    require(not has_rules(prefix + "/rulesets?includes_parents=true"), "ruleset present")
+    require(not has_rules(prefix + "/rules/branches/" + info["branch"]), "branch rules present")
+    # Only single-workflow repositories. This also excludes downstream workflow_run jobs.
+    workflows = api(prefix + "/actions/workflows?per_page=100")
+    require(workflows["total_count"] == 1 and workflows["workflows"][0]["id"] == info["workflow_id"],
+            "other workflows require GitHub")
+    config = HOME / ".config/devloop/release/prepare.py"
+    if config.exists():
+        require(info["repo"] not in config.read_text(), "release gate still requires Actions")
+    require(call("systemctl", "--user", "is-active", "devloop-ci.timer") == "active",
+            "enable the CI timer before cutover")
+    require(call("systemctl", "--user", "is-enabled", "devloop-ci.timer") == "enabled",
+            "enable the CI timer before cutover")
+
+
+def pulls(info):
+    if not JOBS[info["blob"]][3]:
+        return []
+    return pages("repos/" + info["repo"] + "/pulls?state=open")
+
+
+def eligible(info, pr):
+    return (pr["user"]["login"] == "ElbertePlinio" and pr["head"]["repo"] is not None
+            and pr["head"]["repo"]["id"] == info["repo_id"] and pr["base"]["ref"] == info["branch"])
+
+
+def report(info, sha, state):
+    require(re.fullmatch("[a-f0-9]{40}", sha), "invalid commit")
+    call("gh", "api", "--method", "POST", f"repos/{info['repo']}/statuses/{sha}",
+         "-f", "context=devloop-ci", "-f", "state=" + state,
+         "-f", "description=SSH worker / " + info["workflow"] + " / base " + info["sha"][:12])
+
+
+def fingerprint(info):
+    tool = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    return tool + job_image(info["blob"]) + remote()[-1]
+
+
+def attempt(record, pr, retry):
+    key = "main" if pr is None else str(pr["number"])
+    sha = pr["head"]["sha"] if pr else record["sha"]
+    previous = record["results"].get(key, {})
+    allowed = pr is None or eligible(record, pr)
+    if previous.get("sha") == sha and previous.get("allowed") == allowed:
+        if previous.get("reported") and (not retry or previous["state"] == "success"):
+            return previous
+    publish = record["mode"] == "local" and pr is not None
+    if publish and allowed:
+        report(record, sha, "pending")
+    result = dict(sha=sha, allowed=allowed, state="error", checked=time.time())
+    if allowed:
+        try:
+            result["tree"] = verify(record, pr)
+            result["state"] = "success"
+        except (ValueError, sp.SubprocessError, OSError) as error:
+            result.update(state="failure", reason=str(error) if type(error) is ValueError else type(error).__name__)
+    else:
+        result["reason"] = "unsupported PR source or base"
+    if publish:
+        report(record, sha, result["state"])
+    result["reported"] = True
+    return result
+
+
+def run_targets(path, record, retry=False):
+    # Save the default result before looking up PRs. A conflict must not block a nightly.
+    results = record["results"]
+    results["main"] = attempt(record, None, retry)
+    save(path, record)
+    failed = results["main"]["state"] != "success"
+    for pr in pulls(record):
+        key = str(pr["number"])
+        try:
+            results[key] = attempt(record, pr, retry)
+        except (ValueError, sp.SubprocessError, OSError):
+            results[key] = dict(sha=pr["head"]["sha"], state="error", reason="status unavailable")
+        save(path, record)
+        if results[key]["state"] != "success":
+            print(record["repo"], "PR", key, results[key]["state"], file=sys.stderr)
+            failed = True
+    require(not failed, "failed or refused revision, inspect devloop-ci status")
+
+
+def change(record, path, enable):
+    repo = record["repo"]
+    require(owned(repo)["id"] == record["repo_id"], "repository replaced")
+    endpoint = f"repos/{repo}/actions/workflows/{record['workflow_id']}"
+    target = api(endpoint)
+    require(target["path"] == ".github/workflows/" + record["workflow"], "workflow moved")
+    before, after = ("disabled_manually", "active") if enable else ("active", "disabled_manually")
+    require(target["state"] == before, "workflow state changed")
+    record["mode"] = "enabling" if enable else "disabling"
+    save(path, record)
+    api(endpoint + ("/enable" if enable else "/disable"), "PUT")
+    require(api(endpoint)["state"] == after, "unconfirmed transition")
+    record["mode"] = "restored" if enable else "local"
+    save(path, record)
+
+
+def enroll(repo, name, apply, shadow=False):
+    path = filename(repo, name)
+    if path.exists():
+        require(json.loads(path.read_text())["mode"] in ("restored", "shadow"), "already enrolled or pending")
+    info = describe(repo, name)
+    require(info["state"] == "active", "workflow inactive")
+    if shadow:
+        run_targets(path, dict(info, results={}, mode="shadow", runner=fingerprint(info)))
+        return
+    can_switch(info)
+    if not apply:
+        print("Dry run. Would test and switch", repo, name)
+        return
+    require(not pulls(info), "switch only with no open PRs")
+    record = dict(info, results={}, mode="shadow", runner=fingerprint(info))
+    main = attempt(record, None, False)
+    require(main["state"] == "success", "default branch test failed")
+    record["results"]["main"] = main
+    can_switch(info)
+    require(not pulls(info), "new PR, switch cancelled")
+    require(info == describe(repo, name), "head, workflow or state changed")
+    change(record, path, False)
+
+
+def refresh(path, record, retry=False):
+    if record["mode"] not in ("local", "shadow"):
+        require(record["mode"] == "restored", "interrupted change, run rollback")
+        return
+    info = describe(record["repo"], record["workflow"])
+    same_job(record, info)
+    local = record["mode"] == "local"
+    expected = "disabled_manually" if local else "active"
+    require(info["state"] == expected, "workflow state changed")
+    if local:
+        can_switch(info)
+    runner = fingerprint(info)
+    if record["sha"] != info["sha"] or record["runner"] != runner:
+        record["results"] = {}
+    record.update(info, runner=runner)
+    run_targets(path, record, retry)
+
+
+def rollback(path, record, apply):
+    if record["mode"] == "restored":
+        return
+    if not apply:
+        print("Dry run. Would restore", record["repo"], record["workflow"])
+        return
+    if record["mode"] == "shadow":
+        save(path, dict(record, mode="restored"))
+        return
+    repo = record["repo"]
+    require(owned(repo)["id"] == record["repo_id"], "repository replaced")
+    item = api(f"repos/{repo}/actions/workflows/{record['workflow_id']}")
+    require(item["path"] == ".github/workflows/" + record["workflow"], "workflow moved")
+    if item["state"] == "active":
+        save(path, dict(record, mode="restored"))
+    elif record["mode"] in ("local", "enabling", "disabling"):
+        change(record, path, True)
+
+
+def process(path, args):
+    label = path.stem[:10]
+    try:
+        record = json.loads(path.read_text())
+        label = record["repo"] + " " + record["workflow"]
+        if args.repo and record["repo"] != args.repo:
+            return 0
+        if args.command == "rollback":
+            rollback(path, record, args.apply)
+        elif args.command in ("poll", "retry"):
+            refresh(path, record, args.command == "retry")
+        else:
+            print(record["repo"], record["workflow"], record["mode"], record["sha"])
+            for ref, result in record["results"].items():
+                print(ref, result["sha"][:12], result["state"], result.get("reason", ""))
+        return 0
+    except (OSError, ValueError, sp.SubprocessError, KeyError, TypeError) as error:
+        print(label, error if type(error) is ValueError else type(error).__name__, file=sys.stderr)
+        return 1
+
+
+def batch(args):
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2 if args.command == "poll" else 1) as pool:
+        failed = sum(pool.map(lambda path: process(path, args), sorted(STATE.glob("*.json"))))
+    require(not failed, f"{failed} workflow(s) need attention")
+
+
+def green(repo, sha):
+    """Only replace the nightly gate for the exact tested default-branch commit."""
+    for path in STATE.glob("*.json"):
+        record = json.loads(path.read_text())
+        if record["repo"] == repo and record["mode"] == "local":
+            main = record["results"]["main"]
+            require(record["sha"] == sha == main.get("tree") and main["state"] == "success", "untested revision")
+            require(record["runner"] == fingerprint(record), "worker changed")
+            can_switch(record)
+            live = describe(repo, record["workflow"])
+            same_job(record, live)
+            require(live["sha"] == sha and live["state"] == "disabled_manually", "stale result")
+            return
+    raise ValueError("no matching local gate")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name in ("test", "track", "disable", "green", "status", "rollback", "poll", "retry", "prepare"):
+        sub = commands.add_parser(name)
+        if name == "retry":
+            sub.add_argument("repo")
+        if name == "green":
+            sub.add_argument("repo")
+            sub.add_argument("sha")
+        if name in ("test", "disable", "track"):
+            sub.add_argument("repo")
+            sub.add_argument("workflow")
+        if name == "rollback":
+            target = sub.add_mutually_exclusive_group(required=True)
+            target.add_argument("--repo")
+            target.add_argument("--all", action="store_true")
+        if name in ("disable", "rollback"):
+            sub.add_argument("--apply", action="store_true")
+    parser.set_defaults(repo=None)
+    args = parser.parse_args()
+    os.umask(0o077)
+    STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
+    require(not STATE.is_symlink() and STATE.stat().st_mode & 0o077 == 0, "unsafe CI state directory")
+    if args.command == "green":
+        return green(args.repo, args.sha)
+    with (STATE / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if args.command == "prepare":
+            prepare()
+        elif args.command == "test":
+            verify(describe(args.repo, args.workflow))
+        elif args.command == "track":
+            enroll(args.repo, args.workflow, False, shadow=True)
+        elif args.command == "disable":
+            enroll(args.repo, args.workflow, args.apply)
+        else:
+            batch(args)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, OSError, KeyError, TypeError, sp.SubprocessError) as exc:
+        sys.exit(str(exc) if type(exc) is ValueError else type(exc).__name__)
