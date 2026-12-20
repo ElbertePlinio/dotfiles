@@ -269,3 +269,31 @@ class Routing(unittest.TestCase):
             image.assert_called_once_with()
             self.assertEqual(ci["prepared_images"](), (a, b, c))
             self.assertEqual(ci["job_image"](ci["COVERAGE"]), c)
+
+    def test_starter_failure_prevents_switch_even_after_rust_passes(self):
+        self.job.update(blob=ci["STARTERS"], workflow="starters.yml")
+        step = Mock(side_effect=[None, None, None, ValueError("widget tests failed")])
+        def verify(info, *_):
+            ci["execute"](None, info["blob"], self.sha)
+            return self.sha
+        with patch.dict(module, verify=verify, can_switch=Mock(), ensure_boat=Mock(),
+                        platform_image=lambda profile: profile, run_container=step):
+            with self.assertRaisesRegex(ValueError, "default branch test failed"):
+                ci["enroll"]("pickforge/test", "starters.yml", True)
+        self.assertEqual([c.args[3] for c in step.call_args_list], ["gtk", "gtk", "gtk", "flutter"])
+        self.assertEqual(self.writes, [])
+
+    def test_starter_cache_tracks_both_images_and_worker(self):
+        a, b = ["sha256:" + letter*64 for letter in "ab"]
+        job = dict(blob=ci["STARTERS"])
+        with patch.dict(module, remote=lambda: ["ssh", "worker"]):
+            for profile in ("gtk", "flutter"):
+                ci["save"](ci["platform_file"](profile), a)
+            before = ci["fingerprint"](job)
+            for profile in ("gtk", "flutter"):
+                ci["save"](ci["platform_file"](profile), b)
+                self.assertNotEqual(before, ci["fingerprint"](job))
+                ci["save"](ci["platform_file"](profile), a)
+        with patch.dict(module, remote=lambda: ["ssh", "mini"]):
+            self.assertIsNone(ci["platform_id"]("gtk"))
+            self.assertNotEqual(before, ci["fingerprint"](job))

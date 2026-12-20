@@ -73,3 +73,22 @@ brontes-lab macos build --revision "$(git rev-parse HEAD)" --project App.xcodepr
 ```
 
 This is an unsigned simulator build. Keep signing credentials off both workers.
+
+The Linux gallery, starter and Flutter checks prepare tool images on first use.
+The cache key includes the SSH host and the complete installation recipe.
+It takes several minutes to install GTK and Flutter on an empty worker.
+A worker with limited disk space needs room for both images and two builds.
+The controller keeps the image IDs outside the checkout. A missing image is
+rebuilt when a new job needs it. The images contain tools only.
+
+The gallery runs its web and GTK checks separately. Each starter target also
+gets a fresh container. Flutter projects must pin 3.47.7. Review the SDK
+commit and the workflow before updating that version. The web starter uses
+the package registry when the pinned version exists. Otherwise it checks the
+version and packs the local package. The controller never publishes it.
+
+These jobs check every new default revision and eligible PR, including changes
+outside the original path filters. The first failure stops that workflow.
+A successful starter result requires all five checks. Keep the main CI and
+publish workflows active. Use the repository rollback to restore all its
+managed checks together.
