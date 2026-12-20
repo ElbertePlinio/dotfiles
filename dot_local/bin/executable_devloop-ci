@@ -142,7 +142,8 @@ cargo build --locked"""),
         ("instructions", "gtk", "node scripts/check-starters.mjs"),
         ("rust-cli", "gtk", scaffold("rust-cli") + RUST_TEST),
         ("rust-native", "gtk", scaffold("rust-native") + RUST_TEST),
-        ("flutter", "flutter", scaffold("flutter") + FLUTTER_GET + FLUTTER_TEST),
+        ("flutter", "flutter", scaffold("flutter") + 'cmp "$GITHUB_WORKSPACE/starters/flutter/.fvmrc" .fvmrc\n' +
+         FLUTTER_GET + FLUTTER_TEST),
         ("web", "gtk", BRAND + scaffold("web") + WEB_INSTALL),
     ],
 }
@@ -192,10 +193,30 @@ def call(*argv, cwd=None, timeout=60):
     return result.stdout.decode().strip()
 
 
+# Only read-only checks in this CLI invocation share requests. Enrollment
+# and rollback must always reread the server before and after each write.
+read_cache = None
+
+
+def shared_read(fetch):
+    def read(route, *args, **kwargs):
+        if read_cache is None or args or kwargs:
+            return fetch(route, *args, **kwargs)
+        entry = read_cache.setdefault((fetch, route), {"lock": threading.Lock()})
+        with entry["lock"]:
+            if "until" not in entry or time.monotonic() >= entry["until"]:
+                entry["value"] = fetch(route)
+                entry["until"] = time.monotonic() + 60
+            return entry["value"]
+    return read
+
+
+@shared_read
 def api(route, method="GET"):
     return json.loads(call("gh", "api", "--method", method, route) or "null")
 
 
+@shared_read
 def pages(route):
     sep = "&" if "?" in route else "?"
     data = call("gh", "api", "--paginate", "--slurp", route + sep + "per_page=100")
@@ -305,25 +326,47 @@ def platform_id(profile):
     return image
 
 
+# Keep unrelated work moving. Siblings share one provisioning attempt per poll.
+profile_locks = {key: threading.Lock() for key in ("gtk", "flutter")}
+failed_profiles = set()
+
+
 def platform_image(profile):
-    with boat_lock:
-        image = platform_id(profile)
-        if image and call(*remote(), f"docker image inspect {image} >/dev/null 2>&1 || echo missing") == "":
-            return image
-        recipe, install = platform_recipe(profile)
-        build = sp.run([*remote(), "docker build --quiet --network=none -"], input=recipe.encode(),
-                       capture_output=True, timeout=480)
-        base = build.stdout.decode().strip()
-        require(build.returncode == 0 and re.fullmatch("sha256:[0-9a-f]{64}", base), "tool base build failed")
-        image = call(*remote(), f"""set -e
-cid=$(docker create --network=devloop-ci --cpus=3 --memory=5g {base} timeout 800 bash -ec {shlex.quote(install)})
+    with profile_locks[profile]:
+        require(profile not in failed_profiles, f"{profile} preparation failed earlier in this run")
+        try:
+            return prepare_profile(profile)
+        except (OSError, ValueError, sp.SubprocessError):
+            failed_profiles.add(profile)
+            raise
+
+
+def prepare_profile(profile):
+    image = platform_id(profile)
+    if image and call(*remote(), f"docker image inspect {image} >/dev/null 2>&1 || echo missing") == "":
+        return image
+    require(not call(*remote(), "docker network inspect devloop-ci >/dev/null 2>&1 || echo missing"),
+            "run devloop-ci prepare")
+    recipe, install = platform_recipe(profile)
+    build = sp.run([*remote(), "docker build --quiet --network=none -"], input=recipe.encode(),
+                   capture_output=True, timeout=480)
+    base = build.stdout.decode().strip()
+    require(build.returncode == 0 and re.fullmatch("sha256:[0-9a-f]{64}", base), "tool base build failed")
+    image = call(*remote(), f"""set -e
+label=devloop-ci.provision={platform_file(profile).name}
+for old in $(docker ps -aq --no-trunc --filter "label=$label" --filter status=exited); do
+  finished=$(docker inspect -f '{{{{.State.FinishedAt}}}}' "$old")
+  if test "$(( $(date +%s) - $(date -d "$finished" +%s) ))" -gt 3600; then docker rm "$old" >/dev/null; fi
+done
+cid=$(docker create --label "$label" --network=devloop-ci --cpus=3 --memory=5g {base} timeout 800 bash -ec {shlex.quote(install)})
+trap 'exit 129' HUP INT TERM
 trap 'docker rm -f "$cid" >/dev/null' EXIT
 docker start -a "$cid" >&2
 test "$(docker inspect -f '{{{{.State.ExitCode}}}}' "$cid")" = 0
 docker commit "$cid" """.rstrip(), timeout=1200)
-        require(re.fullmatch("sha256:[0-9a-f]{64}", image), "invalid provisioned image")
-        save(platform_file(profile), image)
-        return image
+    require(re.fullmatch("sha256:[0-9a-f]{64}", image), "invalid provisioned image")
+    save(platform_file(profile), image)
+    return image
 
 
 def job_image(blob):
@@ -547,6 +590,7 @@ def same_job(record, live):
         require(record[key] == live[key], "target changed, check rollback")
 
 
+@shared_read
 def has_rules(route):
     result = sp.run(["gh", "api", "--paginate", "--slurp", route], timeout=30, capture_output=True)
     if result.returncode:
@@ -684,7 +728,8 @@ def attempt(record, pr, retry):
             # Only this revision ran with the images from a possible cold start.
             result.update(state="success", runner=fingerprint(record))
         except (ValueError, sp.SubprocessError, OSError) as error:
-            result.update(state="failure", reason=str(error) if type(error) is ValueError else type(error).__name__)
+            result.update(state="failure", runner=fingerprint(record),
+                          reason=str(error) if type(error) is ValueError else type(error).__name__)
     else:
         result["reason"] = "unsupported PR source or base"
     if publish:
@@ -880,6 +925,9 @@ def main():
             sub.add_argument("--apply", action="store_true")
     parser.set_defaults(repo=None)
     args = parser.parse_args()
+    global read_cache
+    if args.command in ("green", "gate", "poll"):
+        read_cache = {}
     os.umask(0o077)
     STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
     require(not STATE.is_symlink() and STATE.stat().st_mode & 0o077 == 0, "unsafe CI state directory")
