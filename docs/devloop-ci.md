@@ -5,7 +5,14 @@ a disposable Docker container. It does not send Git credentials, use SSH agent
 forwarding or publish packages. Use only reviewed code and repositories safe to
 copy to the worker. A malicious build can use the network.
 
-The default worker is the managed Boat SSH host. For another Linux worker,
+The default worker is the managed Boat SSH host. A new job checks Docker before
+uploading the archive. If the host is offline, the controller asks
+`t3-workers start boat` to resume it within the included plan and verify its SSH key.
+It rebuilds missing tool images and the network after a cold start. Cached
+results never wake Boat. New image IDs invalidate old results on the next poll.
+If the plan refuses the start, check the budget before you retry.
+
+For another Linux worker,
 set `DEVLOOP_CI_HOST` to its verified SSH alias in `~/.config/devloop/ci.env`.
 Export the same value for manual commands. Install Docker and verify the host key
 first. Run `devloop-ci prepare` after switching workers. This creates a CI network

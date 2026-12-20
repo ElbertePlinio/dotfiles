@@ -11,6 +11,7 @@ import shlex
 import subprocess as sp
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from urllib.parse import quote
@@ -126,17 +127,66 @@ def remote():
     return [*ssh, host]
 
 
+def prepared_images():
+    # Keep reading the previous format until the next successful preparation.
+    try:
+        manifest = json.loads((STATE / "images").read_text())
+        images = (manifest["audit"], manifest["rust"])
+    except FileNotFoundError:
+        try:
+            images = tuple((STATE / name).read_text().strip() for name in ("audit-image", "rust-image"))
+        except FileNotFoundError:
+            return None
+    require(all(isinstance(v, str) and re.fullmatch("sha256:[0-9a-f]{64}", v) for v in images),
+            "invalid worker images")
+    return images
+
+
 def job_image(blob):
     image, steps, _, _ = JOBS[blob]
     if steps == AUDIT or image == RUST:
-        path = "audit-image" if steps == AUDIT else "rust-image"
-        image = (STATE / path).read_text().strip()
-        require(re.fullmatch("sha256:[0-9a-f]{64}", image), "run devloop-ci prepare")
+        images = prepared_images()
+        return images[0 if steps == AUDIT else 1] if images else None
     return image
 
 
+# The command runs once per timer tick. Parallel jobs share one cold start.
+boat_lock = threading.Lock()
+boat_ready = None
+
+
+def ensure_boat():
+    global boat_ready
+    if remote()[-1] != "t3-boat-vm":
+        return
+    with boat_lock:
+        if boat_ready is not None:
+            require(boat_ready, "Boat unavailable, check the worker and retry")
+            return
+        boat_ready = False
+        # A resumed VM gets a new host key. Only t3-workers can verify it with Boat.
+        probe = "docker info >/dev/null"
+        try:
+            call(*remote(), probe, timeout=20)
+        except (ValueError, sp.TimeoutExpired):
+            call("t3-workers", "start", "boat", timeout=1200)
+            call(*remote(), "timeout 60 sh -c 'until docker info >/dev/null 2>&1; do sleep 2; done'", timeout=85)
+        images = prepared_images()
+        if images is None:
+            prepare()
+            boat_ready = True
+            return
+        check = ("docker network inspect devloop-ci >/dev/null 2>&1 && "
+                 f"docker image inspect {images[0]} {images[1]} >/dev/null 2>&1 || echo missing")
+        if call(*remote(), check, timeout=30).strip() == "missing":
+            prepare()
+        boat_ready = True
+
+
 def execute(source, blob):
+    ensure_boat()
     image = job_image(blob)
+    require(image is not None, "run devloop-ci prepare")
     steps = JOBS[blob][1]
     script = """set -eo pipefail
 cd "$(mktemp -d)"
@@ -224,7 +274,6 @@ def prepare():
         image = sp.check_output([*remote(), "docker build --quiet --network=none -"],
                                 stdin=archive, timeout=360).decode().strip()
         require(re.fullmatch("sha256:[0-9a-f]{64}", image), "unexpected Docker image")
-        (STATE / "audit-image").write_text(image)
     # The prepared image contains the toolchain only, no repository files.
     rust = call(*remote(), f"""set -e
 cid=$(docker create --network=devloop-ci {RUST} rustup component add rustfmt clippy)
@@ -233,7 +282,7 @@ docker start -a "$cid" >&2
 test "$(docker inspect -f '{{{{.State.ExitCode}}}}' "$cid")" = 0
 docker commit "$cid" """.rstrip(), timeout=360)
     require(re.fullmatch("sha256:[0-9a-f]{64}", rust), "unexpected Rust image")
-    (STATE / "rust-image").write_text(rust)
+    save(STATE / "images", dict(audit=image, rust=rust))
 
 
 def save(path, value):
@@ -307,7 +356,7 @@ def report(info, sha, state):
 
 def fingerprint(info):
     tool = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
-    return tool + job_image(info["blob"]) + remote()[-1]
+    return tool + (job_image(info["blob"]) or "unprepared") + remote()[-1]
 
 
 def attempt(record, pr, retry):
@@ -315,17 +364,19 @@ def attempt(record, pr, retry):
     sha = pr["head"]["sha"] if pr else record["sha"]
     previous = record["results"].get(key, {})
     allowed = pr is None or eligible(record, pr)
-    if previous.get("sha") == sha and previous.get("allowed") == allowed:
+    runner = fingerprint(record)
+    if previous.get("sha") == sha and previous.get("allowed") == allowed and previous.get("runner") == runner:
         if previous.get("reported") and (not retry or previous["state"] == "success"):
             return previous
     publish = record["mode"] == "local" and pr is not None
     if publish and allowed:
         report(record, sha, "pending")
-    result = dict(sha=sha, allowed=allowed, state="error", checked=time.time())
+    result = dict(sha=sha, allowed=allowed, state="error", checked=time.time(), runner=runner)
     if allowed:
         try:
             result["tree"] = verify(record, pr)
-            result["state"] = "success"
+            # Only this revision ran with the images from a possible cold start.
+            result.update(state="success", runner=fingerprint(record))
         except (ValueError, sp.SubprocessError, OSError) as error:
             result.update(state="failure", reason=str(error) if type(error) is ValueError else type(error).__name__)
     else:
@@ -378,14 +429,14 @@ def enroll(repo, name, apply, shadow=False):
     info = describe(repo, name)
     require(info["state"] == "active", "workflow inactive")
     if shadow:
-        run_targets(path, dict(info, results={}, mode="shadow", runner=fingerprint(info)))
+        run_targets(path, dict(info, results={}, mode="shadow"))
         return
     can_switch(info)
     if not apply:
         print("Dry run. Would test and switch", repo, name)
         return
     require(not pulls(info), "switch only with no open PRs")
-    record = dict(info, results={}, mode="shadow", runner=fingerprint(info))
+    record = dict(info, results={}, mode="shadow")
     main = attempt(record, None, False)
     require(main["state"] == "success", "default branch test failed")
     record["results"]["main"] = main
@@ -406,10 +457,10 @@ def refresh(path, record, retry=False):
     require(info["state"] == expected, "workflow state changed")
     if local:
         can_switch(info)
-    runner = fingerprint(info)
-    if record["sha"] != info["sha"] or record["runner"] != runner:
+    if record["sha"] != info["sha"]:
         record["results"] = {}
-    record.update(info, runner=runner)
+    record.pop("runner", None)
+    record.update(info)
     run_targets(path, record, retry)
 
 
@@ -466,7 +517,7 @@ def green(repo, sha):
         if record["repo"] == repo and record["mode"] == "local":
             main = record["results"]["main"]
             require(record["sha"] == sha == main.get("tree") and main["state"] == "success", "untested revision")
-            require(record["runner"] == fingerprint(record), "worker changed")
+            require(main.get("runner") == fingerprint(record), "worker changed")
             can_switch(record)
             live = describe(repo, record["workflow"])
             same_job(record, live)
