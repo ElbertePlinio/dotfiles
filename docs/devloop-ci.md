@@ -14,8 +14,8 @@ and builds the pinned dependency scanner image.
 Enable the timer with `systemctl --user enable --now devloop-ci.timer`.
 The controller checks the latest default branch and eligible open PRs every
 three minutes after the last run. It runs at most two jobs at a time. The PC
-must stay online. This does not backfill intermediate pushes or publish GitHub
-checks. Inspect `systemctl --user status devloop-ci.service` for failures.
+must stay online. This does not backfill intermediate pushes while offline. For switched repositories it sends PR commit
+statuses under `devloop-ci`. Inspect `systemctl --user status devloop-ci.service` for failures.
 
 ```sh
 devloop-ci test OWNER/REPO ci.yml
@@ -34,7 +34,8 @@ workflows before stopping the timer. It also reconciles interrupted switches.
 
 Only reviewed workflow blobs have recipes. A change to the workflow needs a new
 review. Keep mixed workflows, protected checks, releases, signing, OIDC, Windows
-and ARM on GitHub. Restore Actions for contributions from other authors and
+and ARM on GitHub. Run `devloop-ci retry OWNER/REPO` for a failed check after fixing a worker.
+Failures stay recorded until you retry or change the revision. Restore Actions for contributions from other authors and
 rerun their checks there. CI refuses those PRs. For owner PRs it tests the
 merge tree and records both revisions locally. The nightly gate requires
 the exact default branch commit and still rejects failing GitHub checks.

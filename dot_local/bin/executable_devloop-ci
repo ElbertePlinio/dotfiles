@@ -229,9 +229,21 @@ def same_job(record, live):
         require(record[key] == live[key], "target changed, check rollback")
 
 
+def has_rules(route):
+    result = sp.run(["gh", "api", "--paginate", "--slurp", route], timeout=30, capture_output=True)
+    if result.returncode:
+        unavailable = b"Upgrade to GitHub Pro or make this repository public to enable this feature."
+        if unavailable in result.stderr and b"(HTTP 403)" in result.stderr:
+            return False
+        raise ValueError("cannot verify GitHub rules")
+    return any(json.loads(result.stdout))
+
+
 def can_switch(info):
     prefix = "repos/" + info["repo"]
     require(not pages(prefix + "/branches?protected=true"), "protected branch present")
+    require(not has_rules(prefix + "/rulesets?includes_parents=true"), "ruleset present")
+    require(not has_rules(prefix + "/rules/branches/" + info["branch"]), "branch rules present")
     # Only single-workflow repositories. This also excludes downstream workflow_run jobs.
     workflows = api(prefix + "/actions/workflows?per_page=100")
     require(workflows["total_count"] == 1 and workflows["workflows"][0]["id"] == info["workflow_id"],
@@ -245,28 +257,74 @@ def can_switch(info):
             "enable the CI timer before cutover")
 
 
-def trusted_pulls(info):
+def pulls(info):
     if not JOBS[info["blob"]][3]:
         return []
-    pulls = pages("repos/" + info["repo"] + "/pulls?state=open")
-    for pr in pulls:
-        require(pr["user"]["login"] == "ElbertePlinio" and pr["head"]["repo"] and
-                pr["head"]["repo"]["id"] == info["repo_id"], "external PR requires GitHub")
-        require(pr["base"]["ref"] == info["branch"] and pr["base"]["sha"] == info["sha"],
-                "PR requires a different base")
-    return pulls
+    return pages("repos/" + info["repo"] + "/pulls?state=open")
 
 
-def run_targets(info, previous=None):
-    results = {}
-    pulls = trusted_pulls(info)
-    for pr in [None, *pulls]:
-        key = pr["head"]["sha"] if pr else info["sha"]
-        if previous and previous.get("sha") == info["sha"] and key in previous.get("passed", {}):
-            results[key] = previous["passed"][key]
-        else:
-            results[key] = verify(info, pr)
-    return results
+def eligible(info, pr):
+    return (pr["user"]["login"] == "ElbertePlinio" and pr["head"]["repo"] is not None
+            and pr["head"]["repo"]["id"] == info["repo_id"] and pr["base"]["ref"] == info["branch"])
+
+
+def report(info, sha, state):
+    require(re.fullmatch("[a-f0-9]{40}", sha), "invalid commit")
+    call("gh", "api", "--method", "POST", f"repos/{info['repo']}/statuses/{sha}",
+         "-f", "context=devloop-ci", "-f", "state=" + state,
+         "-f", "description=SSH worker / " + info["workflow"] + " / base " + info["sha"][:12])
+
+
+def fingerprint(info):
+    tool = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    if JOBS[info["blob"]][1] == AUDIT:
+        tool += (STATE / "audit-image").read_text().strip()
+    return tool + remote()[-1]
+
+
+def attempt(record, pr, retry):
+    key = "main" if pr is None else str(pr["number"])
+    sha = pr["head"]["sha"] if pr else record["sha"]
+    previous = record["results"].get(key, {})
+    allowed = pr is None or eligible(record, pr)
+    if previous.get("sha") == sha and previous.get("allowed") == allowed:
+        if previous.get("reported") and (not retry or previous["state"] == "success"):
+            return previous
+    publish = record["mode"] == "local" and pr is not None
+    if publish and allowed:
+        report(record, sha, "pending")
+    result = dict(sha=sha, allowed=allowed, state="error", checked=time.time())
+    if allowed:
+        try:
+            result["tree"] = verify(record, pr)
+            result["state"] = "success"
+        except (ValueError, sp.SubprocessError, OSError) as error:
+            result.update(state="failure", reason=str(error) if type(error) is ValueError else type(error).__name__)
+    else:
+        result["reason"] = "unsupported PR source or base"
+    if publish:
+        report(record, sha, result["state"])
+    result["reported"] = True
+    return result
+
+
+def run_targets(path, record, retry=False):
+    # Save the default result before looking up PRs. A conflict must not block a nightly.
+    results = record["results"]
+    results["main"] = attempt(record, None, retry)
+    save(path, record)
+    failed = results["main"]["state"] != "success"
+    for pr in pulls(record):
+        key = str(pr["number"])
+        try:
+            results[key] = attempt(record, pr, retry)
+        except (ValueError, sp.SubprocessError, OSError):
+            results[key] = dict(sha=pr["head"]["sha"], state="error", reason="status unavailable")
+        save(path, record)
+        if results[key]["state"] != "success":
+            print(record["repo"], "PR", key, results[key]["state"], file=sys.stderr)
+            failed = True
+    require(not failed, "failed or refused revision, inspect devloop-ci status")
 
 
 def change(record, path, enable):
@@ -292,20 +350,24 @@ def enroll(repo, name, apply, shadow=False):
     info = describe(repo, name)
     require(info["state"] == "active", "workflow inactive")
     if shadow:
-        passed = run_targets(info)
-        save(path, dict(info, passed=passed, mode="shadow", checked=time.time()))
+        run_targets(path, dict(info, results={}, mode="shadow", runner=fingerprint(info)))
         return
     can_switch(info)
     if not apply:
         print("Dry run. Would test and switch", repo, name)
         return
-    passed = run_targets(info)
+    require(not pulls(info), "switch only with no open PRs")
+    record = dict(info, results={}, mode="shadow", runner=fingerprint(info))
+    main = attempt(record, None, False)
+    require(main["state"] == "success", "default branch test failed")
+    record["results"]["main"] = main
     can_switch(info)
+    require(not pulls(info), "new PR, switch cancelled")
     require(info == describe(repo, name), "head, workflow or state changed")
-    change(dict(info, passed=passed, checked=time.time()), path, False)
+    change(record, path, False)
 
 
-def refresh(path, record):
+def refresh(path, record, retry=False):
     if record["mode"] not in ("local", "shadow"):
         require(record["mode"] == "restored", "interrupted change, run rollback")
         return
@@ -314,8 +376,13 @@ def refresh(path, record):
     local = record["mode"] == "local"
     expected = "disabled_manually" if local else "active"
     require(info["state"] == expected, "workflow state changed")
-    passed = run_targets(info, record)
-    save(path, dict(info, mode=record["mode"], passed=passed, checked=time.time()))
+    if local:
+        can_switch(info)
+    runner = fingerprint(info)
+    if record["sha"] != info["sha"] or record["runner"] != runner:
+        record["results"] = {}
+    record.update(info, runner=runner)
+    run_targets(path, record, retry)
 
 
 def rollback(path, record, apply):
@@ -338,19 +405,23 @@ def rollback(path, record, apply):
 
 
 def process(path, args):
+    label = path.stem[:10]
     try:
         record = json.loads(path.read_text())
+        label = record["repo"] + " " + record["workflow"]
         if args.repo and record["repo"] != args.repo:
             return 0
         if args.command == "rollback":
             rollback(path, record, args.apply)
-        elif args.command == "poll":
-            refresh(path, record)
+        elif args.command in ("poll", "retry"):
+            refresh(path, record, args.command == "retry")
         else:
             print(record["repo"], record["workflow"], record["mode"], record["sha"])
+            for ref, result in record["results"].items():
+                print(ref, result["sha"][:12], result["state"], result.get("reason", ""))
         return 0
     except (OSError, ValueError, sp.SubprocessError, KeyError, TypeError) as error:
-        print(path.stem[:10], error if type(error) is ValueError else type(error).__name__, file=sys.stderr)
+        print(label, error if type(error) is ValueError else type(error).__name__, file=sys.stderr)
         return 1
 
 
@@ -365,7 +436,10 @@ def green(repo, sha):
     for path in STATE.glob("*.json"):
         record = json.loads(path.read_text())
         if record["repo"] == repo and record["mode"] == "local":
-            require(record["sha"] == sha == record["passed"].get(sha), "pending or untested revision")
+            main = record["results"]["main"]
+            require(record["sha"] == sha == main.get("tree") and main["state"] == "success", "untested revision")
+            require(record["runner"] == fingerprint(record), "worker changed")
+            can_switch(record)
             live = describe(repo, record["workflow"])
             same_job(record, live)
             require(live["sha"] == sha and live["state"] == "disabled_manually", "stale result")
@@ -376,8 +450,10 @@ def green(repo, sha):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("test", "track", "disable", "green", "status", "rollback", "poll", "prepare"):
+    for name in ("test", "track", "disable", "green", "status", "rollback", "poll", "retry", "prepare"):
         sub = commands.add_parser(name)
+        if name == "retry":
+            sub.add_argument("repo")
         if name == "green":
             sub.add_argument("repo")
             sub.add_argument("sha")

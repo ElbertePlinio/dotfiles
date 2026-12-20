@@ -22,7 +22,7 @@ class Routing(unittest.TestCase):
         self.live = {"state": "active", "path": ".github/workflows/ci.yml"}
         self.writes = []
         self.pages = Mock(return_value=[])
-        env = patch.dict(module, STATE=self.root, HOME=self.root, api=self.api, pages=self.pages,
+        env = patch.dict(module, STATE=self.root, has_rules=lambda _: False, fingerprint=lambda _: "worker", HOME=self.root, api=self.api, pages=self.pages,
                          owned=lambda repo: {"id": 1}, describe=lambda *_: self.job.copy(),
                          call=lambda *args: "active" if "is-active" in args else "enabled",
                          filename=lambda *_: self.path)
@@ -63,9 +63,7 @@ class Routing(unittest.TestCase):
         self.pages.return_value = [{"name": "production"}]
         with self.assertRaises(ValueError):
             ci["can_switch"](self.job)
-        self.pages.return_value = [{"user": {"login": "other"}}]
-        with self.assertRaises(ValueError):
-            ci["trusted_pulls"](self.job)
+        self.assertFalse(ci["eligible"](self.job, {"user": {"login": "other"}}))
         self.pages.return_value = []
         with patch.dict(module, describe=Mock(side_effect=[self.job, dict(self.job, sha="c"*40)]),
                         verify=Mock(return_value=self.sha)), self.assertRaises(ValueError):
@@ -78,3 +76,23 @@ class Routing(unittest.TestCase):
                 ci["owned"](repo)
         with self.assertRaises(ValueError):
             ci["same_job"](self.job, dict(self.job, blob="e"*40))
+
+    def test_failed_pr_cannot_starve_main_or_loop_forever(self):
+        pr = dict(number=17, user={"login": "ElbertePlinio"}, base={"ref": "main", "sha": "d" * 40},
+                  head={"sha": "b" * 40, "repo": {"id": 1}})
+        self.job["state"] = "disabled_manually"
+        record = dict(self.job, mode="local", results={}, runner="worker")
+        verify = Mock(side_effect=[self.sha, ValueError("conflict"), "f" * 40])
+        status = Mock()
+        with patch.dict(module, pulls=lambda _: [pr], verify=verify, report=status):
+            for _ in range(2):
+                with self.assertRaises(ValueError):
+                    ci["refresh"](self.path, record)
+            self.assertEqual(verify.call_count, 2)
+            ci["green"]("pickforge/test", self.sha)
+            self.assertEqual(status.call_args.args[-1], "failure")
+            ci["refresh"](self.path, record, True)
+            self.assertEqual(status.call_args.args[-1], "success")
+            self.assertEqual(verify.call_count, 3)
+            with patch.dict(module, has_rules=lambda _: True), self.assertRaises(ValueError):
+                ci["green"]("pickforge/test", self.sha)
