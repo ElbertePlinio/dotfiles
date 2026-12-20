@@ -41,8 +41,22 @@ bun run check
 bun run lint
 bun run test
 bun run build"""
+RUST = "rust@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d"
+
+
+def rust_steps(package):
+    manifest = f" --manifest-path packages/{package}/Cargo.toml"
+    steps = ["export CARGO_HOME=/tmp/cargo", "cargo fmt" + manifest + " --check",
+             "cargo clippy" + manifest + " --all-targets -- -D warnings", "cargo test" + manifest]
+    if package == "cli_ui":
+        steps.append("cargo run" + manifest + " --example generate_snippets -- --check")
+    return "\n".join(steps)
+
+
 # Exact reviewed Git blobs. Never execute workflow YAML or interpolate repository input into SSH.
 JOBS = {
+    "6cd7728f6295fe6a63c58da475a539372359156e": (RUST, rust_steps("cli_ui"), "main", True),
+    "cd43905985ba5bce614c870b24fc9f0d7f316114": (RUST, rust_steps("ui_tokens"), "main", True),
     "3ccdb84c0a3c1c054a65bd6acc8712ec2b12f228": (NODE, AUDIT, "main", True),
     "964d449959b4c84ae991813c6d0db08c97da3f20": (NODE, AUDIT, "master", True),
     "99d4cccdf9ec270a2f9460f903781f81a22c5528": (NODE, AUDIT, "main", True),
@@ -112,11 +126,18 @@ def remote():
     return [*ssh, host]
 
 
-def execute(source, blob):
+def job_image(blob):
     image, steps, _, _ = JOBS[blob]
-    if steps == AUDIT:
-        image = (STATE / "audit-image").read_text().strip()
+    if steps == AUDIT or image == RUST:
+        path = "audit-image" if steps == AUDIT else "rust-image"
+        image = (STATE / path).read_text().strip()
         require(re.fullmatch("sha256:[0-9a-f]{64}", image), "run devloop-ci prepare")
+    return image
+
+
+def execute(source, blob):
+    image = job_image(blob)
+    steps = JOBS[blob][1]
     script = """set -eo pipefail
 cd "$(mktemp -d)"
 mkdir src && cd src
@@ -204,6 +225,15 @@ def prepare():
                                 stdin=archive, timeout=360).decode().strip()
         require(re.fullmatch("sha256:[0-9a-f]{64}", image), "unexpected Docker image")
         (STATE / "audit-image").write_text(image)
+    # The prepared image contains the toolchain only, no repository files.
+    rust = call(*remote(), f"""set -e
+cid=$(docker create --network=devloop-ci {RUST} rustup component add rustfmt clippy)
+trap 'docker rm -f "$cid" >/dev/null' EXIT
+docker start -a "$cid" >&2
+test "$(docker inspect -f '{{{{.State.ExitCode}}}}' "$cid")" = 0
+docker commit "$cid" """.rstrip(), timeout=360)
+    require(re.fullmatch("sha256:[0-9a-f]{64}", rust), "unexpected Rust image")
+    (STATE / "rust-image").write_text(rust)
 
 
 def save(path, value):
@@ -277,9 +307,7 @@ def report(info, sha, state):
 
 def fingerprint(info):
     tool = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
-    if JOBS[info["blob"]][1] == AUDIT:
-        tool += (STATE / "audit-image").read_text().strip()
-    return tool + remote()[-1]
+    return tool + job_image(info["blob"]) + remote()[-1]
 
 
 def attempt(record, pr, retry):
