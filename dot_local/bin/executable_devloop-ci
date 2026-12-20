@@ -54,10 +54,43 @@ def rust_steps(package):
     return "\n".join(steps)
 
 
+LINT = "d2e87423ca457bc16bdb458c2368346b29026667"
+COVERAGE = "25910acee7c6ce2433ddec13bdfa66ca81836fe1"
+CLI_UI = "6cd7728f6295fe6a63c58da475a539372359156e"
+UI_TOKENS = "cd43905985ba5bce614c870b24fc9f0d7f316114"
+JOD = "node@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e"
+BUN_COVERAGE = "oven/bun@sha256:8956c7667fa17beb6e3c664115e66bdacfe502da5d99603626e74c197bdef160"
+
+# These siblings have independent triggers. Check the entire reviewed set on every poll.
+LINT_FILES = {"linting.yaml": LINT, "tests.yaml": "840b061ac82aa1db19a2e2592f6caf4afe906718"}
+RUST_FILES = {
+    "cli-ui.yml": CLI_UI, "ui-tokens.yml": UI_TOKENS,
+    "ci.yml": "7ab10c94c8393c681d3c40678c1ed28e2946cfeb",
+    "brand-examples.yml": "4b6ecde6c3338ac912a050537cf288da42dd1d38",
+    "flutter-brand.yml": "5f645f9673c93a18c39a86424931e593226ffe8f",
+    "publish.yml": "04e3355722e9a21b9a4f3635b51f6642969c37d3",
+    "starters.yml": "d0cf068413bb81dc9e958e324f187ab1a29e8aed",
+}
+MIXED = {LINT: LINT_FILES, CLI_UI: RUST_FILES, UI_TOKENS: RUST_FILES}
+
+
 # Exact reviewed Git blobs. Never execute workflow YAML or interpolate repository input into SSH.
 JOBS = {
-    "6cd7728f6295fe6a63c58da475a539372359156e": (RUST, rust_steps("cli_ui"), "main", True),
-    "cd43905985ba5bce614c870b24fc9f0d7f316114": (RUST, rust_steps("ui_tokens"), "main", True),
+    LINT: (JOD, """npm ci
+npm run lint:eslint
+npm run lint:prettier
+export DATABASE_URL='not needed' INFOBIP_API_KEY='not needed' INFOBIP_BASE_URL='not needed'
+export INFOBIP_VOUCHER_BURNER_APP_ID='not needed' INFOBIP_VOUCHER_BURNER_TEMPLATE_ID='not needed'
+npm run lint:svelte""", "main", True),
+    COVERAGE: (NODE, """bun install --frozen-lockfile
+bun run check
+bun run test:run
+rc=0
+bun run test:coverage || rc=$?
+bun run build
+exit "$rc" """, "main", True),
+    CLI_UI: (RUST, rust_steps("cli_ui"), "main", True),
+    UI_TOKENS: (RUST, rust_steps("ui_tokens"), "main", True),
     "3ccdb84c0a3c1c054a65bd6acc8712ec2b12f228": (NODE, AUDIT, "main", True),
     "964d449959b4c84ae991813c6d0db08c97da3f20": (NODE, AUDIT, "master", True),
     "99d4cccdf9ec270a2f9460f903781f81a22c5528": (NODE, AUDIT, "main", True),
@@ -183,11 +216,45 @@ def ensure_boat():
         boat_ready = True
 
 
-def execute(source, blob):
+def coverage_image():
+    # The Bun-only image has a node shim. Vitest coverage needs the actual V8 runtime.
+    recipe = f"""FROM {BUN_COVERAGE} AS bun
+FROM {NODE}
+COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
+RUN node --version && bun --version
+"""
+    result = sp.check_output([*remote(), "docker build --quiet -"], input=recipe.encode(),
+                             stderr=sp.DEVNULL, timeout=240).decode().strip()
+    require(re.fullmatch("sha256:[0-9a-f]{64}", result), "invalid coverage image")
+    return result
+
+
+def collect_coverage(argv, source, revision):
+    # Never unpack worker files here. Limit the local SSH writer even if the worker misbehaves.
+    require(re.fullmatch("[a-f0-9]{40}", revision), "invalid coverage revision")
+    with tempfile.NamedTemporaryFile(dir=STATE) as output:
+        result = sp.run(["prlimit", "--fsize=33554432", "--", *argv], stdin=source,
+                        stdout=output, stderr=sp.DEVNULL, timeout=1320)
+        size = output.tell()
+        output.seek(0)
+        valid = 20 < size < 33554432 and output.read(2) == bytes.fromhex("1f8b")
+        if valid:
+            link = Path(output.name + ".ready")
+            os.link(output.name, link)
+            os.replace(link, STATE / f"coverage-{revision}.tar.gz")
+        require(result.returncode == 0, f"worker failed ({result.returncode})")
+        require(valid, "missing or oversized coverage archive")
+
+
+def execute(source, blob, revision):
     ensure_boat()
-    image = job_image(blob)
+    image = coverage_image() if blob == COVERAGE else job_image(blob)
     require(image is not None, "run devloop-ci prepare")
     steps = JOBS[blob][1]
+    if blob == COVERAGE:
+        steps = """exec 3>&1 >/dev/null
+trap 'if test -s coverage/lcov.info; then tar -czf - coverage >&3 || exit 1; fi' EXIT
+""" + steps
     script = """set -eo pipefail
 cd "$(mktemp -d)"
 mkdir src && cd src
@@ -198,6 +265,8 @@ tar -xzf -
            "--memory=6g", "--cpus=4", "-e", "HOME=/tmp", "-e", "CI=true",
            "--entrypoint", "/usr/bin/timeout", image, "1200", "bash", "-c", script]
     source.seek(0)
+    if blob == COVERAGE:
+        return collect_coverage([*remote(), shlex.join(cmd)], source, revision)
     # The worker receives the archive on stdin, never a GitHub token or .git directory.
     # Discard job logs, which can include private source, terminal codes and credentials.
     result = sp.run([*remote(), shlex.join(cmd)], stdin=source, stdout=sp.DEVNULL,
@@ -244,7 +313,7 @@ def verify(info, pull=None):
         require(0 < source.tell() <= 512 * 1024**2, "invalid source archive size")
         sent = time.monotonic()
         size = source.tell()
-        execute(source, info["blob"])
+        execute(source, info["blob"], revision)
     print(f"checkout {sent-start:.1f}s, {size} bytes, worker {time.monotonic()-sent:.1f}s")
     print(info["repo"], info["workflow"], revision[:12], "passed", flush=True)
     return revision
@@ -318,15 +387,67 @@ def has_rules(route):
     return any(json.loads(result.stdout))
 
 
-def can_switch(info):
-    prefix = "repos/" + info["repo"]
-    require(not pages(prefix + "/branches?protected=true"), "protected branch present")
+def check_protection(info, prefix):
+    protected = pages(prefix + "/branches?protected=true")
+    blob = info["blob"]
+    if blob == COVERAGE or blob in (CLI_UI, UI_TOKENS):
+        coverage = blob == COVERAGE
+        branches = {"main", "develop"} if coverage else {"main"}
+        require({b["name"] for b in protected} == branches, "protected branches changed")
+        required = set() if coverage else {"check", "Gitleaks", "Dependency audit"}
+        for branch in protected:
+            checks = branch["protection"]["required_status_checks"]
+            require(set(checks["contexts"]) == required and
+                    {item["context"] for item in checks["checks"]} == required,
+                    "required checks changed")
+        if coverage:
+            rulesets = pages(prefix + "/rulesets?includes_parents=true")
+            require(len(rulesets) == 2, "unexpected rulesets")
+            for item in rulesets:
+                require(item["source_type"] == "Repository" and item["target"] == "branch"
+                        and item["enforcement"] == "active", "unexpected ruleset")
+                rules = api(prefix + "/rulesets/" + str(int(item["id"])))["rules"]
+                require({rule["type"] for rule in rules} == {"deletion", "non_fast_forward", "pull_request"},
+                        "ruleset changed")
+            return
+    else:
+        require(not protected, "protected branch present")
     require(not has_rules(prefix + "/rulesets?includes_parents=true"), "ruleset present")
     require(not has_rules(prefix + "/rules/branches/" + info["branch"]), "branch rules present")
-    # Only single-workflow repositories. This also excludes downstream workflow_run jobs.
-    workflows = api(prefix + "/actions/workflows?per_page=100")
-    require(workflows["total_count"] == 1 and workflows["workflows"][0]["id"] == info["workflow_id"],
-            "other workflows require GitHub")
+
+
+def check_workflows(info, prefix):
+    data = api(prefix + "/actions/workflows?per_page=100")
+    workflows = data["workflows"]
+    require(data["total_count"] == len(workflows), "incomplete workflow list")
+    expected = MIXED.get(info["blob"])
+    if not expected:
+        require(len(workflows) == 1 and workflows[0]["id"] == info["workflow_id"],
+                "other workflows require GitHub")
+        return
+    files = api(prefix + "/contents/.github/workflows?ref=" + info["sha"])
+    require({f["name"]: f["sha"] for f in files} == expected and
+            expected.get(info["workflow"]) == info["blob"], "reviewed workflow set changed")
+    require(len(workflows) == len(expected) and
+            {w["path"] for w in workflows} == {".github/workflows/" + name for name in expected},
+            "registered workflows changed")
+    for workflow in workflows:
+        name = Path(workflow["path"]).name
+        if name == info["workflow"]:
+            require(workflow["id"] == info["workflow_id"], "workflow replaced")
+        elif workflow["state"] != "active":
+            require(expected[name] in MIXED and workflow["state"] == "disabled_manually",
+                    "required sibling unavailable")
+            sibling = json.loads(filename(info["repo"], name).read_text())
+            require(sibling["mode"] == "local" and sibling["repo_id"] == info["repo_id"]
+                    and sibling["workflow_id"] == workflow["id"] and sibling["blob"] == expected[name],
+                    "sibling not managed locally")
+
+
+def can_switch(info):
+    prefix = "repos/" + info["repo"]
+    check_protection(info, prefix)
+    check_workflows(info, prefix)
     config = HOME / ".config/devloop/release/prepare.py"
     if config.exists():
         require(info["repo"] not in config.read_text(), "release gate still requires Actions")
@@ -349,8 +470,9 @@ def eligible(info, pr):
 
 def report(info, sha, state):
     require(re.fullmatch("[a-f0-9]{40}", sha), "invalid commit")
+    context = "devloop-ci" + ("/" + info["workflow"] if info["blob"] in MIXED else "")
     call("gh", "api", "--method", "POST", f"repos/{info['repo']}/statuses/{sha}",
-         "-f", "context=devloop-ci", "-f", "state=" + state,
+         "-f", "context=" + context, "-f", "state=" + state,
          "-f", "description=SSH worker / " + info["workflow"] + " / base " + info["sha"][:12])
 
 
@@ -515,6 +637,7 @@ def green(repo, sha):
     for path in STATE.glob("*.json"):
         record = json.loads(path.read_text())
         if record["repo"] == repo and record["mode"] == "local":
+            require(record["blob"] not in MIXED, "partial CI cannot replace the repository gate")
             main = record["results"]["main"]
             require(record["sha"] == sha == main.get("tree") and main["state"] == "success", "untested revision")
             require(main.get("runner") == fingerprint(record), "worker changed")

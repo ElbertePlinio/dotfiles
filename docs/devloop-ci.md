@@ -40,8 +40,19 @@ current head and owner PRs again before it changes GitHub. Rollback without
 workflows before stopping the timer. It also reconciles interrupted switches.
 
 Only reviewed workflow blobs have recipes. A change to the workflow needs a new
-review. Keep mixed workflows, protected checks, releases, signing, OIDC, Windows
-and ARM on GitHub. Run `devloop-ci retry OWNER/REPO` for a failed check after fixing a worker.
+review. Keep required checks, releases, signing, OIDC, Windows and ARM on GitHub.
+A repository with several workflows needs an exact match for every reviewed file.
+The controller checks that the other workflows remain active or have a matching
+local record. Each migrated workflow gets a separate PR status. A partial result
+cannot replace the nightly gate. If a workflow or a protection changes, review
+the difference and restore the affected workflow before relying on GitHub CI.
+
+The coverage job uses Node and Bun together. Reports stay on the controller in
+`~/.local/state/devloop-ci/coverage-<revision>.tar.gz`. Use the tested merge tree
+for a PR. The worker can supply untrusted content. The controller never unpacks it.
+The archive must be smaller than 32 MiB. A failed coverage check still fails CI.
+
+Run `devloop-ci retry OWNER/REPO` for a failed check after fixing a worker.
 Failures stay recorded until you retry or change the revision. Restore Actions for contributions from other authors and
 rerun their checks there. CI refuses those PRs. For owner PRs it tests the
 merge tree and records both revisions locally. The nightly gate requires

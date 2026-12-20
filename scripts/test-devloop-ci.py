@@ -17,8 +17,9 @@ class Routing(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.path = self.root / "job.json"
         self.sha = "a" * 40
+        audit = next(key for key, job in ci["JOBS"].items() if job[1] == ci["AUDIT"])
         self.job = dict(repo="pickforge/test", workflow="ci.yml", workflow_id=7, repo_id=1,
-                        sha=self.sha, blob=next(iter(ci["JOBS"])), branch="main", state="active")
+                        sha=self.sha, blob=audit, branch="main", state="active")
         self.live = {"state": "active", "path": ".github/workflows/ci.yml"}
         self.writes = []
         self.pages = Mock(return_value=[])
@@ -145,3 +146,71 @@ class Routing(unittest.TestCase):
         images = dict(audit="sha256:" + "b"*64, rust="sha256:" + "c"*64)
         ci["save"](self.root / "images", images)
         self.assertEqual(ci["prepared_images"](), (images["audit"], images["rust"]))
+
+    def test_sibling_change_stops_local_checks_and_partial_success_never_unlocks_a_release(self):
+        self.job.update(blob=ci["LINT"], workflow="linting.yaml")
+        files = [dict(name=k, sha=v) for k, v in ci["LINT_FILES"].items()]
+        workflows = [dict(path=".github/workflows/" + f["name"], state="active", id=7+i)
+                     for i, f in enumerate(files)]
+
+        def api(path):
+            return files if "/contents/" in path else dict(total_count=2, workflows=workflows)
+
+        with patch.dict(module, api=api):
+            ci["can_switch"](self.job)
+            with patch.dict(workflows[1], state="disabled_manually"), self.assertRaises(ValueError):
+                ci["can_switch"](self.job)
+            with patch.dict(files[1], sha="f"*40), self.assertRaises(ValueError):
+                ci["can_switch"](self.job)
+            ci["save"](self.path, dict(self.job, mode="local", results={}))
+            with self.assertRaisesRegex(ValueError, "partial CI"):
+                ci["green"](self.job["repo"], self.sha)
+
+    def test_required_checks_cannot_be_added_to_review_only_rules(self):
+        self.job.update(blob=ci["COVERAGE"])
+        checks = dict(checks=[], contexts=[])
+        branches = [dict(name=name, protection=dict(required_status_checks=checks))
+                    for name in ("main", "develop")]
+        sets = [dict(id=n, source_type="Repository", target="branch", enforcement="active") for n in (1, 2)]
+        rules = [dict(type=t) for t in ("deletion", "non_fast_forward", "pull_request")]
+        self.pages.side_effect = lambda path: branches if "branches?" in path else sets
+        with patch.dict(module, api=lambda path: {"rules": rules}):
+            ci["check_protection"](self.job, "repos/test")
+            with patch.dict(checks, contexts=["test"]), self.assertRaises(ValueError):
+                ci["check_protection"](self.job, "repos/test")
+            rules.append(dict(type="required_status_checks"))
+            with self.assertRaises(ValueError):
+                ci["check_protection"](self.job, "repos/test")
+
+    def test_two_local_jobs_have_distinct_statuses_and_need_managed_siblings(self):
+        files = [dict(name=k, sha=v) for k, v in ci["RUST_FILES"].items()]
+        workflows = [dict(path=".github/workflows/" + f["name"], state="active", id=7+i)
+                     for i, f in enumerate(files)]
+        workflows[1]["state"] = "disabled_manually"
+        self.job.update(blob=ci["CLI_UI"], workflow="cli-ui.yml")
+        post = Mock()
+        api = Mock(side_effect=[dict(total_count=len(files), workflows=workflows), files]*2)
+        with patch.dict(module, api=api, call=post):
+            with self.assertRaises(FileNotFoundError):
+                ci["check_workflows"](self.job, "repos/test")
+            sibling = dict(self.job, mode="local", workflow_id=8, workflow="ui-tokens.yml", blob=ci["UI_TOKENS"])
+            ci["save"](self.path, sibling)
+            ci["check_workflows"](self.job, "repos/test")
+            for job in [self.job, sibling]:
+                ci["report"](job, self.sha, "success")
+            contexts = [arg for item in post.call_args_list for arg in item.args if arg.startswith("context=")]
+            self.assertEqual(contexts, ["context=devloop-ci/cli-ui.yml", "context=devloop-ci/ui-tokens.yml"])
+
+    def test_coverage_worker_cannot_mask_a_failed_test_or_claim_success_without_a_report(self):
+        def run(argv, stdin, stdout, **kwargs):
+            self.assertEqual(argv[:3], ["prlimit", "--fsize=33554432", "--"])
+            stdout.write(bytes.fromhex("1f8b") + bytes(30))
+            return Mock(returncode=1)
+
+        with patch("subprocess.run", side_effect=run), self.assertRaisesRegex(ValueError, "worker failed"):
+            ci["collect_coverage"](["ssh"], None, self.sha)
+        report = self.root / f"coverage-{self.sha}.tar.gz"
+        self.assertEqual(report.stat().st_mode & 0o077, 0)
+        with patch("subprocess.run", return_value=Mock(returncode=0)), self.assertRaisesRegex(ValueError, "missing"):
+            ci["collect_coverage"](["ssh"], None, self.sha)
+        self.assertEqual(report.stat().st_size, 32)
