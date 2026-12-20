@@ -96,3 +96,27 @@ class Routing(unittest.TestCase):
             self.assertEqual(verify.call_count, 3)
             with patch.dict(module, has_rules=lambda _: True), self.assertRaises(ValueError):
                 ci["green"]("pickforge/test", self.sha)
+
+    def test_boat_recovers_once_without_touching_another_worker(self):
+        for name in ("audit-image", "rust-image"):
+            (self.root / name).write_text("sha256:" + "a" * 64)
+        call = Mock(side_effect=[ValueError("offline"), "", "", "missing"])
+        prepare = Mock()
+        with patch.dict(module, remote=lambda: ["ssh", "t3-boat-vm"], boat_ready=None,
+                        call=call, prepare=prepare):
+            with patch.dict(module, remote=lambda: ["ssh", "mini-pc"]):
+                ci["ensure_boat"]()
+                call.assert_not_called()
+            ci["ensure_boat"]()
+            ci["ensure_boat"]()
+            self.assertEqual(call.call_args_list[1].args, ("t3-workers", "start", "boat"))
+            self.assertEqual(call.call_count, 4)
+            prepare.assert_called_once_with()
+
+    def test_refused_start_blocks_other_jobs_in_the_same_poll(self):
+        call = Mock(side_effect=ValueError("not available"))
+        with patch.dict(module, remote=lambda: ["ssh", "t3-boat-vm"], boat_ready=None, call=call):
+            for _ in range(2):
+                with self.assertRaises(ValueError):
+                    ci["ensure_boat"]()
+            self.assertEqual(call.call_count, 2)

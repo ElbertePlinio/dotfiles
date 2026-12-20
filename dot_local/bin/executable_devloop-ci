@@ -11,6 +11,7 @@ import shlex
 import subprocess as sp
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from urllib.parse import quote
@@ -135,7 +136,38 @@ def job_image(blob):
     return image
 
 
+# The command runs once per timer tick. Parallel jobs share one cold start.
+boat_lock = threading.Lock()
+boat_ready = None
+
+
+def ensure_boat():
+    global boat_ready
+    if remote()[-1] != "t3-boat-vm":
+        return
+    with boat_lock:
+        if boat_ready is not None:
+            require(boat_ready, "Boat unavailable, check the worker and retry")
+            return
+        boat_ready = False
+        # A resumed VM gets a new host key. Only t3-workers can verify it with Boat.
+        probe = "docker info >/dev/null"
+        try:
+            call(*remote(), probe, timeout=20)
+        except (ValueError, sp.TimeoutExpired):
+            call("t3-workers", "start", "boat", timeout=240)
+            call(*remote(), probe, timeout=30)
+        images = [(STATE / name).read_text().strip() for name in ("audit-image", "rust-image")]
+        require(all(re.fullmatch("sha256:[0-9a-f]{64}", image) for image in images), "invalid worker images")
+        check = ("docker network inspect devloop-ci >/dev/null 2>&1 && "
+                 f"docker image inspect {images[0]} {images[1]} >/dev/null 2>&1 || echo missing")
+        if call(*remote(), check, timeout=30).strip() == "missing":
+            prepare()
+        boat_ready = True
+
+
 def execute(source, blob):
+    ensure_boat()
     image = job_image(blob)
     steps = JOBS[blob][1]
     script = """set -eo pipefail
