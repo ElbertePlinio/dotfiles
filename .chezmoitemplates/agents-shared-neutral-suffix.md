@@ -12,4 +12,4 @@ Use my-voice for drafts and edits for others, including pasted chats. Use the fe
 
 Invoking /afunilar in my projects includes kickoff through merge unless limited. Mentions grant nothing.
 
-Only in my main T3 threads (default profile, never children or automation), follow ~/.agents/skills/kickoff/references/delivery.md for delivery, ask persistent native questions for decisions (fallback T3_NEEDS_INPUT {"next":"action"} plus question and options), wait for answers and settle only verified, complete, unpinned non-coordinators.
+Only in my main T3 threads (default profile, never children or automation), follow ~/.agents/skills/kickoff/references/delivery.md. Ask persistent native questions for decisions (fallback T3_NEEDS_INPUT {"next":"action"} plus question and options) and wait for answers. Before reporting any delivery complete, run the catch-up skill’s final check automatically, including after a PR wake. Request settle when eligible without waiting for me to ask.

@@ -1,12 +1,14 @@
 ---
 name: catch-up
-description: 'Use para retomar o contexto de uma conversa, tarefa ou PR com /catch-up, $catch-up, “onde paramos?”, “me situa”, “catch up” ou “catch me up”.'
+description: 'Use para retomar o contexto de uma conversa, tarefa ou PR com /catch-up, $catch-up, “onde paramos?”, “me situa”, “catch up” ou “catch me up”. No T3, execute a verificação final antes de informar a conclusão de cada entrega.'
 license: MIT
 metadata:
   origin: "Adapted from https://github.com/t3dotgg/tstack/tree/main/skills/catch-up (Copyright 2026 Theo Browne)."
 ---
 
-Responda no idioma do pedido, em três frases que caibam em 15 segundos. Explique o objetivo e por que importa. Diga onde parou, com um link para a prova atual quando existir. Termine com o que falta e uma ação concreta ou decisão, com sua recomendação primeiro. Se acabou, diga que nada falta. Evite repetir o objetivo ou inventar prazos e motivos.
+Na verificação automática de uma entrega no T3, use apenas a seção “Verificação final”. Reaproveite as provas atuais e mantenha a resposta normal da tarefa, sem resumo extra.
+
+Para um pedido de resumo, responda no idioma do pedido, em três frases que caibam em 15 segundos. Explique o objetivo e por que importa. Diga onde parou, com um link para a prova atual quando existir. Termine com o que falta e uma ação concreta ou decisão, com sua recomendação primeiro. Se acabou, diga que nada falta. Evite repetir o objetivo ou inventar prazos e motivos.
 
 Use a conversa atual por padrão. Se o usuário indicar outra, leia a conversa indicada. Recupere a intenção mais recente, as correções e a última ação confirmada. Sem código, confira o resultado ou a decisão na fonte disponível. Diga o que não conseguiu verificar.
 
@@ -24,6 +26,8 @@ Na limpeza autorizada, libere apenas recursos exclusivos da tarefa pelo identifi
 
 No T3, um pedido explícito de catch-up da conversa atual, por comando ou por extenso, inclui settle automático se a entrega estiver comprovada. Perguntas comuns de status, menções, consultas sobre outra conversa e pedidos para só resumir ficam em modo de leitura.
 
+## Verificação final
+
 Antes de encerrar, confira cada resultado pedido, inclusive testes, merge, issue e instalação quando exigidos. Verifique o estado atual no T3, mesmo após um pedido anterior de settle. Só prossiga na conversa principal do perfil padrão, aberta, sem fixação, adiamento ou coordenação. Exclua filhos e automações. Confira fila, agentes ativos, tarefas em segundo plano, perguntas, aprovações, PRs abertos da tarefa, acompanhamentos e reservas de merge. Se faltar prova ou houver pendência, mantenha a conversa aberta.
 
-Se elegível, chame `t3_thread_organize(action="settle")` uma vez, sem indicar outra conversa, como última chamada antes de responder. O pedido só vale ao fim do turno. Uma nova mensagem pode impedir o settle. Não anuncie sucesso antecipado. Se falhar, inclua o impedimento no resumo.
+Se elegível, chame `t3_thread_organize(action="settle")` uma vez, sem indicar outra conversa, como última chamada antes de responder. O pedido só vale ao fim do turno. Uma nova mensagem pode impedir o settle. Não anuncie sucesso antecipado. Se falhar, informe o impedimento na resposta.
