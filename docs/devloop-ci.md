@@ -16,7 +16,7 @@ For another Linux worker,
 set `DEVLOOP_CI_HOST` to its verified SSH alias in `~/.config/devloop/ci.env`.
 Export the same value for manual commands. Install Docker and verify the host key
 first. Run `devloop-ci prepare` after switching workers. This creates a CI network
-and builds the pinned dependency scanner image.
+and builds the scanner, Rust and Node coverage images.
 
 Enable the timer with `systemctl --user enable --now devloop-ci.timer`.
 The controller checks the latest default branch and eligible open PRs every
@@ -35,16 +35,34 @@ devloop-ci rollback --repo OWNER/REPO --apply
 
 Test runs the current default branch once. Track adds automatic runs and leaves
 GitHub active. Disable checks eligibility first. With `--apply` it tests the
-current head and owner PRs again before it changes GitHub. Rollback without
+default branch and refuses to switch while a matching PR is open. Rollback without
 `--apply` previews changes. Use `rollback --all --apply` to restore recorded
 workflows before stopping the timer. It also reconciles interrupted switches.
 
 Only reviewed workflow blobs have recipes. A change to the workflow needs a new
-review. Keep mixed workflows, protected checks, releases, signing, OIDC, Windows
-and ARM on GitHub. Run `devloop-ci retry OWNER/REPO` for a failed check after fixing a worker.
+review. Keep required checks, releases, signing, OIDC, Windows and ARM on GitHub.
+A repository with several workflows needs an exact match for every reviewed file.
+The controller checks that the other workflows remain active or have a matching
+local record. Each migrated workflow gets a separate PR status. A partial result
+cannot replace the nightly gate. If a workflow or a protection changes, review
+the difference. Rollback with `--repo` restores every managed workflow in the
+repository. A nightly needs each local result and, for a partial migration,
+a successful GitHub check. A timeout or failed local result blocks installation.
+
+The coverage job uses Node and Bun together. Reports stay on the controller in
+`~/.local/state/devloop-ci/coverage-<revision>.tar.gz`. Use the tested merge tree
+for a PR. Run `devloop-ci status` to see the tree and available report path,
+including a report from a failed test. The controller keeps the newest 20
+archives plus current reports for main and open PRs. The worker can supply
+untrusted content. The controller never unpacks it.
+The archive must be smaller than 32 MiB. A failed coverage check still fails CI.
+
+Run `devloop-ci retry OWNER/REPO` for a failed check after fixing a worker.
 Failures stay recorded until you retry or change the revision. Restore Actions for contributions from other authors and
 rerun their checks there. CI refuses those PRs. For owner PRs it tests the
-merge tree and records both revisions locally. The nightly gate requires
+merge tree and records both revisions locally. The coverage workflow also tests
+owner PRs into `develop` against its latest commit. Its push trigger covers only
+`main`. Restore GitHub before testing other bases. The nightly gate requires
 the exact default branch commit and still rejects failing GitHub checks.
 
 For a trusted iOS project, use the configured Brontes Mac from the checkout.
