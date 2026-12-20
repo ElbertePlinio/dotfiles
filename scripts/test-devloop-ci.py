@@ -120,3 +120,28 @@ class Routing(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     ci["ensure_boat"]()
             self.assertEqual(call.call_count, 2)
+
+    def test_new_image_belongs_to_the_revision_that_actually_ran(self):
+        worker = Mock(return_value="old")
+        record = dict(self.job, results={}, mode="shadow")
+        pr = dict(number=17, user={"login": "ElbertePlinio"}, base={"ref": "main"},
+                  head={"sha": "b" * 40, "repo": {"id": 1}})
+
+        def cold_start(info, pull):
+            worker.return_value = "new"
+            return self.sha
+
+        with patch.dict(module, fingerprint=worker, verify=Mock(side_effect=cold_start)):
+            record["results"]["main"] = dict(sha=self.sha, allowed=True, state="success", reported=True, runner="old")
+            record["results"]["17"] = ci["attempt"](record, pr, False)
+            self.assertEqual(record["results"]["main"]["runner"], "old")
+            record["results"]["main"] = ci["attempt"](record, None, False)
+            ci["attempt"](record, pr, False)
+            ci["attempt"](record, None, False)
+            self.assertEqual(module["verify"].call_count, 2)
+
+    def test_both_images_are_published_as_one_manifest(self):
+        self.assertIsNone(ci["prepared_images"]())
+        images = dict(audit="sha256:" + "b"*64, rust="sha256:" + "c"*64)
+        ci["save"](self.root / "images", images)
+        self.assertEqual(ci["prepared_images"](), (images["audit"], images["rust"]))
