@@ -2,6 +2,4 @@
 
 {{ template "agents-shared.md" . }}
 
-Use native Codex children for supported OpenAI work. In T3 use delegate_task for cross-provider work or options native children cannot set. Keep dispatch with the parent.
-
-{{ template "agents-shared-workspace-standards.md" . -}}
+Prefer nonempty AGENTS.override.md over AGENTS.md in the same directory. Use native Codex children for supported OpenAI work. In T3 use delegate_task for other providers or unsupported options. Keep dispatch with the parent.

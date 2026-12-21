@@ -5,7 +5,7 @@ import sys
 
 start = b"<!-- agent-config-sync:begin -->"
 end = b"<!-- agent-config-sync:end -->"
-body = {{ includeTemplate "agents-native.md" . | toJson }}
+body = {{ printf "%s\n\n%s" (includeTemplate "agents-native.md" . | trim) "Check nested AGENTS.md, GEMINI.md and .agents/rules on target paths. Honor triggers." | toJson }}
 policy = body.rstrip().encode() + b"\n"
 old = sys.stdin.buffer.read()
 

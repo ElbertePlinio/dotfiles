@@ -91,7 +91,8 @@ class Routes(unittest.TestCase):
         self.assertFalse(rank("critical", {k: {5: (1, 0.2)} for k in route["PROVIDERS"]}))
 
     def test_private_stale_ambiguous_or_malformed_samples(self):
-        now = datetime.now(timezone.utc)
+        # Use an exact millisecond so a float round trip cannot put the sample in the future.
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
         limits = [{"label": "Weekly (7-day)", "percent": 0.25,
                    "resetsAt": (now + timedelta(days=3.5)).isoformat()}]
         sample = {"schemaVersion":1, "id":"agy", "ready":True, "limitsStale":False,
