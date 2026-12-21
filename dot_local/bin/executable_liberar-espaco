@@ -182,7 +182,7 @@ if [ -f "$LOG_DIR/preservar-midia" ] || { [ "$MEDIA" = 0 ] && [ ! -f "$LOG_DIR/l
         }
       fi
     fi
-  else
+  elif [ -d /mnt/Dados ]; then
     avisar "O disco de dados não está montado."
   fi
 else

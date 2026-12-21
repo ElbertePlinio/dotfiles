@@ -394,6 +394,7 @@ def main():
     if args.action == "renew" and args.product not in APPS:
         parser.error("renew requires one named app")
     keys = [args.product] if args.product else APPS
+    STATE.mkdir(parents=True, exist_ok=True)
     with (STATE/"stable.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         failed = False

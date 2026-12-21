@@ -6,6 +6,6 @@ if ! command -v claude >/dev/null 2>&1; then
   exit 0
 fi
 
-if claude mcp get sentry >/dev/null 2>&1; then
+if claude mcp get sentry 2>/dev/null | grep -q 'Scope: User config'; then
   claude mcp remove --scope user sentry >/dev/null
 fi

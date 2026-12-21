@@ -39,7 +39,7 @@ quota_para_pct() {
     printf '%s' '-'
     return 0
   fi
-  us=$(systemd-analyze timespan "$val" 2>/dev/null | awk '/μs:/ {print $2; exit}')
+  us=$(systemd-analyze timespan "$val" 2>/dev/null | awk '/(μ|u)s:/ {print $2; exit}')
   if [ -z "$us" ] || ! [ "$us" -gt 0 ] 2>/dev/null; then
     printf '%s' '-'
     return 0
