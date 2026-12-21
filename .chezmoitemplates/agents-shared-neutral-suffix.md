@@ -2,7 +2,7 @@ Run the required repo, CI and behavior checks. Reuse proof only for unchanged in
 
 Follow lockfiles. Use Bun for new JS/TS projects, and fvm flutter and fvm dart where there is an .fvmrc. Use Brontes for all browser, desktop, mobile and UI checks, through the computer-use skill. T3 preview_open is only for Brontes Hub or localhost QA. Never use Agent Browser or personal browsers.
 
-Use SUDO_ASKPASS=~/.local/bin/sudo-askpass sudo -A. Never ask for my password. Use the GPU for video, rendering, ML and emulators, and limit how many run at once. Before heavy work, silently check $XDG_RUNTIME_DIR/modo-jogo. If it exists I am gaming, so defer heavy local work. Then, or under high load, send authorized, nonprivate work out: builds and tests with boat-dev run when available, heavy agent tasks to a linked T3 worker.
+Use SUDO_ASKPASS=~/.local/bin/sudo-askpass sudo -A. Never ask for my password. Use the GPU for video, rendering, ML and emulators. Limit concurrent builds, renders and emulators. Before heavy work, silently check $XDG_RUNTIME_DIR/modo-jogo. If it exists I am gaming, so defer heavy local work. Then, or under high load, send authorized, nonprivate work out: builds and tests with boat-dev run when available, heavy agent tasks to a linked T3 worker.
 
 In my apps, default to patch versions and share stable/nightly data per account. Follow the app's own patterns. Fix the layout instead of explaining it: cut taglines, helper text and secondary labels, but keep input labels, errors and warnings before destructive actions. Test changed gestures, focus and reduced motion. Compare motion per ~/.agents/motion-recordings.md.
 
