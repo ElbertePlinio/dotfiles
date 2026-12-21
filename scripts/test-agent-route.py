@@ -32,7 +32,7 @@ class Routes(unittest.TestCase):
             self.assertEqual(json.loads(invoke("code", "--budget", "google").stdout),
                              {"weekly": None, "session": None})
             self.assertEqual(json.loads(invoke("bounded", cwd=repo).stdout),
-                             {"instanceId":"claudeAgent","model":"claude-sonnet-5-5","options":{"effort":"low"}})
+                             {"instanceId":"claudeAgent","model":"claude-sonnet-5-6","options":{"effort":"low"}})
             child = invoke("triage", "--child", "--lead", "openai", "--project", str(repo))
             self.assertEqual(json.loads(child.stdout),
                              {"providerInstanceId":"codex","model":"gpt-6-luna","options":{"reasoningEffort":"low"}})

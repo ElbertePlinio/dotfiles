@@ -236,10 +236,10 @@ assert stat.S_IMODE(os.stat(sys.argv[1]).st_mode) == 0o600
 with open(sys.argv[1], encoding="utf-8") as source:
     settings = json.load(source)
 assert isinstance(settings, dict)
-assert settings["model"] == "claude-opus-5-5"
+assert settings["model"] == "claude-opus-5-6"
 assert settings["effortLevel"] == "medium"
-assert settings["modelSettings"]["claude-sonnet-5-5"]["effortLevel"] == "medium"
-assert settings["modelSettings"]["claude-opus-5-5"]["effortLevel"] == "medium"
+assert settings["modelSettings"]["claude-sonnet-5-6"]["effortLevel"] == "medium"
+assert settings["modelSettings"]["claude-opus-5-6"]["effortLevel"] == "medium"
 assert settings["modelSettings"]["claude-fable-5-2"]["effortLevel"] == "medium"
 assert isinstance(settings.get("permissions"), dict)
 allow = settings["permissions"].get("allow")

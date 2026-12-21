@@ -18,7 +18,8 @@ PROFILE = HOME / ".config/agent-config-sync/doctor.json"
 SCOPES = {
     "routing": [".local/bin/agent-route"],
     "motion": [".local/bin/motion-frames", ".agents/motion-recordings.md"],
-    "instructions": [".codex/AGENTS.md", ".claude/CLAUDE.md", ".agents/hermes-system-prompt.md"],
+    "instructions": [".codex/AGENTS.md", ".claude/CLAUDE.md", ".agents/hermes-system-prompt.md",
+                     ".agents/skills/kickoff/references/delegation.md"],
     "cli": [".local/bin/agent-config-sync"],
 }
 CLIENTS = {".codex": "codex", ".claude": "claude"}

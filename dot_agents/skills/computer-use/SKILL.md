@@ -1,23 +1,24 @@
 ---
 name: computer-use
-description: Use whenever an agent needs to inspect or drive a browser or Linux desktop fast through the unified Brontes facade (`brontes-use`). Covers both the user's logged-in Helium browser (allowlisted, read-only by default, draft-stop) and isolated Pickforge Lab sessions (`lab-native` Xvfb with PiP and `lab-container` Docker).
+description: Default engine for PC host computer use, isolated Labs (desktop and browser), logged-in Helium browser, mobile Android use (physical phone, Redroid Tier 1, AVD Tier 2, Genymotion Tier 3), language semantic trees (Flutter, React, React Native), and Brontes Unslop UI/UX verification through Brontes (`brontes-use`, `brontes-lab`, `brontes-mcp`).
 ---
 
-Drive browsers and Linux desktops through Brontes (`brontes-use --mode <helium|lab|host>`), the single primary browser and computer-use engine. Never run a parallel Agent Browser stack, never improvise raw `hyprctl`/`wtype` scripts when a structured mode applies, and never bypass a mode refusal or missing lab session by switching modes or falling back to `--mode helium` (personal session).
+Drive browsers, Linux desktops, and Android mobile targets through Brontes (`brontes-use`, `brontes-lab`, `brontes-mcp`), the single default computer-use, browser-use, and mobile-use engine. Never run a parallel Agent Browser stack, never improvise raw `hyprctl`/`wtype`/`adb` loops when a Brontes tool or mode applies, and never bypass a mode refusal or missing lab session by switching modes or falling back to `--mode helium` (personal session).
 
 Choose the mode with this first-match-wins order:
 
-1. Brontes is the primary browser and computer-use engine on both PC and phone, across T3 Code and Panteão (`brontes-use` / `brontes-mcp`). Reserve T3 `preview_*` strictly for showing the Brontes Remote Hub tab to the user (`preview_open` with `target: { kind: "environment-port", port, path }`) and for localhost dev-server QA or `device-pass`.
+1. Brontes is the single default for computer use, browser use, and mobile use on PC and phone, across T3 Code and Panteão (`brontes-use`, `brontes-lab`, `brontes-mcp`). Reserve T3 `preview_*` strictly for showing the Brontes Remote Hub tab to the user (`preview_open` with `target: { kind: "environment-port", port, path }`) and for localhost dev-server QA or `device-pass`.
 2. The user explicitly names Helium, their PC browser, or a personal logged-in site: use `--mode helium`.
 3. The user explicitly authorizes driving a native desktop app on Hyprland: use `--mode host`.
-4. Everything else (dedicated accounts, wide browser access, web tasks, QA apps, or untrusted sites): use `--mode lab` (`--isolation native` for trusted profiles and QA; `--isolation container` for untrusted web browsing or third-party binaries).
+4. Android, Flutter, or React Native mobile work: use Brontes Android sessions (`brontes-lab` / `brontes-mcp`), preferring Redroid Tier 1 (`brontes-lab android pool up`) for dense parallel runs, AVD Tier 2 (`-read-only -gpu host -no-snapshot-save`) for Google Play Services, foldables, or hosts without binderfs, Genymotion Tier 3 where installed, or the user's connected phone with `HumanLease` protection. Pair mobile/web UI verification with language packs (`brontes init --pack flutter|react|react-native|nextjs|android`) and Brontes Unslop measured checks.
+5. Everything else (dedicated accounts, wide browser access, web tasks, QA apps, or untrusted sites): use `--mode lab` (`--isolation native` for trusted profiles and QA; `--isolation container` for untrusted web browsing or third-party binaries).
 
 Remote mobile and web viewing/control (T3 Code PC/phone and Panteão PC/phone):
 
 - Run `brontes-lab remote url [--session <id>] --json` (or `brontes-use --mode lab remote url [--session <id>]`) to ensure the loopback Hub is running and mint a single-use 60-second launch URL. Never put permanent tokens in URLs or logs.
 - In T3 Code (PC or mobile), open that URL in the shared tab with `preview_open({ target: { kind: "environment-port", port, path } })` so the user can watch and take/return control live on desktop or phone. Opening the Brontes Remote Hub tab is explicitly permitted whenever a Brontes session needs the user or the user asks to view/use Brontes.
 - In Panteão (Android, Fold, iOS, and Linux desktop), the owner views and controls Lab sessions natively in the Brontes pane or via "Ver no Brontes" on X-draft cards.
-- Remote control in V1 is strictly scoped to Lab sessions (`browser` and `desktop`), never `--mode host` or `--mode helium`, keeps `x11vnc` read-only on loopback, and acquires an exclusive `HumanLease` via XTEST.
+- Remote control covers Lab sessions (`browser`, `desktop`, and `android`), never `--mode host` or `--mode helium`, keeps `x11vnc` read-only on loopback, keeps mobile touch cursors strictly viewer-side (never drawn on-device), and acquires an exclusive `HumanLease`.
 
 Run the fast Observe-Act-Verify loop with `brontes-use`:
 

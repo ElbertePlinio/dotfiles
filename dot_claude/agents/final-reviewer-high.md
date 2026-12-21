@@ -1,6 +1,6 @@
 ---
 name: final-reviewer-high
-description: High-effort review of substantive non-Claude PRs involving architecture or complex behavior. Uses Opus 5.5 to preserve the weekly Fable/Mythos cap.
+description: High-effort review of substantive non-Claude PRs involving architecture or complex behavior. Uses Opus to preserve the weekly Fable/Mythos cap.
 model: opus
 effort: high
 tools: Read, Grep, Glob

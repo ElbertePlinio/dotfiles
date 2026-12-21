@@ -1,6 +1,6 @@
 ---
 name: final-reviewer-xhigh
-description: Extra-high-effort Opus 5.5 review for council security, auth, money, or migration diffs not authored by Claude. Use Fable only on explicit user request.
+description: Extra-high-effort Opus review for council security, auth, money, or migration diffs not authored by Claude. Use Fable only on explicit user request.
 model: opus
 effort: xhigh
 tools: Read, Grep, Glob
