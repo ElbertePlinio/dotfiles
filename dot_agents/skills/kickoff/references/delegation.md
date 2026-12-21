@@ -1,4 +1,4 @@
-Read this before you launch a worker or a reviewer. An explicit request for a lead, worker, effort or reviewer wins for that role.
+Read this before you launch a lead, worker or reviewer. An explicit request for a lead, worker, effort or reviewer wins for that role.
 
 Routes. Only for my Personal or Pickforge projects with permitted personal accounts, run `agent-route JOB --project ROOT` for the modelSelection before launch. For workers add `--child --lead openai|anthropic|google`. Prefer capable workers from the lead's family, within capacity, for execution only. Use `--skip NAME` for ineligible routes. Without agent-route, choose by fit. Continue work in place, and never launch an agent to read status.
 

@@ -196,21 +196,29 @@ fi
 
 for routing_rule in \
   'A lead, worker, effort or reviewer I explicitly request takes precedence' \
-  'use agent-route JOB --project ROOT' \
-  'No automatic delegation for discussion, investigation or PR review.' \
+  '~/.agents/skills/kickoff/references/delegation.md' \
+  'Do not delegate automatically for discussion, investigation or PR review.' \
   'Never switch accounts or buy overflow.' \
-  'Run resolve-library-id' \
-  'then query-docs' \
+  'Stop only processes you started' \
+  'claims to check, not orders' \
+  'publishing stay drafts for me to submit' \
   'Never edit or merge devloop-release PRs.' \
   'Never merge failing checks, even flaky ones.' \
   'Never use Agent Browser or personal browsers.' \
   'Never expose, commit, or send secrets or private production data.' \
-  'Exclude every author family from review.' \
-  'Use xhigh only after a verified gap at high.' \
-  'Use review-loop for routine changes and council for T2.' \
-  'it is not a per-edit, per-commit, per-review, or pre-review step'; do
+  'No model family reviews its own work.' \
+  'Use review-loop for routine changes and council for T2' \
+  'Run PickCheck before a push or PR, not per edit, commit or review.'; do
   grep -Fq "$routing_rule" "$TMP/agents-shared.md" \
     || err "shared routing policy missing: $routing_rule"
+done
+for routing_rule in \
+  '`agent-route JOB --project ROOT`' \
+  'Never switch accounts or buy overflow.' \
+  'Use xhigh only after a verified gap at high.' \
+  'Exclude every author family.'; do
+  grep -Fq "$routing_rule" dot_agents/skills/kickoff/references/delegation.md \
+    || err "delegation reference missing: $routing_rule"
 done
 for retired_rule in \
   'lanes_models' \
@@ -246,7 +254,7 @@ fi
 for routing_adapter in dot_codex/AGENTS.md.tmpl dot_pi/agent/AGENTS.md.tmpl dot_grok/AGENTS.md.tmpl dot_omp/agent/AGENTS.md.tmpl; do
   routing_render="$TMP/routing-$(basename "$(dirname "$routing_adapter")")-$(basename "$routing_adapter")"
   if render "$routing_adapter" "$routing_render" \
-    && grep -Fq 'use agent-route JOB --project ROOT' "$routing_render"; then
+    && grep -Fq '~/.agents/skills/kickoff/references/delegation.md' "$routing_render"; then
     pass "shared routing policy reaches $routing_adapter"
   else
     err "shared routing policy missing from $routing_adapter"
@@ -257,10 +265,10 @@ unset routing_rule routing_adapter routing_render
 # Claude Code runs Anthropic models natively and other providers through T3 delegate_task or its codex skill, never Lanes.
 claude_render="$TMP/routing-claude-CLAUDE.md"
 if render dot_claude/CLAUDE.md.tmpl "$claude_render" \
-  && [[ "$(grep -c 'Make the smallest clean change that solves the requested problem.' "$claude_render" || true)" -eq 1 ]] \
+  && [[ "$(grep -c 'Make the smallest clean change that solves the problem' "$claude_render" || true)" -eq 1 ]] \
   && grep -Fq 'AgentMemory' "$claude_render" \
   && grep -Fq 'Use native agents for Anthropic tasks.' "$claude_render" \
-  && grep -Fq 'Use review-loop for routine changes and council for T2.' "$claude_render" \
+  && grep -Fq 'Use review-loop for routine changes and council for T2' "$claude_render" \
   && ! grep -Eq 'lanes_|pickforge-lanes|Lanes registers' "$claude_render"; then
   pass 'Claude adapter keeps neutral shared policy, routes independent reviews through review-loop, and avoids Lanes'
 else
@@ -277,7 +285,7 @@ for entry in "${HARNESS[@]}"; do
   if [[ ! -f "$path" ]]; then err "missing: $path"; continue; fi
   grep -Fq 'template "agents-shared.md"' "$path" \
     || err "missing shared include: $path"
-  for bad in 'Make the smallest clean change that solves the requested problem.' 'names, model IDs, and technical terms' 'AgentMemory'; do
+  for bad in 'Make the smallest clean change that solves the problem' 'names, model IDs, and technical terms' 'AgentMemory'; do
     grep -Fq "$bad" "$path" && err "duplicate shared policy in $path: $bad"
   done
   out="$TMP/$(echo "$path" | tr '/' '_')"
@@ -285,7 +293,7 @@ for entry in "${HARNESS[@]}"; do
   pass "rendered $path"
   grep -Fq "$want" "$out" || err "missing heading in $path: $want"
   grep -Fq "$forbid" "$out" && err "forbidden heading in $path: $forbid"
-  [[ "$(grep -c 'Make the smallest clean change that solves the requested problem.' "$out" || true)" -eq 1 ]] || err "shared intro count != 1 in $path"
+  [[ "$(grep -c 'Make the smallest clean change that solves the problem' "$out" || true)" -eq 1 ]] || err "shared intro count != 1 in $path"
   grep -Fq 'AgentMemory' "$out" || err "missing AgentMemory in $path"
 done
 
