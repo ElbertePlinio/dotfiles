@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+set -euo pipefail
+name=$1
+root="$HOME/.local/share/devloop/$name"
+mkdir -p "$root"
+unit=''
+case "$name" in
+  berteckle) unit=berteckle-camera ;;
+  painel|pickpilot) unit=$name ;;
+esac
+running=0
+if [[ -n $unit ]] && systemctl --user is-active --quiet "$unit.service"; then
+  pid=$(systemctl --user show "$unit.service" -p MainPID --value)
+  connections=$(ss -Hntp state established) || exit 75
+  [[ $connections != *"pid=$pid,"* ]] || exit 75
+  running=1
+fi
+stage=$(mktemp -d "$root/$DEVLOOP_SHA.XXXXXXXX")
+if [[ $name == panteao-linux ]]; then
+  cp -a --reflink=auto app/build/linux/x64/release/bundle/. "$stage/"
+else
+  git archive "$DEVLOOP_SHA" -- "${2:-.}" | tar -x -C "$stage"
+  if [[ $name != berteckle ]]; then
+    cp -a --reflink=auto node_modules "$stage/"
+  fi
+fi
+if [[ $name == painel ]]; then
+  [[ -d $DEVLOOP_REPO/data && ! -e $stage/data ]]
+  ln -s "$DEVLOOP_REPO/data" "$stage/data"
+fi
+if [[ $name == ata ]]; then
+  launcher="$HOME/.local/bin/ata"
+  [[ -x $stage/bin/ata && -L $launcher ]]
+  dest=$(readlink "$launcher")
+  [[ $dest == "$DEVLOOP_REPO/bin/ata" || $dest == "$root/current/bin/ata" ]]
+fi
+touch "$stage/.devloop-package"
+previous=$DEVLOOP_REPO
+if [[ -L $root/current ]]; then previous=$(readlink "$root/current"); fi
+printf '%s\n' "$previous" > "$DEVLOOP_STATE/previous"
+activate() {
+  ln -s "$1" "$root/.new-$$"
+  mv -Tf "$root/.new-$$" "$root/current"
+}
+activate "$stage"
+if [[ $name == ata && $dest != "$root/current/bin/ata" ]]; then
+  printf '%s\n' "$dest" > "$DEVLOOP_STATE/original-link"
+  ln -s "$root/current/bin/ata" "$launcher.new-$$"
+  mv -Tf "$launcher.new-$$" "$launcher"
+fi
+if [[ $running == 1 ]]; then
+  # shellcheck disable=SC2016  # The child shell checks its own arguments.
+  if ! systemctl --user restart "$unit.service" || ! timeout 25 bash -ec '
+    for _ in {1..20}; do
+      pid=$(systemctl --user show "$1.service" -p MainPID --value)
+      if [[ $pid != 0 && /proc/$pid/cwd -ef $2 ]]; then
+        sleep 2
+        [[ /proc/$pid/cwd -ef $2 ]] && exit 0
+      fi
+      sleep 1
+    done
+    exit 1' -- "$unit" "$stage"; then
+    activate "$previous"
+    systemctl --user reset-failed "$unit.service" || true
+    systemctl --user restart "$unit.service"
+    exit 1
+  fi
+fi

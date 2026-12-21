@@ -1,0 +1,10 @@
+[Unit]
+Description=Recover a pending browser check after a new login
+
+[Timer]
+OnStartupSec=2min
+OnUnitInactiveSec=30min
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

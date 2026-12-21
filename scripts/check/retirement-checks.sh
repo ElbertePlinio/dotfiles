@@ -34,9 +34,8 @@ check_active_retired_references() {
     --glob '!.chezmoiremove' \
     --glob '!scripts/check-agent-config-sync.sh' \
     --glob '!scripts/check/**' \
-    --glob '!dot_config/opencode/private_opencode.jsonc.tmpl' \
     --glob '!dot_agents/mcp-targets.json' \
-    'claude-personal|claude-default|claude-profile|agentProfile|agent-profiles|Projects/Personal/\.codex|\.agent-safety|superpowers|\brtk\b|RTK\.md|\bfrun\b|caveman|cavecrew|\bfactory\b|\bdroid\b|(?<![\w-])(?<!\.config/opencode/)(?!opencode/opencode\.jsonc)opencode(?!-[Gg]o)(?![\w-])' \
+    'claude-personal|claude-default|claude-profile|agentProfile|agent-profiles|Projects/Personal/\.codex|\.agent-safety|superpowers|\brtk\b|RTK\.md|\bfrun\b|caveman|cavecrew|\bfactory\b|\bdroid\b' \
     .)"; then
     err 'active source contains retired harness/profile/tooling references'
     printf '%s\n' "$matches" >&2
@@ -56,11 +55,11 @@ check_retired_reference_scanner_regressions() {
   printf '%s\n' 'opencode-go/kimi-k3' >"$fixture/instructions.md"
   printf '%s\n' '"${HOME}/.config/opencode/opencode.jsonc"' >>"$fixture/instructions.md"
   if (cd "$fixture"; fail=0; check_active_retired_references >/dev/null; [[ "$fail" -eq 0 ]]); then
-    pass 'retired-reference scanner accepts the active provider route and the hook-removal OpenCode config target'
+    pass 'retired-reference scanner accepts the active OpenCode client and provider route'
   else
     err 'retired-reference scanner rejected the active provider route'
   fi
-  printf '%s\n' 'use opencode' >>"$fixture/instructions.md"
+  printf '%s\n' 'use factory' >>"$fixture/instructions.md"
   if (cd "$fixture"; fail=0; check_active_retired_references >/dev/null 2>&1; [[ "$fail" -ne 0 ]]); then
     pass 'retired-reference scanner detects a retired harness'
   else

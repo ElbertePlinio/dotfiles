@@ -1,9 +1,7 @@
 #!/bin/sh
 set -eu
 
-# Register the Bitwarden MCP for Claude Code only. It reads and adds items as the agents
-# account, which sees only the Agents collection. Bots and the pc-hub never get it.
-wrapper="$HOME/.local/bin/bitwarden-mcp"
-if command -v claude >/dev/null 2>&1 && ! claude mcp get bitwarden >/dev/null 2>&1; then
-  claude mcp add --scope user bitwarden -- "$wrapper" >/dev/null
+# Stop auto-registering Bitwarden MCP globally (0 Claude calls in 7d); keep ~/.local/bin/bitwarden-mcp for on-demand use.
+if command -v claude >/dev/null 2>&1 && claude mcp get bitwarden 2>/dev/null | grep -q 'Scope: User config'; then
+  claude mcp remove --scope user bitwarden >/dev/null
 fi

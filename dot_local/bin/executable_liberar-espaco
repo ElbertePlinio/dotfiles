@@ -150,6 +150,41 @@ done
 
 if [ -f "$LOG_DIR/preservar-midia" ] || { [ "$MEDIA" = 0 ] && [ ! -f "$LOG_DIR/limpar-midia" ]; }; then
   say "Projetos, originais e renders preservados."
+  if mountpoint -q /mnt/Dados; then
+    dados_livre=$(livre_gb /mnt/Dados)
+    say "Livre em /mnt/Dados: $dados_livre GiB"
+    if [ "$dados_livre" -lt "$LIMITE_GB" ]; then
+      avisar "Restam $dados_livre GiB em /mnt/Dados."
+    fi
+    if [ "$HOME/Projects" -ef /mnt/Dados/Projects ] && [ -s "$LOG_DIR/repositorio-restic" ]; then
+      say "Backup criptografado das mídias dos canais."
+      if [ "$DRY" = 0 ]; then
+        # Include Berteckle work/ and research/lookdev/ when present so voice-clone sources and lookdev assets are backed up.
+        restic_paths=("$BERTECKLE/videos" "$CANAIS/episodios")
+        [ -d "$BERTECKLE/work" ] && restic_paths+=("$BERTECKLE/work")
+        [ -d "$BERTECKLE/research/lookdev" ] && restic_paths+=("$BERTECKLE/research/lookdev")
+        GOMAXPROCS=2 restic --repository-file "$LOG_DIR/repositorio-restic" \
+          --password-file "$LOG_DIR/senha-restic" --pack-size 64 --limit-upload 16384 \
+          backup --quiet --skip-if-unchanged --tag midias --read-concurrency 2 \
+          --iexclude '.env*' --iexclude '*.key' --iexclude '*.pem' --iexclude '*.p12' \
+          --iexclude '*.pfx' --iexclude '*.log' --iexclude '*.db' --iexclude '*.sqlite*' \
+          --iexclude '*credential*' --iexclude '*client_secret*' \
+          --iexclude '*secret*.json' --iexclude '*secret*.txt' --iexclude '*secret*.yaml' \
+          --iexclude '*secret*.yml' --iexclude '*secret*.env' --iexclude '*secret*.key' \
+          --iexclude '*cookie*.txt' \
+          --iexclude '*token*.json' --iexclude '*token*.txt' --iexclude '*oauth*' \
+          --exclude .git --exclude node_modules --exclude .claude --exclude .venv \
+          --exclude '*/tmp' --exclude '*/qa' --exclude '*/renders/review' \
+          --exclude '*/footage/proxy' --exclude '.cache' \
+          "${restic_paths[@]}" >> "$LOG" 2>&1 || {
+          avisar "Falha no backup das mídias. Confira o registro da limpeza."
+          exit 1
+        }
+      fi
+    fi
+  elif [ -d /mnt/Dados ]; then
+    avisar "O disco de dados não está montado."
+  fi
 else
 drive_ok && DRIVE_OK=1
 # Resolve renders into ~/Videos, and the agent moves the file it keeps to the video's renders/.

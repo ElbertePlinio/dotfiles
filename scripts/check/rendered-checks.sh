@@ -204,7 +204,7 @@ for routing_rule in \
   'publishing stay drafts for me to submit' \
   'Never edit or merge devloop-release PRs.' \
   'Never merge failing checks, even flaky ones.' \
-  'Never use Agent Browser or personal browsers.' \
+  'Use Helium or my desktop only when I ask.' \
   'Never expose, commit, or send secrets or private production data.' \
   'No model family reviews its own work.' \
   'Use review-loop for routine changes and council for T2' \

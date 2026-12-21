@@ -1,7 +1,8 @@
 #!/bin/sh
 set -eu
 
-server="$HOME/Projects/Personal/pi-kit/mcp/server.ts"
+server="$HOME/.local/share/devloop/pi-kit/current/mcp/server.ts"
+[ -f "$server" ] || server="$HOME/Projects/Personal/pi-kit/mcp/server.ts"
 
 if ! command -v bun >/dev/null 2>&1; then
   printf '%s\n' 'error: bun is required for pickforge-lanes-mcp' >&2
@@ -12,4 +13,5 @@ if [ ! -f "$server" ]; then
   exit 1
 fi
 
+server=$(readlink -f "$server")
 exec bun "$server" "$@"

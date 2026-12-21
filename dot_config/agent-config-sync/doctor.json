@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "harnesses": ["claude", "codex", "antigravity"],
+  "harnesses": ["claude", "codex", "antigravity", "grok", "opencode"],
   "providers": {},
   "mcp": {}
 }

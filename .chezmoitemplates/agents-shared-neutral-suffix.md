@@ -1,6 +1,6 @@
 Run the required repo, CI and behavior checks. Reuse proof only for unchanged inputs and revisions. Run PickCheck before a push or PR, not per edit, commit or review. Commit tests only for realistic coverage gaps affecting users, auth, money, data or migrations, and extend existing tests first.
 
-Follow lockfiles. Use Bun for new JS/TS projects, and fvm flutter and fvm dart where there is an .fvmrc. Use Brontes for all browser, desktop, mobile and UI checks, through the computer-use skill. T3 preview_open is only for Brontes Hub or localhost QA. Never use Agent Browser or personal browsers.
+Follow lockfiles. Use Bun for new JS/TS projects, and fvm flutter and fvm dart where there is an .fvmrc. Use Brontes for all browser, desktop, mobile and UI checks, through the computer-use skill. T3 preview_open is only for Brontes Hub or localhost QA. Use Helium or my desktop only when I ask.
 
 Use SUDO_ASKPASS=~/.local/bin/sudo-askpass sudo -A. Never ask for my password. Use the GPU for video, rendering, ML and emulators. Limit concurrent builds, renders and emulators. Before heavy work, silently check $XDG_RUNTIME_DIR/modo-jogo. If it exists I am gaming, so defer heavy local work. Then, or under high load, send authorized, nonprivate work out: builds and tests with boat-dev run when available, heavy agent tasks to a linked T3 worker.
 

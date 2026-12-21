@@ -1,0 +1,422 @@
+#!/usr/bin/env python3
+"""Roll a version PR forward from installed nightlies. Never merge or publish."""
+import argparse
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+HOME = Path.home()
+CONFIG = HOME / ".config/devloop"
+STATE = HOME / ".local/state/devloop"
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(CONFIG / "release"))
+from prepare import APPS, WORKFLOWS, ORIGINAL, Candidate, require, run
+
+OWNER = "ElbertePlinio"
+PAIRS = {"panteao": "panteao-linux", "pickscribe": "lalia-android"}
+SIGNING = {
+    "pickforge": [{"PICKFORGE_UPDATE_KEY"}],
+    "pickcheck": [{"PICKCHECK_UPDATE_KEY", "TALANTON_UPDATE_KEY"}],
+    "pickscribe": [{"PICKSCRIBE_UPDATE_KEY"}, {"ANDROID_KEYSTORE_BASE64"}, {"ANDROID_KEYSTORE_PASSWORD"}],
+}
+
+
+class AwaitingOwner(ValueError):
+    """Manual approval is pending, but the release service is healthy."""
+
+
+def field(path):
+    return path.read_text().strip() if path.exists() else ""
+
+
+def save(path, value):
+    temp = path.with_suffix(".tmp")
+    temp.write_text(json.dumps(value, indent=2) + "\n")
+    temp.replace(path)
+
+
+def github(slug, path, data=None):
+    args = ["gh", "api", "repos/" + slug + "/" + path]
+    if data is not None:
+        args += ["--method", "POST", "--input", "-"]
+    return json.loads(run(*args, data=json.dumps(data) if data is not None else None))
+
+
+def green(slug, sha, allow_empty=False):
+    checks = github(slug, f"commits/{sha}/check-runs?per_page=100")
+    jobs = checks["check_runs"]
+    if not jobs and checks["total_count"] == 0:
+        return allow_empty
+    return (checks["total_count"] == len(jobs)
+            and any((j.get("app") or {}).get("slug") == "github-actions" and j["conclusion"] == "success" for j in jobs)
+            and all(j["head_sha"] == sha and j["status"] == "completed"
+                    and j["conclusion"] in ("success", "skipped") for j in jobs))
+
+
+def release_settings(c, suffix=""):
+    base = f"environments/release-{c.key}{suffix}"
+    policy = github(c.slug, base).get("deployment_branch_policy") or {}
+    if not policy.get("custom_branch_policies") or policy.get("protected_branches"):
+        return None
+    rules = github(c.slug, base + "/deployment-branch-policies")
+    pattern = "capture360-v*.*.*" if c.key == "capture360" else "v*.*.*"
+    if (rules["total_count"] != 1 or
+            [(r["type"], r["name"]) for r in rules["branch_policies"]] != [("tag", pattern)]):
+        return None
+    return {row["name"] for row in github(c.slug, base + "/secrets?per_page=100")["secrets"]}
+
+
+def environment_gate(c):
+    required = set()
+    if c.file.endswith("pubspec.yaml"):
+        required.update(("ANDROID_STORE_B64", "ANDROID_PASSWORD", "ANDROID_ALIAS"))
+    if c.key in ("panteao", "pi-kit", "ata", "pickpilot"):
+        required.add("ARCHIVE_KEY_B64")
+    if c.key == "panteao":
+        required.update(("FOLD_LINEAGE_B64", "FOLD_LINEAGE_SHA256"))
+    signing = release_settings(c)
+    if signing is None:
+        return "Review the signing environment tag restriction. Version and notes only."
+    missing = required - signing
+    if c.key in ("candil", "mudinha", "construapp", "picklog"):
+        config = {"CLIENT_CONFIG_B64"}
+        if c.key in ("picklog", "construapp"):
+            config.add("GOOGLE_SERVICES_B64")
+        supplied = release_settings(c, "-build")
+        if supplied is None or supplied.intersection(required):
+            return "Review the build environment tag restriction and signing isolation. Version and notes only."
+        missing.update(config - supplied)
+    if missing:
+        return "Version and notes only. Missing release settings: " + ", ".join(sorted(missing))
+    return ""
+
+
+def blocked(c, tree):
+    if c.key not in WORKFLOWS:
+        return "No reviewed CI for signing and release. This PR prepares the version and notes only."
+    if not c.git("ls-tree", tree, "--", ".github/workflows") or c.git("rev-parse", tree + ":.github/workflows") != WORKFLOWS[c.key]:
+        return "The release workflows changed. Review the new workflow before tagging."
+    if c.key not in ORIGINAL:
+        return environment_gate(c)
+    info = github(c.slug, "actions/secrets?per_page=100")
+    names = {s["name"] for s in info["secrets"]}
+    if not all(group & names for group in SIGNING[c.key]):
+        return "Missing signing configuration in CI. Automatic tagging is blocked."
+    return ""
+
+
+def load(key):
+    file = CONFIG / (key + ".conf")
+    repo, ref = run("bash", "-c", '. "$1"; printf "%s\\n" "$repo" "$ref"', "--", str(file)).splitlines()
+    require(ref in ("origin/main", "origin/master"), "expected a tracked default branch")
+    sha = run("git", "rev-parse", ref, cwd=repo).strip()
+    c = Candidate(key, repo, sha)
+    c.ref, c.base = ref, ref.split("/")[1]
+    allowed = {f"git@github.com:{c.slug}", f"https://github.com/{c.slug}"}
+    for opts in ([], ["--push"]):
+        urls = c.git("remote", "get-url", *opts, "--all", "origin").splitlines()
+        require(len(urls) == 1 and urls[0].removesuffix(".git") in allowed, "unexpected origin")
+    c.dir = STATE / key / "stable"
+    c.dir.mkdir(parents=True, exist_ok=True)
+    c.record = c.dir / "proposal.json"
+    return c
+
+
+def installed(c):
+    for key in {c.key, PAIRS.get(c.key, c.key)}:
+        # A staging or offline receipt must never approve the personal build.
+        d = STATE / (key + "-personal" if key in ("construapp", "picklog") else key)
+        if (field(d/"state") != "ok" or field(d/"installed") != c.sha
+                or field(d/"pin") or field(d/"approved") != c.sha):
+            return False
+    return True
+
+
+def remote(c, ref):
+    result = c.git("ls-remote", "--refs", "origin", ref)
+    return result.split()[0] if result else ""
+
+
+def verify_pull(c, record, pr):
+    require(pr["head"]["repo"]["full_name"].lower() == c.slug.lower()
+            and pr["base"]["repo"]["full_name"].lower() == c.slug.lower()
+            and pr["base"]["ref"] == c.base and pr["head"]["ref"] == record["branch"]
+            and (pr["state"] == "closed" or pr["head"]["sha"] == record["head"])
+            and pr["user"]["login"] == OWNER,
+            "release PR changed outside the automation")
+
+
+def stop_version(c, record, message):
+    # Keep an audit record. A later default-branch change may start a new version.
+    record.update(stopped_at=record.get('merged_at', record['base']), outcome=message)
+    save(c.record, record)
+    save(c.dir / ("stopped-" + str(record["number"]) + ".json"), record)
+    return message
+
+
+def finish(c, record, pr):
+    # Closing a PR without merging never creates a tag, even after the branch changes.
+    if not pr["merged"]:
+        return stop_version(c, record, "closed by owner")
+    record["merged_at"] = pr["merge_commit_sha"]
+    sha = pr["merge_commit_sha"]
+    require(isinstance(sha, str) and re.fullmatch("[a-f0-9]{40}", sha), "invalid merge SHA")
+    if pr["head"]["sha"] != record["head"]:
+        return stop_version(c, record, "untagged: release branch changed outside automation")
+    if (pr.get("merged_by") or {}).get("login") != OWNER or pr.get("auto_merge"):
+        return stop_version(c, record, "untagged: requires an owner merge")
+    if record.get("reason") or c.key not in WORKFLOWS:
+        return stop_version(c, record, "version merged without automatic tag as stated in PR")
+    if c.old != record["version"]:
+        return stop_version(c, record, "untagged: release version reverted or superseded")
+    c.git("merge-base", "--is-ancestor", sha, c.sha)
+    if c.git("rev-parse", sha + "^{tree}") != record["tree"]:
+        return stop_version(c, record, "untagged: merge differs from nightly, review manually")
+    require(Candidate(c.key, c.repo, sha).old == record["version"], "unexpected merged version")
+    reason = blocked(c, sha)
+    require(not reason, reason)
+    tag = ("capture360-" if c.key == "capture360" else "") + "v" + record["version"].split("+")[0]
+    require(re.fullmatch(r"(capture360-)?v\d+\.\d+\.\d+", tag), "invalid tag")
+    ref = "refs/tags/" + tag
+    existing = remote(c, ref)
+    require(existing in ("", sha), "tag already belongs to another revision")
+    if not existing:
+        if not green(c.slug, record["head"]) or not green(c.slug, sha):
+            return "waiting for green PR and merge checks"
+        if c.key in ("candil", "mudinha", "capture360"):
+            run("git", "push", "--no-follow-tags", "origin", "HEAD:" + ref, cwd=checkout(c, sha))
+        else:
+            c.git("push", "--no-follow-tags", "origin", sha + ":" + ref)
+    record["tagged"] = sha
+    save(c.record, record)
+    return tag + " sent to draft CI"
+
+
+def checkout(c, head):
+    # Dedicated detached checkout for local checks, never the developer's branch.
+    path = HOME / "Projects/.worktrees" / Path(c.repo).name / ("release-" + c.key)
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        c.git("worktree", "add", "--detach", str(path), head)
+    def git(*args):
+        return run("git", *args, cwd=path).strip()
+    require((path/".git").is_file() and git("rev-parse", "--path-format=absolute", "--git-common-dir")
+            == c.git("rev-parse", "--path-format=absolute", "--git-common-dir"), "unexpected worktree")
+    require(not git("branch", "--show-current") and not git("status", "--porcelain"), "release checkout busy")
+    git("switch", "--detach", head)
+    # The global dispatcher looks in the per-worktree git directory.
+    common = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir")) / "hooks/pre-push"
+    hook = Path(git("rev-parse", "--absolute-git-dir")) / "hooks/pre-push"
+    if os.access(common, os.X_OK):
+        if not hook.exists() and not hook.is_symlink():
+            hook.parent.mkdir(exist_ok=True)
+            hook.symlink_to(common)
+        require(hook.resolve() == common.resolve(), "release checkout has another pre-push hook")
+    return path
+
+
+def checkout_check(c, head):
+    path = checkout(c, head)
+    run("git", "diff", "--check", c.sha, head, cwd=path)
+    if c.key in ORIGINAL:
+        run("cargo", "metadata", "--locked", "--offline", "--no-deps", "--format-version", "1", cwd=path)
+    if c.key == "pickforge":
+        run("node", "scripts/check-release-versions.mjs", "v" + c.new, cwd=path)
+    if c.key == "panteao":
+        run("python3", "distribution/fold.py", "--installed", c.old, cwd=path/"app")
+    run("pickcheck", "check", "--base", c.sha, "--fail-on", "new,worsened,unmatched", "--format", "json", cwd=path)
+    if "max_ratio" in field(path/".pickcheck.json"):
+        run("pickcheck", "tests", "--base", c.sha, "--fail-on", "new,worsened", cwd=path)
+    require(not run("git", "status", "--porcelain", cwd=path), "checks changed release checkout")
+
+
+def prepare(c, previous):
+    changes = c.changes()
+    if not changes:
+        return None
+    with tempfile.TemporaryDirectory(dir=c.dir) as tmp:
+        tree = c.tree(Path(tmp)/"index", changes)
+    parents = ["-p", c.sha]
+    if previous:
+        require(previous["version"] == c.new, "version changed while PR open")
+        c.git("merge-base", "--is-ancestor", previous["base"], c.sha)
+        c.git("fetch", "--quiet", "--no-tags", "origin", "refs/heads/" + previous["branch"])
+        c.git("cat-file", "-e", previous["head"] + "^{commit}")
+        parents += ["-p", previous["head"]]
+    title = f"chore(release): prepare {c.name} v{c.new}"
+    head = c.git("commit-tree", tree, *parents, "-m", title)
+    checkout_check(c, head)
+    reason = blocked(c, tree)
+    branch = previous.get("branch") or f"release/{c.key}-v{c.new.split('+')[0]}-{c.sha[:8]}"
+    if previous:
+        # Once offered as metadata only, a PR must not silently acquire tag permission.
+        if previous.get("reason") and not reason:
+            raise AwaitingOwner(f"awaiting owner: close https://github.com/{c.slug}/pull/{previous['number']} "
+                                "without merging for a new signing proposal")
+        reason = previous.get("reason") or reason
+    return dict(head=head, tree=tree, branch=branch, base=c.sha, title=title,
+                version=c.new, reason=reason, number=previous.get("number"),
+                workflow=bool(c.git("diff", "--name-only", c.sha, head, "--", ".github/workflows")))
+
+
+def find_proposal(c, plan):
+    if plan["number"]:
+        prs = [github(c.slug, f"pulls/{plan['number']}")]
+    else:
+        owner = c.slug.split("/")[0]
+        prs = github(c.slug, f"pulls?state=all&head={owner}:{plan['branch']}&base={c.base}")
+    for pr in prs:
+        if pr["head"]["sha"] == plan["head"] or (plan["number"] and pr["state"] == "closed"):
+            verify_pull(c, plan, pr)
+            return pr
+        require(pr["state"] != "open" or pr["head"]["sha"] == plan["prior"],
+                "an open PR has another head")
+    return None
+
+
+def publish_proposal(c, plan):
+    ref = "refs/heads/" + plan["branch"]
+    branch_sha = remote(c, ref)
+    require(branch_sha in (plan["prior"], plan["head"]), "release branch changed externally")
+    if branch_sha != plan["head"]:
+        require(remote(c, "refs/heads/" + c.base) == plan["base"], "base moved during preparation")
+        # Local CI hooks require the exact pushed commit in a clean worktree.
+        path = checkout(c, plan["head"])
+        with (c.dir / "push.log").open("w") as log:
+            result = subprocess.run(["git", "push", "--no-follow-tags", "origin", "HEAD:" + ref],
+                                    cwd=path, stdout=log, stderr=subprocess.STDOUT, timeout=2400)
+        require(result.returncode == 0, "push or local CI failed, see stable/push.log")
+    if not plan["number"]:
+        # Recover a successful POST whose response was interrupted.
+        recovered = find_proposal(c, plan)
+        if recovered:
+            plan["number"] = recovered["number"]
+        else:
+            message = plan["reason"] or ("Merge this PR yourself after review. Once checks pass, CI will build "
+                "the signed GitHub draft. Publication remains manual.")
+            if plan["workflow"]:
+                message += " This PR also updates CI for this release."
+                if c.key == "pickforge":
+                    message += " Tags only create drafts. npm requires a separate, confirmed dispatch from that tag."
+            body = (f"Managed by devloop-release. Prepare {c.name} {plan['version']} from the latest tested nightly. "
+                    f"The included changes are in `{c.notes}`.\n\n{message}\n\n"
+                    "Local checks cover the version, generated files and PickCheck. "
+                    "To stop this candidate, close the PR without merging. Direct branch edits pause automation and prevent automatic tagging.")
+            pr = github(c.slug, "pulls", dict(base=c.base, head=plan["branch"], title=plan["title"], body=body))
+            plan["number"] = pr["number"]
+    plan.pop("before", None)
+    plan["pending"] = False
+    save(c.record, plan)
+    return f"https://github.com/{c.slug}/pull/{plan['number']} {plan['reason']}".strip()
+
+
+def sync(c, preview, renew=False):
+    record = json.loads(field(c.record) or "{}")
+    if preview:
+        plan = prepare(c, {})
+        return "no changes" if not plan else f"{plan['version']} {plan['reason'] or 'draft CI'}"
+    if renew:
+        require(c.key not in ORIGINAL and record.get("reason") and not record.get("pending")
+                and record.get("number") and not record.get("tagged")
+                and record.get("outcome") in (None, "closed by owner"),
+                "only a closed notes-only proposal can be renewed")
+        pr = github(c.slug, f"pulls/{record['number']}")
+        verify_pull(c, record, pr)
+        require(pr["state"] == "closed" and not pr["merged"], "owner must close the notes-only PR first")
+        reason = blocked(c, c.sha)
+        require(not reason, reason)
+    if record.get("stopped_at") and not renew:
+        if record["stopped_at"] == c.sha:
+            return record["outcome"]
+        record = {}
+    if record.get("pending"):
+        actual = remote(c, "refs/heads/" + record["branch"])
+        recovered = find_proposal(c, record)
+        if recovered:
+            record.update(number=recovered["number"], pending=False)
+            record.pop("before", None)
+            save(c.record, record)
+            if recovered["state"] == "closed":
+                return finish(c, record, recovered)
+        elif actual == record["head"] or record["base"] == c.sha:
+            return publish_proposal(c, record)
+        else:
+            require(actual == record["prior"], "pending branch changed")
+            record = record["before"]
+    if record and record["base"] == c.sha and not renew:
+        return f"https://github.com/{c.slug}/pull/{record['number']} {record['reason']}".strip()
+    renewal = None
+    if record and not record.get("tagged"):
+        pr = github(c.slug, f"pulls/{record['number']}")
+        verify_pull(c, record, pr)
+        if pr["state"] == "closed":
+            if renew and not pr["merged"]:
+                renewal = record["number"]
+                record = {}
+            else:
+                return finish(c, record, pr)
+        elif renew:
+            raise ValueError("proposal was reopened")
+    if record.get("tagged"):
+        if record["tagged"] == c.sha:
+            return "tagged"
+        record = {}
+    if not installed(c):
+        return "waiting for verified nightly"
+    if not record and not c.changes():
+        return "no changes"
+    if not green(c.slug, c.sha, c.key not in ORIGINAL):
+        return "waiting for green default branch"
+    plan = prepare(c, record)
+    if not plan:
+        return "no changes"
+    if renewal:
+        require(not plan["reason"], "release settings changed during renewal")
+        plan["branch"] += f"-signed-{renewal}"
+    prior = record.get("head", "")
+    require(remote(c, "refs/heads/" + plan["branch"]) == prior, "unexpected branch")
+    plan.update(pending=True, prior=prior, before=record)
+    save(c.record, plan)
+    return publish_proposal(c, plan)
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("action", choices=["preview", "sync", "status", "renew"])
+    parser.add_argument("product", nargs="?")
+    args = parser.parse_args()
+    if args.action == "renew" and args.product not in APPS:
+        parser.error("renew requires one named app")
+    keys = [args.product] if args.product else APPS
+    STATE.mkdir(parents=True, exist_ok=True)
+    with (STATE/"stable.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        failed = False
+        for key in keys:
+            try:
+                c = load(key)
+                if args.action == "status":
+                    print(key, field(c.dir/"status") or "not run")
+                    continue
+                result = sync(c, args.action == "preview", args.action == "renew")
+            except AwaitingOwner as exc:
+                result = str(exc)
+            except (ValueError, KeyError, TypeError, AttributeError, OSError, subprocess.TimeoutExpired) as exc:
+                result = "blocked: " + str(exc)
+                failed = True
+            if args.action in ("sync", "renew") and key in APPS:
+                folder = STATE / key / "stable"
+                folder.mkdir(parents=True, exist_ok=True)
+                (folder/"status").write_text(result + "\n")
+            print(key, result, flush=True)
+        return int(failed)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

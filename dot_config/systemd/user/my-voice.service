@@ -1,0 +1,19 @@
+[Unit]
+Description=Local my-voice writer on demand
+
+[Service]
+ExecStart=%h/.local/bin/my-voice --serve
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin
+UnsetEnvironment=GEMINI_API_KEY GOOGLE_API_KEY GOOGLE_GENAI_USE_VERTEXAI
+StateDirectory=my-voice
+StateDirectoryMode=0700
+RuntimeDirectory=my-voice
+RuntimeDirectoryMode=0700
+WorkingDirectory=%t/my-voice
+UMask=0077
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=8
+
+[Install]
+WantedBy=default.target

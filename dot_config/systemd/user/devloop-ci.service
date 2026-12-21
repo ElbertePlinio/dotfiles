@@ -6,4 +6,4 @@ Type=oneshot
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin
 EnvironmentFile=-%h/.config/devloop/ci.env
 UMask=0077
-ExecStart=%h/.local/bin/devloop-ci poll
+ExecStart=/usr/bin/flock --close %t/devloop-ci-worker.lock %h/.local/bin/devloop-ci poll

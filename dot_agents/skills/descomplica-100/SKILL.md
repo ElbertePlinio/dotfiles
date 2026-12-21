@@ -1,6 +1,7 @@
 ---
 name: descomplica-100
 description: Use when the user asks to finish, complete, or bring Descomplica course disciplines and lessons to 100% in the lab browser, including closing the microcertificate modal, dismissing "Resumo desbloqueado!", advancing videos and slides, and running the Auto Answer userscript on exercises. Trigger on mentions of Descomplica, aulas, faculdade, completing lessons, or leaving everything at 100%, even if the user does not say "skill".
+disable-model-invocation: true
 ---
 
 # Descomplica 100%
@@ -9,11 +10,11 @@ Goal: leave every discipline and every lesson at 100% on `aulas.descomplica.com.
 
 ## Environment
 
-Work in a Pickforge lab browser, not the user's Zen. Use the dedicated persistent profile `estudos`; keep the college name out of profile and session names.
+Work in an isolated Brontes lab browser (`brontes-use --mode lab`), never the user's personal Helium browser. Use the dedicated persistent profile `estudos`; keep the college name out of profile and session names.
 
 ```bash
-pickforge-lab session create --type browser --profile estudos --json
-pickforge-lab watch --control --session <id>
+brontes-use --mode lab session create --type browser --profile estudos
+brontes-use --mode lab session watch --control --id <id>
 ```
 
 The session JSON gives the CDP port. Drive the page over CDP (`/json/list`, `Page.navigate`, `Runtime.evaluate`) or through the viewer. The profile keeps the login across sessions, so the user logs in once.

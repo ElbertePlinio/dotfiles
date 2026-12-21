@@ -1,0 +1,257 @@
+#!/usr/bin/env bash
+# Only run from devloop's detached build checkout. Never modify the user's app.
+set -euo pipefail
+action=$1
+app=$2
+package=$3
+label=$4
+[[ $package =~ ^[a-zA-Z0-9_.]+\.nightly$ ]] || exit 2
+apk="$DEVLOOP_CACHE/$DEVLOOP_SHA.apk"
+ANDROID_HOME="${ANDROID_HOME:-$HOME/Android/Sdk}"
+export ANDROID_HOME
+tools="$ANDROID_HOME/build-tools/36.0.0"
+cd "$app"
+if [[ $action == build ]]; then
+  gradle=android/app/build.gradle.kts
+  manifest=android/app/src/main/AndroidManifest.xml
+  if git symbolic-ref -q HEAD || [[ $(git rev-parse HEAD) != "$DEVLOOP_SHA" ]]; then exit 1; fi
+  files=("$gradle" "$manifest")
+  if [[ $package == net.construapp.construapp.nightly ]]; then files+=(lib/firebase_options.dart); fi
+  git diff --quiet HEAD -- "${files[@]}"
+  [[ ! -e android/key.properties ]]
+  trap 'git restore --source=HEAD -- "${files[@]}"' EXIT
+  # These two clients initialize Firebase from explicit Dart options. Never
+  # copy production services files or signing material into a test build.
+  args=()
+  variant=release
+  suffix=.nightly
+  case "$package" in
+    app.picklog.nightly|net.construapp.construapp.personal.nightly)
+      # Never promote a staging database or its queued writes to production.
+      if [[ $package == app.picklog.nightly ]]; then
+        key=picklog
+        variant=prod-release
+        args+=(--flavor prod)
+        [[ -e .env ]] || touch .env
+      else
+        key=construapp
+        suffix=.personal.nightly
+      fi
+      [[ $DEVLOOP_STATE == */"$key-personal" && $DEVLOOP_CACHE == */"$key-personal" ]]
+      client="$HOME/.config/devloop/clients/$key.json"
+      [[ -f $client && ! -L $client && $(stat -c %a "$client") == 600 && -O $client ]]
+      jq -e --arg key "$key" '
+        if $key == "picklog" then
+          keys == ["API_BASE_URL","ENVIRONMENT","WEB_BASE_URL"] and .ENVIRONMENT == "production" and
+          ([.API_BASE_URL,.WEB_BASE_URL] | all(test("^https://[a-zA-Z0-9.-]+(/[a-zA-Z0-9_./-]*)?$")))
+        else
+          keys == ["SUPABASE_ANON_KEY","SUPABASE_URL"] and
+          (.SUPABASE_URL | test("^https://[a-z0-9]+[.]supabase[.]co/?$")) and
+          (.SUPABASE_ANON_KEY | startswith("sb_publishable_") or (split(".")[1] | gsub("-";"+") | gsub("_";"/") | @base64d | fromjson | .role == "anon"))
+        end' "$client" >/dev/null 2>&1 || { echo "Invalid personal client settings" >&2; exit 1; }
+      # Keep the account service fixed across upgrades, even during offline retries.
+      digest=$(sha256sum "$client" | cut -d' ' -f1)
+      if [[ -s $DEVLOOP_STATE/android-uid || -s $DEVLOOP_STATE/installed ]]; then
+        [[ $(cat "$DEVLOOP_STATE/client.sha256") == "$digest" ]] || { echo "Client changed, review data compatibility" >&2; exit 1; }
+      fi
+      args+=("--dart-define-from-file=$client")
+      label="$label Pessoal"
+      sed -i '/id("com.google.gms.google-services")/d; /id("com.google.firebase.crashlytics")/d' "$gradle"
+      ;;
+  esac
+  case "$package" in
+    dev.pickforge.pickscribe.nightly)
+      hexagon_sdk="$HOME/.cache/hexagon-sdk/6.7.0.0"
+      [[ -d $hexagon_sdk ]] || { echo "Missing Hexagon SDK at $hexagon_sdk" >&2; exit 1; }
+      export HEXAGON_SDK_ROOT="$hexagon_sdk"
+      if [[ -d android/app/.cxx ]] && ! grep -Rqs 'GGML_HEXAGON:BOOL=ON' android/app/.cxx; then
+        rm -rf android/app/.cxx
+      fi ;;
+    com.candilapp.nightly)
+      args+=(
+        --dart-define=PRIVACY_URL=https://nightly.invalid/privacy
+        --dart-define=TERMS_URL=https://nightly.invalid/terms
+      ) ;;
+    app.picklog.staging.nightly)
+      args+=(--flavor staging --dart-define=ENVIRONMENT=staging)
+      variant=staging-release
+      [[ -e .env ]] || touch .env
+      sed -i '/id("com.google.gms.google-services")/d; /id("com.google.firebase.crashlytics")/d' "$gradle" ;;
+    net.construapp.construapp.nightly)
+      args+=("--dart-define-from-file=$HOME/.config/devloop/construapp-nightly.json")
+      cat > lib/firebase_options.dart <<'DART'
+import 'package:firebase_core/firebase_core.dart';
+class DefaultFirebaseOptions {
+  static const currentPlatform = FirebaseOptions(
+    apiKey: 'offline-nightly', appId: '1:000000000000:android:0000000000000000',
+    messagingSenderId: '000000000000', projectId: 'demo-offline-nightly',
+  );
+}
+DART
+      sed -i '/<application/,/>/ { />/a\        <meta-data android:name="firebase_analytics_collection_deactivated" android:value="true"/>\n        <meta-data android:name="firebase_messaging_auto_init_enabled" android:value="false"/>
+      }' "$manifest"
+      sed -i '/id("com.google.gms.google-services")/d' "$gradle" ;;
+  esac
+  # Keep the debug certificate used on first install, even when systemd and
+  # the terminal resolve the Android user directory differently.
+  case "$package" in
+    dev.pickforge.pickdeck.nightly|dev.pickforge.pickscribe.nightly|com.mudinha.nightly)
+      debug_store="$HOME/.android/debug.keystore" ;;
+    *) debug_store="$HOME/.config/.android/debug.keystore" ;;
+  esac
+  [[ -f $debug_store ]] || { echo "Missing nightly debug keystore" >&2; exit 1; }
+  sed -i "/^    buildTypes {/i\    signingConfigs.getByName(\"debug\").storeFile = file(\"$debug_store\")" "$gradle"
+  sed -i '/^    buildTypes {/a\        getByName("release") { applicationIdSuffix = "'"${suffix}"'" }' "$gradle"
+  sed -i "0,/android:label=\"[^\"]*\"/s//android:label=\"$label Nightly\"/" "$manifest"
+  sha256sum "${files[@]}" > "$DEVLOOP_CACHE/overlay"
+  export GRADLE_OPTS="-Dorg.gradle.workers.max=2 -Dorg.gradle.daemon=true -Dorg.gradle.caching=true"
+  if [[ $package == net.construapp.construapp*.nightly ]]; then
+    export GRADLE_OPTS="$GRADLE_OPTS -Dorg.gradle.java.home=/usr/lib/jvm/java-21-openjdk"
+  fi
+  if [[ -z ${client:-} && -f config/dev-android.json ]]; then args+=(--dart-define-from-file=config/dev-android.json); fi
+  # A repo with a notes generator bundles its Nightly groups. It writes a file
+  # git ignores and never fails the build.
+  notes="$(git rev-parse --show-toplevel)/tools/release_notes.py"
+  if [[ -f $notes ]]; then
+    RELEASE_NOTES_WRITER=claude python3 -I "$notes" nightly || echo "release notes skipped" >&2
+  fi
+  fvm flutter pub get --enforce-lockfile
+  fvm flutter build apk --release --target-platform android-arm64 \
+    --build-name="0.0.0-nightly.${DEVLOOP_SHA:0:10}" "${args[@]}"
+  file="build/app/outputs/flutter-apk/app-$variant.apk"
+  git diff --exit-code --quiet HEAD -- pubspec.lock
+  if [[ $package == dev.pickforge.pickscribe.nightly ]]; then
+    unzip -l "$file" 'lib/arm64-v8a/libggml-htp-v75.so' >/dev/null || {
+      echo "Missing Hexagon NPU library in Lalia Nightly APK" >&2
+      exit 1
+    }
+  fi
+  signer() {
+    "$tools/apksigner" verify --print-certs "$1" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p'
+  }
+  cert=$(signer "$file")
+  [[ -n $cert ]]
+  if [[ -s $DEVLOOP_STATE/installed ]]; then
+    current=$(cat "$DEVLOOP_STATE/installed")
+    [[ $(signer "$DEVLOOP_CACHE/$current.apk") == "$cert" ]] || {
+      echo "Nightly signing certificate changed. Keeping the installed app." >&2
+      exit 1
+    }
+  fi
+  "$tools/aapt" dump badging "$file" > "$DEVLOOP_CACHE/badging"
+  grep -Fq "package: name='$package' " "$DEVLOOP_CACHE/badging"
+  if grep -Fxq "application-debuggable" "$DEVLOOP_CACHE/badging"; then
+    echo "Nightly APK must be built in release mode (not debuggable)" >&2
+    exit 1
+  fi
+  grep -Fxq "application-label:'$label Nightly'" "$DEVLOOP_CACHE/badging"
+  grep -Fq "versionName='0.0.0-nightly.${DEVLOOP_SHA:0:10}'" "$DEVLOOP_CACHE/badging"
+  if [[ -n ${client:-} ]]; then
+    [[ $(sha256sum "$client" | cut -d' ' -f1) == "$digest" ]]
+    printf '%s %s\n' "$DEVLOOP_SHA" "$digest" > "$DEVLOOP_CACHE/client.new"
+    mv "$DEVLOOP_CACHE/client.new" "$DEVLOOP_CACHE/client"
+  fi
+  install -m 600 "$file" "$apk"
+  sha256sum "$apk" > "$apk.sha256"
+  exit
+fi
+[[ $action == install ]]
+expected=$(cat "$DEVLOOP_STATE/../fold.sha256")
+fold_transport() {
+  local transport serial
+  while read -r transport; do
+    serial=$(timeout 5 adb -t "$transport" shell getprop ro.serialno | tr -d '\r\n') || continue
+    [[ -n $serial && $(printf %s "$serial" | sha256sum | cut -d' ' -f1) == "$expected" ]] || continue
+    [[ $(timeout 5 adb -t "$transport" shell am get-current-user | tr -d '\r') == 0 ]] || continue
+    echo "$transport"
+    return 0
+  done < <(timeout 10 adb devices -l | awk '$2=="device" && /model:SM_F956B/ {sub(/.*transport_id:/,""); if ($0 ~ /^[0-9]+$/) print}')
+  return 1
+}
+if ! transport=$(fold_transport); then
+  # Only reconnect the already paired Fold. Verify its identity over ADB again.
+  while read -r service kind endpoint _; do
+    [[ $kind == _adb-tls-connect._tcp && $service == adb-*-* ]] || continue
+    [[ $endpoint =~ ^[0-9.]+:[0-9]+$ ]] || continue
+    serial=${service#adb-}
+    [[ $(printf %s "${serial%%-*}" | sha256sum | cut -d' ' -f1) == "$expected" ]] || continue
+    timeout 10 adb connect "$endpoint" >/dev/null 2>&1 || continue
+    break
+  done < <(timeout 5 adb mdns services)
+  transport=$(fold_transport) || exit 75
+fi
+adb_cmd=(timeout 15 adb -t "$transport" shell)
+activities=$("${adb_cmd[@]}" dumpsys activity activities) || exit 75
+if active=$(grep -E 'mResumedActivity|topResumedActivity' <<< "$activities"); then
+  [[ $active != *"$package/"* ]] || exit 75
+else
+  # A sleeping Fold has no resumed activity. Unknown screen state must wait.
+  "${adb_cmd[@]}" dumpsys power | grep -E '^[[:space:]]*mWakefulness=(Dozing|Asleep)[[:space:]]*$' >/dev/null || exit 75
+fi
+sha256sum -c "$apk.sha256"
+badging=$("$tools/aapt" dump badging "$apk")
+[[ $badging == "package: name='$package' "* ]]
+# Keep the pending hash until the installer receipt is durable. An ADB
+# disconnect can happen between the device commit and any host-side write.
+save_receipt() {
+  printf '%s\n' "$2" > "$DEVLOOP_STATE/$1.new"
+  mv "$DEVLOOP_STATE/$1.new" "$DEVLOOP_STATE/$1"
+}
+get_uid() {
+  local packages
+  packages=$("${adb_cmd[@]}" pm list packages --user 0 -U "$package" | tr -d '\r') || return 1
+  awk -v p="package:$package" '$1 == p { if ($2 !~ /^uid:[0-9]+$/ || seen++) exit 1; print $2 }' <<<"$packages"
+}
+device_hash() {
+  local path actual
+  path=$("${adb_cmd[@]}" pm path --user 0 "$package" | tr -d '\r') || return 1
+  [[ $path =~ ^package:(/data/app/[-a-zA-Z0-9_~=/+.]+/base.apk)$ ]] || return 1
+  actual=$("${adb_cmd[@]}" sha256sum "${BASH_REMATCH[1]}") || return 1
+  [[ ${actual%% *} =~ ^[a-f0-9]{64}$ ]] || return 1
+  echo "${actual%% *}"
+}
+
+digest=local
+case "$package" in
+  app.picklog.nightly|net.construapp.construapp.personal.nightly)
+    key=${DEVLOOP_STATE##*/}
+    key=${key%-personal}
+    [[ $key == picklog || $key == construapp ]]
+    read -r revision digest < "$DEVLOOP_CACHE/client"
+    [[ $revision == "$DEVLOOP_SHA" && $digest =~ ^[a-f0-9]{64}$ ]]
+    [[ $(sha256sum "$HOME/.config/devloop/clients/$key.json" | cut -d' ' -f1) == "$digest" ]]
+    if [[ -s $DEVLOOP_STATE/android-uid || -s $DEVLOOP_STATE/installed ]]; then
+      [[ $(cat "$DEVLOOP_STATE/client.sha256") == "$digest" ]]
+    fi ;;
+esac
+uid=$(get_uid) || exit 75
+hash=$(sha256sum "$apk" | cut -d' ' -f1)
+actual=''
+if [[ -s $DEVLOOP_STATE/android-uid ]]; then
+  [[ -n $uid && $uid == "$(cat "$DEVLOOP_STATE/android-uid")" ]] || { echo "Android profile missing or changed" >&2; exit 1; }
+elif [[ -s $DEVLOOP_STATE/installed ]]; then
+  [[ -n $uid ]] || { echo "Previous installation missing. Refusing to start with empty data." >&2; exit 1; }
+elif [[ -n $uid ]]; then
+  actual=$(device_hash) || exit 75
+  [[ -s $DEVLOOP_STATE/pending-apk && $(cat "$DEVLOOP_STATE/pending-apk") == "$package $actual $digest" ]] ||
+    { echo "Unrecognized Android installation" >&2; exit 1; }
+  save_receipt client.sha256 "$digest"
+  save_receipt android-uid "$uid"
+fi
+if [[ $actual != "$hash" ]]; then
+  flags=(--user 0)
+  if [[ -n $uid ]]; then flags+=(-r); fi
+  save_receipt pending-apk "$package $hash $digest"
+  if ! timeout 180 adb -t "$transport" install "${flags[@]}" "$apk"; then
+    timeout 5 adb -t "$transport" get-state >/dev/null 2>&1 || exit 75
+    actual=$(device_hash) || { [[ -n $(get_uid) ]] || exit 1; exit 75; }
+    [[ $actual == "$hash" ]] || exit 1
+  fi
+fi
+actual=$(device_hash) || exit 75
+[[ $actual == "$hash" ]]
+after=$(get_uid) || exit 75
+[[ -n $after && ( -z $uid || $after == "$uid" ) ]] || { echo "Android profile identity changed" >&2; exit 1; }
+save_receipt client.sha256 "$digest"
+save_receipt android-uid "$after"
+save_receipt pending-apk ""

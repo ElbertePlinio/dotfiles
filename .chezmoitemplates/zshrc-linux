@@ -39,6 +39,16 @@ export BUN_INSTALL="$HOME/.bun"
 export PATH="$BUN_INSTALL/bin:$PATH"
 export CHROME_EXECUTABLE=/usr/bin/google-chrome-stable
 
+# Standalone Android SDK + OpenJDK 21 (no Android Studio IDE / bundled JBR needed)
+if [[ -d /usr/lib/jvm/java-21-openjdk ]]; then
+  export JAVA_HOME="${JAVA_HOME:-/usr/lib/jvm/java-21-openjdk}"
+fi
+if [[ -d "$HOME/Android/Sdk" ]]; then
+  export ANDROID_HOME="${ANDROID_HOME:-$HOME/Android/Sdk}"
+  export ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+  export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
+fi
+
 {{ template "zshrc-common" . -}}
 # Qwen3.6 35B A3B APEX - RX 9070 XT - 262K TurboQuant
 qwen262k() {

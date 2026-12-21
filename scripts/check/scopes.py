@@ -18,11 +18,11 @@ PROFILE = HOME / ".config/agent-config-sync/doctor.json"
 SCOPES = {
     "routing": [".local/bin/agent-route"],
     "motion": [".local/bin/motion-frames", ".agents/motion-recordings.md"],
-    "instructions": [".codex/AGENTS.md", ".claude/CLAUDE.md", ".agents/hermes-system-prompt.md",
-                     ".agents/skills/kickoff/references/delegation.md"],
+    "instructions": [".codex/AGENTS.md", ".claude/CLAUDE.md", ".grok/AGENTS.md", ".config/opencode/AGENTS.md",
+                     ".agents/hermes-system-prompt.md", ".agents/skills/kickoff/references/delegation.md"],
     "cli": [".local/bin/agent-config-sync"],
 }
-CLIENTS = {".codex": "codex", ".claude": "claude"}
+CLIENTS = {".codex/": "codex", ".claude/": "claude", ".grok/": "grok", ".config/opencode/": "opencode"}
 SKILL = re.compile(r"skill:([a-z0-9][a-z0-9-]*)")
 
 
@@ -55,7 +55,8 @@ def paths_for(scope, active):
     if match:
         return [f".agents/skills/{match[1]}/SKILL.md"]
     check(scope in SCOPES, "Choose routing, motion, instructions, cli or skill:NAME.")
-    return [name for name in SCOPES[scope] if CLIENTS.get(name.split("/")[0]) in [None, *active]]
+    owner = lambda name: next((client for root, client in CLIENTS.items() if name.startswith(root)), None)
+    return [name for name in SCOPES[scope] if owner(name) in [None, *active]]
 
 
 def target(name):

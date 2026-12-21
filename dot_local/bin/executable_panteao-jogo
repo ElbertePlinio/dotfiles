@@ -46,46 +46,17 @@ def restore():
     publish("off")
 
 
-def stop_child(child):
-    if not child:
-        return
-    child.terminate()
-    try:
-        child.wait(timeout=2)
-    except subprocess.TimeoutExpired:
-        child.kill()
-        child.wait()
-
-
 def watch():
     restore()
-    generation = None
-    child = None
-    retry_at = 0
+    active = False
     while True:
-        try:
-            current = FLAG.stat().st_mtime_ns
-        except FileNotFoundError:
-            current = None
-        if generation != current:
-            stop_child(child)
-            child = None
-            if generation is not None:
-                restore()
-            if current is not None:
+        current = FLAG.exists()
+        if current != active:
+            if current:
                 enable()
-            generation = current
-            retry_at = 0
-        if generation is not None:
-            if child and child.poll() is not None:
-                if child.returncode:
-                    print("T3 unavailable. Retrying in 30 seconds.", file=sys.stderr)
-                    publish("warning")
-                    retry_at = time.monotonic() + 30
-                child = None
-            if not child and time.monotonic() >= retry_at:
-                child = subprocess.Popen([BIN / "panteao-steer"], stdout=subprocess.DEVNULL,
-                                         stderr=subprocess.DEVNULL)
+            else:
+                restore()
+            active = current
         time.sleep(1)
 
 

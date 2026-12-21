@@ -1,7 +1,8 @@
 #!/bin/sh
 set -eu
 
-cli="$HOME/Projects/Personal/pi-kit/cli/lanes.ts"
+cli="$HOME/.local/share/devloop/pi-kit/current/cli/lanes.ts"
+[ -f "$cli" ] || cli="$HOME/Projects/Personal/pi-kit/cli/lanes.ts"
 
 if ! command -v bun >/dev/null 2>&1; then
   printf '%s\n' 'error: bun is required for pickforge-lanes' >&2
@@ -12,4 +13,5 @@ if [ ! -f "$cli" ]; then
   exit 1
 fi
 
+cli=$(readlink -f "$cli")
 exec bun "$cli" "$@"

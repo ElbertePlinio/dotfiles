@@ -67,7 +67,7 @@
       "Bash(wget *)",
       "WebFetch(*)",
       "mcp__codegraph__*",
-      "mcp__pickscribe__*"
+      "mcp__lalia__*"
     ],
     "defaultMode": "auto"
   },
@@ -177,32 +177,10 @@
           }
         ]
       }{{ end }}
-    ],
-    "SubagentStart": [
-{{ if $tools.aiMemory }}      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "{{ $tools.aiMemory }} --data-dir {{ .chezmoi.homeDir }}/.local/share/ai-memory hook --event subagent-start --agent claude-code --server-url http://127.0.0.1:49374",
-            "timeout": 10
-          }
-        ]
-      }{{ end }}
-    ],
-    "SubagentStop": [
-{{ if $tools.aiMemory }}      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "{{ $tools.aiMemory }} --data-dir {{ .chezmoi.homeDir }}/.local/share/ai-memory hook --event subagent-stop --agent claude-code --server-url http://127.0.0.1:49374",
-            "timeout": 10
-          }
-        ]
-      }{{ end }}
     ]
   },
 {{- /* Machine-local plugins come from a file that stays outside this public repository. */}}
-{{- $plugins := dict "context7@claude-plugins-official" true "pyright-lsp@claude-plugins-official" true "rust-analyzer-lsp@claude-plugins-official" true "typescript-lsp@claude-plugins-official" true "stripe@claude-plugins-official" true "hyperframes@hyperframes" true }}
+{{- $plugins := dict "context7@claude-plugins-official" true "pyright-lsp@claude-plugins-official" false "rust-analyzer-lsp@claude-plugins-official" false "typescript-lsp@claude-plugins-official" false }}
 {{- $localPlugins := joinPath .chezmoi.homeDir ".config/chezmoi/claude-plugins.json" }}
 {{- if stat $localPlugins }}{{ $plugins = mergeOverwrite $plugins (include $localPlugins | fromJson) }}{{ end }}
   "enabledPlugins": {
@@ -222,13 +200,19 @@
   "autoCompactWindow": 400000,
   "modelSettings": {
     "claude-sonnet-5-6": {
-      "effortLevel": "medium"
+      "effortLevel": "medium",
+      "autoCompactWindow": "auto"
     },
     "claude-opus-5-6": {
-      "effortLevel": "medium"
+      "effortLevel": "medium",
+      "autoCompactWindow": "auto"
     },
     "claude-fable-5-2": {
-      "effortLevel": "medium"
+      "effortLevel": "medium",
+      "autoCompactWindow": "auto"
+    },
+    "claude-haiku-5-5": {
+      "autoCompactWindow": "auto"
     }
   },
   "tui": "fullscreen",

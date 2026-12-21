@@ -18,7 +18,7 @@ Apply the following to a main owner thread in T3. Keep the same parent responsib
        - Grade
 
 5. Before reporting completion, compare the current request with proof for the delivered revision. Verify final checks, QA, dependencies and any required merge SHA, issue closure and installation. Reuse valid evidence. Resolve gaps or report the blocker and keep the thread open. Respect narrower endpoints and read-only requests.
-6. Disarm and prepare the normal delivery report. Run the [catch-up](../../catch-up/SKILL.md) final check automatically, even after a PR wake. Check eligibility before completing the plan. Follow its settlement rule once, then send the report.
+6. Disarm and prepare the normal delivery report. Keep the thread open by default. Run the [catch-up](../../catch-up/SKILL.md) final check only when an explicit settle or catch-up request applies, or after a verified autonomous merge delivery (full-send, full-stop or kickoff), even after a PR wake. Follow its settlement rule once when eligible, then send the report.
 
 After an interruption, check current owner intent, default branch, PR, issue and overlapping deliveries before spending another attempt. Verify whether the original problem still exists. If another change solved it, prove the outcome and finish only the remaining obligations. Do not reopen work, close a competing PR, rewrite history or stop unrelated processes. Identify resources by the exact saved handle and verified owner. An ordinary status question is read-only. For explicit catch-up requests, follow the skill’s summary and settlement rules.
 

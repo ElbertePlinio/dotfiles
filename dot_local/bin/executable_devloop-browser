@@ -1,0 +1,562 @@
+#!/usr/bin/env python3
+"""Run the reviewed nightly browser suite one recoverable batch at a time."""
+import argparse
+import collections
+from contextlib import contextmanager
+import fcntl
+import gzip
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import runpy
+import shlex
+import subprocess as sp
+import sys
+import tarfile
+import tempfile
+import time
+import zlib
+
+HOME = Path.home()
+DRIVER = Path(__file__).with_name(Path(__file__).name.replace("devloop-browser", "devloop-ci"))
+CI = runpy.run_path(str(DRIVER))
+call, require, api, remote = (CI[k] for k in ("call", "require", "api", "remote"))
+ROOT = HOME / ".local/state/devloop-browser"
+CONTROL = ROOT / "schedule"
+TIMER = "devloop-browser.timer"
+WORKFLOW = "e2e.yml"
+BLOB = "53117003b50fe36faed3cb52d97cd96bdbfa80b6"
+FILES = {"ci.yml": "05f571f4a7ec4e70e74dc0a0b4c29913f44fda51",
+         "deploy.yml": "04642e924f722ad1a15d1569473b22702616dbb1", WORKFLOW: BLOB}
+TEST_SCRIPT = "6e46ac2462a86bb337c46a39c6f0d40d10dba586"
+PG = "postgres@sha256:742f40ea20b9ff2ff31db5458d127452988a2164df9e17441e191f3b72252193"
+UBUNTU = "ubuntu@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09"
+IMAGE = re.compile("sha256:[0-9a-f]{64}")
+
+
+def save(path, data):
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as f:
+        json.dump(data, f, sort_keys=True)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(f.name, path)
+    fd = os.open(path.parent, os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def digest(path):
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def identity(repo):
+    meta = CI["owned"](repo)
+    require(meta["id"] == 1261284938 and meta["default_branch"] == "main", "unexpected project")
+    prefix = "repos/" + repo
+    wf = api(f"{prefix}/actions/workflows/{WORKFLOW}")
+    require(wf["id"] == 382475669 and wf["path"] == ".github/workflows/" + WORKFLOW, "workflow changed")
+    return prefix, wf["state"]
+
+
+def revision(repo):
+    prefix, state = identity(repo)
+    sha = api(prefix + "/git/ref/heads/main")["object"]["sha"]
+    require(re.fullmatch("[0-9a-f]{40}", sha), "invalid main revision")
+    def files(path):
+        return api(f"{prefix}/contents/{path}?ref={sha}")
+    require({f["name"]: f["sha"] for f in files(".github/workflows")} == FILES,
+            "review workflow changes before running")
+    require(files("scripts/test.ts")["sha"] == TEST_SCRIPT, "review the test sequence")
+    return dict(repo=repo, sha=sha, blob=BLOB, workflow=WORKFLOW, state=state)
+
+
+RUNTIME = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
+
+
+def gaming():
+    return (RUNTIME / "modo-jogo").exists()
+
+
+class ImageChanged(ValueError):
+    pass
+
+
+class TransferInterrupted(ValueError):
+    pass
+
+
+class GameDeferred(ValueError):
+    pass
+
+
+def available():
+    if gaming():
+        raise GameDeferred("game mode: private checkout deferred")
+
+
+@contextmanager
+def worker_slot():
+    # The timer waits on the outer lock before starting the nonblocking devloop-ci CLI.
+    available()
+    CI["STATE"].mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (RUNTIME / "devloop-ci-worker.lock").open("a") as slot:
+        fcntl.flock(slot, fcntl.LOCK_EX)
+        with (CI["STATE"] / "lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            available()
+            yield
+
+
+def provision():
+    with worker_slot():
+        CI["ensure_boat"]()
+        return tool_image()
+
+
+def tool_image():
+    # Only public tools enter this image. No source, test data or credentials.
+    recipe = f"""FROM {CI['WEB']} AS bun
+FROM {CI['NODE']} AS node
+FROM {UBUNTU}
+COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
+COPY --from=node /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+RUN test "$(bun --version)" = 1.4.4 && node -v
+"""
+    install = """export DEBIAN_FRONTEND=noninteractive
+bun x playwright@1.60.0 install --with-deps chromium
+test -n "$(find /ms-playwright -name chrome-headless-shell -type f -print -quit)"
+"""
+    cache = ROOT / ("tools-" + hashlib.sha256((remote()[-1] + recipe + install).encode()).hexdigest())
+    if cache.exists():
+        image = json.loads(cache.read_text())
+        require(IMAGE.fullmatch(image), "invalid tool image")
+        if not call(*remote(), f"docker image inspect {image} >/dev/null 2>&1 || echo missing"):
+            return image
+    call(*remote(), "docker network inspect devloop-ci >/dev/null")
+    base = sp.run([*remote(), "docker build --quiet --network=none -"], input=recipe, text=True,
+                  capture_output=True, timeout=480)
+    image = base.stdout.strip()
+    require(base.returncode == 0 and IMAGE.fullmatch(image), "browser tool build failed")
+    image = call(*remote(), f"""set -e
+cid=$(docker create --label devloop-browser.provision=chromium --network=devloop-ci --cpus=3 --memory=5g {image} timeout 800 bash -ec {shlex.quote(install)})
+trap 'docker rm -f "$cid" >/dev/null' EXIT
+trap 'exit 129' HUP INT TERM
+docker start -a "$cid" >&2
+test "$(docker inspect -f '{{{{.State.ExitCode}}}}' "$cid")" = 0
+docker commit "$cid" """, timeout=900)
+    require(IMAGE.fullmatch(image), "provisioning did not return a tool image")
+    save(cache, image)
+    return image
+
+
+def group_tests(specs):
+    files = {}
+    seen = set()
+    for spec in specs:
+        name, key = spec["file"], spec["id"]
+        require(re.fullmatch(r"tests/[a-zA-Z0-9_./-]+\.e2e\.ts", name)
+                and not any(x in ("", ".", "..") for x in name.split("/")), "unsupported test path")
+        require(re.fullmatch("[a-f0-9]{20}-[a-f0-9]{20}", key) and key not in seen, "missing or duplicate test")
+        seen.add(key)
+        files.setdefault(name, []).append(key)
+    require(files and "tests/a11y-scan.e2e.ts" in files, "missing accessibility suite")
+    groups = [[] for _ in range(min(8, len(files)))]
+    for name in sorted(files, key=lambda f: (-len(files[f]), f)):
+        min(groups, key=lambda g: sum(len(files[k]) for k in g)).append(name)
+    groups.sort(key=lambda g: "tests/a11y-scan.e2e.ts" not in g)
+    return files, groups
+
+
+SETUP = """set -eo pipefail
+cd "$(mktemp -d /var/tmp/check.XXXXXXXX)"
+tar -xzf -
+export DATABASE_URL=postgres://postgres:postgres@127.0.0.1:55432/prova_clara
+export E2E_DATABASE_URL=$DATABASE_URL
+export CI=true
+unset SKIP_E2E REAL_AI_E2E
+cache=$(mktemp -d)
+for artifact in /ms-playwright/chromium-* /ms-playwright/chromium_headless_shell-* /ms-playwright/ffmpeg-*; do
+  test -d "$artifact" || exit 46
+  ln -s "$artifact" "$cache/"
+done
+export PLAYWRIGHT_BROWSERS_PATH="$cache"
+
+bun install --frozen-lockfile >&2 || exit 41
+bun run db:migrate >&2 || exit 42
+"""
+DATABASE = f"""set -e
+db=$(docker run -d --rm --network=devloop-ci --cpus=1 --memory=1400m --tmpfs /var/lib/postgresql/data:rw,size=768m,uid=70,gid=70,mode=0700 --user postgres --cap-drop=ALL --security-opt=no-new-privileges -e POSTGRES_DB=prova_clara -e POSTGRES_PASSWORD=postgres -e PGPORT=55432 {PG} postgres -c listen_addresses=127.0.0.1 -p 55432)
+trap 'docker rm -f "$db" >/dev/null 2>&1 || true' EXIT
+trap 'exit 129' HUP TERM INT
+tries=0
+while ! docker exec "$db" pg_isready -h 127.0.0.1 -p 55432 -U postgres -d prova_clara >/dev/null;do
+ test "$(docker inspect -f '{{{{.State.Running}}}}' "$db" 2>/dev/null)" = true || exit 40; tries=$((tries+1)); test "$tries" -le 50 || exit 40; sleep 1
+done
+"""
+# The full JSON contains the web server environment. Only return case IDs,
+# outcomes and the accessibility/trace artifacts the original workflow kept.
+SUMMARY = """const doc = JSON.parse(require('fs').readFileSync('pw.json','utf8'));
+const tests = [];
+function visit(suite) {
+  for (const nested of suite.suites || []) visit(nested);
+  for (const spec of suite.specs || []) for (const t of spec.tests) {
+    tests.push({id:spec.id,file:spec.file,status:t.status,outcome:t.results.at(-1)?.status});
+  }
+}
+visit(doc);
+require('fs').writeFileSync('batch.json',JSON.stringify({errors:doc.errors.length,tests}));"""
+
+
+def command(image, names):
+    require(IMAGE.fullmatch(image), "invalid browser image")
+    steps = SETUP
+    if names:
+        steps += "bun run e2e:db:start >&2 || exit 43\n"
+        args = shlex.join(["^.*/" + re.escape(name) + "$" for name in names])
+    else:
+        steps += "SKIP_E2E=1 bun run test >&2 || exit 43\n"
+        args = "--list"
+    steps += f"""./node_modules/.bin/playwright install chromium >&2 || exit 45
+rc=0
+PLAYWRIGHT_JSON_OUTPUT_FILE=pw.json ./node_modules/.bin/playwright test --reporter=json {args} >&2 || rc=49
+node -e {shlex.quote(SUMMARY)} >&2 || exit 46
+shopt -s nullglob globstar
+files=(batch.json test-results/accessibility/*.json test-results/**/trace.zip)
+tar -czf - -- "${{files[@]}}" || exit 47
+exit "$rc"
+"""
+    return DATABASE + (
+        'docker run --rm --init -i --network="container:$db" --user 1000:1000 -e HOME=/tmp '
+        '--cap-drop=ALL --security-opt=no-new-privileges --shm-size=1g --memory=5g '
+        f'--cpus=3 --pids-limit=768 --entrypoint /usr/bin/timeout {image} 840 bash -c {shlex.quote(steps)}')
+
+
+def inspect_report(path):
+    require(0 < path.stat().st_size < 128 * 1024**2, "invalid download size")
+    # Check gzip integrity to the end, including any truncated trailer.
+    try:
+        return read_report(path)
+    except zlib.error as exc:
+        raise ValueError('corrupt report archive') from exc
+
+
+def read_report(path):
+    with gzip.open(path) as stream:
+        total = 0
+        while block := stream.read(1024**2):
+            total += len(block)
+            require(total < 512 * 1024**2, "report too large")
+    reports, seen, result = 0, set(), None
+    with tarfile.open(path, mode="r|gz") as archive:
+        for entry in archive:
+            name = entry.name
+            require(entry.isfile() and name not in seen and len(seen) < 1500 and entry.size > 0
+                    and not any(x in ("", ".", "..") for x in name.split("/"))
+                    and chr(92) not in name, "invalid report member")
+            seen.add(name)
+            stream = archive.extractfile(entry)
+            if name == "batch.json":
+                require(entry.size < 4 * 1024**2, "oversized report")
+                result = json.load(stream)
+            elif re.fullmatch(r"test-results/accessibility/axe-[^/]+\.json", name):
+                require(entry.size < 8 * 1024**2, "oversized accessibility scan")
+                scan = json.load(stream)
+                require(scan["executedRuleCount"] > 0 and scan["violations"] == [], "accessibility check failed")
+                reports += 1
+            else:
+                require(re.fullmatch(r"test-results/(?:[^/]+/)*trace\.zip", name)
+                        and stream.read(2) == b"PK", "invalid trace")
+    require(result is not None and result["errors"] == 0, "invalid browser result")
+    return result["tests"], reports
+
+
+def verify(rows, reports, files, names):
+    expected = sorted(key for name in names for key in files[name])
+    require(sorted(row["id"] for row in rows) == expected, "incomplete or duplicate tests")
+    require("tests/a11y-scan.e2e.ts" not in names or reports, "missing accessibility reports")
+    require(all((row["status"], row["outcome"]) in (("expected", "passed"), ("skipped", "skipped"))
+                for row in rows), "browser tests failed")
+    return collections.Counter(row["outcome"] for row in rows)
+
+
+class Run:
+    def __init__(self, info):
+        self.info = info
+        self.sha = info["sha"]
+        self.key = hashlib.sha256((digest(DRIVER) + digest(Path(__file__)) + remote()[-1]).encode()).hexdigest()
+        self.base = ROOT / self.sha / self.key
+        self.base.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.source = self.image = self.cached_image = None
+
+    def transfer(self, names, tmp, report):
+        available()
+        if self.source is None:
+            self.image = provision()
+            if self.cached_image and self.cached_image != self.image:
+                raise ImageChanged("worker image changed")
+            repo = tmp / "repo"
+            repo.mkdir()
+            sha = CI["checkout"](repo, self.info, None)
+            require(sha == self.sha and call("git", "rev-parse", sha + ":scripts/test.ts",
+                                             cwd=repo) == TEST_SCRIPT, "checkout changed")
+            self.source = tmp / "src.tar.gz"
+            with self.source.open("wb") as out:
+                sp.run(["git", "--no-replace-objects", "archive", "--format=tar.gz", sha],
+                       cwd=repo, stdout=out, stderr=sp.DEVNULL, check=True, timeout=90)
+                require(0 < out.tell() < 512 * 1024**2, "archive too large")
+        with worker_slot(), self.source.open("rb") as src, report.open("wb") as out:
+            available()
+            result = sp.run(["prlimit", "--fsize=134217728", *remote(), command(self.image, names)],
+                            stdin=src, stdout=out, stderr=sp.DEVNULL, timeout=960)
+            os.fsync(out.fileno())
+        return result.returncode
+
+    def batch(self, index, tmp, names, files, replay):
+        label = f"batch-{index:02}" if index else "unit-and-list"
+        mark = self.out / (label + ".json")
+        cached = mark.is_file() and not replay
+        if cached:
+            record = json.loads(mark.read_text())
+            require(record["sha"] == self.sha and record["key"] == self.key and record["files"] == names
+                    and IMAGE.fullmatch(record["image"]), "invalid checkpoint")
+            report = self.out / (label + ".tar.gz")
+            require(digest(report) == record["digest"], "corrupt checkpoint, use run to refresh")
+            image = self.image or self.cached_image
+            require(not image or image == record["image"], "inconsistent image, use run to refresh")
+            self.cached_image = record["image"]
+        else:
+            print("Checking", label, flush=True)
+            report = tmp / (label + ".tar.gz")
+            try:
+                code = self.transfer(names, tmp, report)
+            except sp.TimeoutExpired as exc:
+                raise TransferInterrupted(f"{label} timed out") from exc
+            if code == 255:
+                raise TransferInterrupted(f"{label} interrupted")
+            require(code in (0, 49), f"{label} interrupted or setup failed ({code})")
+            if code:
+                failed = self.out / f"{label}-failed-{time.time_ns()}.tar.gz"
+                os.replace(report, failed)
+                raise ValueError(f"test failure, see {failed}")
+        try:
+            rows, scans = inspect_report(report)
+            value = verify(rows, scans, files, names) if names else group_tests(rows)
+        except (ValueError, KeyError, TypeError, EOFError, OSError, tarfile.TarError):
+            if not cached:
+                os.replace(report, self.out / f"{label}-rejected-{time.time_ns()}.tar.gz")
+            raise
+        if not cached:
+            target = self.out / report.name
+            os.replace(report, target)
+            save(mark, dict(sha=self.sha, key=self.key, image=self.image, files=names, digest=digest(target)))
+        return value
+
+    def check(self, fresh=False):
+        try:
+            self.check_generation(fresh)
+        except ImageChanged:
+            # A rebuilt image invalidates all earlier receipts. Keep that generation intact.
+            print("Worker image changed. Restarting once with a clean generation.", flush=True)
+            self.cached_image = self.source = self.image = None
+            self.check_generation(True)
+
+    def check_generation(self, fresh):
+        current = self.base / "generation"
+        if fresh or not current.exists():
+            save(current, secrets.token_hex(8))
+        generation = json.loads(current.read_text())
+        require(re.fullmatch("[0-9a-f]{16}", generation), "invalid generation")
+        self.out = self.base / generation
+        self.out.mkdir(mode=0o700, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=self.out) as work:
+            tmp = Path(work)
+            files, groups = self.batch(0, tmp, [], {}, fresh)
+            counts = collections.Counter()
+            for i, names in enumerate(groups, 1):
+                counts.update(self.batch(i, tmp, names, files, fresh))
+        require(revision(self.info["repo"]) == self.info, "main or workflow state changed, check again")
+        save(self.out / "success", dict(sha=self.sha, key=self.key, counts=counts, batches=len(groups)))
+        print(self.sha, dict(counts), self.out)
+
+
+def enabled():
+    for check in ("is-enabled", "is-active"):
+        call("systemctl", "--user", check, "--quiet", TIMER)
+
+
+def schedule(repo, mode, **extra):
+    save(CONTROL, dict(repo=repo, mode=mode, workflow=WORKFLOW, blob=BLOB, **extra))
+
+
+def preflight(info):
+    enabled()
+    config = HOME / ".config/devloop/release/prepare.py"
+    require(not config.exists() or info["repo"] not in config.read_text(), "release gate still requires Actions")
+    prefix = "repos/" + info["repo"]
+    CI["check_protection"](dict(blob=BLOB, branch="main"), prefix)
+    for name in ("ci.yml", "deploy.yml"):
+        require(api(f"{prefix}/actions/workflows/{name}")["state"] == "active", "sibling workflow changed")
+    if info["state"] == "disabled_manually":
+        return
+    require(info["state"] == "active", "workflow not active")
+    runs = api(f"{prefix}/actions/workflows/{WORKFLOW}/runs?branch=main&per_page=30")
+    require(all(r["status"] == "completed" for r in runs["workflow_runs"]), "GitHub is still running E2E")
+
+
+def switch(info, run):
+    require(info["state"] == "active", "workflow not active")
+    preflight(info)
+    run.check()
+    preflight(info)
+    require(revision(info["repo"]) == info, "main changed before switch")
+    change(info["repo"], "disabled_manually")
+
+
+def change(repo, target):
+    action = "disable" if target == "disabled_manually" else "enable"
+    schedule(repo, "disabling" if action == "disable" else "restoring")
+    api(f"repos/{repo}/actions/workflows/382475669/{action}", method="PUT")
+    require(identity(repo)[1] == target, "state unknown, run rollback")
+    schedule(repo, "local" if action == "disable" else "restored")
+
+
+def retry_trial(record):
+    if "after" in record:
+        save(CONTROL, dict(record, mode="stopped"))
+        raise TransferInterrupted("trial interrupted twice, check the worker and cancel with rollback")
+    # A disconnected worker has a 14-minute job deadline. Never rush an unknown result.
+    save(CONTROL, dict(record, mode="armed", after=int(time.time()) + 1200))
+    print("Trial interrupted. One delayed retry is pending.")
+
+
+def trial(record):
+    if record["mode"] == "testing":
+        # Only a terminated process can have left this state under the exclusive lock.
+        return retry_trial(record)
+    if time.time() < record.get("after", 0):
+        return
+    repo = record["repo"]
+    save(CONTROL, dict(record, mode="testing"))
+    try:
+        info = revision(repo)
+        run = Run(info)
+        require(record["sha"] == info["sha"] and record["key"] == run.key,
+                "main or runner changed since arming, cancel trial and review")
+        switch(info, run)
+    except GameDeferred:
+        save(CONTROL, record)
+    except (ValueError, OSError, KeyError, TypeError, EOFError, sp.SubprocessError, tarfile.TarError) as exc:
+        # An uncertain GitHub write must stay in the rollback journal.
+        if json.loads(CONTROL.read_text())["mode"] != "testing":
+            raise
+        if isinstance(exc, (TransferInterrupted, sp.TimeoutExpired)) or str(exc).startswith("gh api failed ("):
+            return retry_trial(record)
+        save(CONTROL, dict(record, mode="stopped"))
+        raise
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=["status", "test", "run", "switch", "arm", "trial", "scheduled", "rollback"])
+    parser.add_argument("repo", help="owner/repository", nargs="?")
+    parser.add_argument("--apply", action="store_true")
+    args = parser.parse_args()
+    ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if args.action == "status":
+        record = json.loads(CONTROL.read_text()) if CONTROL.exists() else {}
+        repo = args.repo or record.get("repo")
+        require(repo and (not record or repo == record["repo"]), "specify the reviewed repository")
+        print(repo, WORKFLOW, identity(repo)[1], record.get("mode", "restored"))
+        if record.get("deferred"):
+            print("Deferred until game mode ends")
+        return
+    with (ROOT / "lock").open("a") as lock:
+        if args.action == "trial" and gaming():
+            return
+        flags = 0 if args.action in ("trial", "scheduled") else fcntl.LOCK_NB
+        fcntl.flock(lock, fcntl.LOCK_EX | flags)
+        record = json.loads(CONTROL.read_text()) if CONTROL.exists() else {}
+        mode = record.get("mode", "restored")
+        repo = args.repo or record.get("repo")
+        if args.action == "trial":
+            if mode == "local" and record.get("deferred"):
+                args.action = "scheduled"
+            elif mode not in ("armed", "testing") or gaming():
+                return
+        if args.action == "scheduled" and mode in ("restored", "armed", "testing", "stopped"):
+            return
+        require(repo and (not record or repo == record["repo"]), "specify the reviewed repository")
+        if args.action == "rollback":
+            if mode in ("armed", "testing", "stopped"):
+                print("Cancel trial only", "(apply)" if args.apply else "(dry run)")
+                if args.apply:
+                    schedule(repo, "restored")
+                return
+            require(mode in ("local", "disabling", "restoring"), "no managed switch")
+            state = identity(repo)[1]
+            require(state in ("active", "disabled_manually"), "unexpected GitHub state")
+            print("Restore only e2e.yml", "(apply)" if args.apply else "(dry run)")
+            if args.apply:
+                if state == "active":
+                    schedule(repo, "restored")
+                else:
+                    change(repo, "active")
+            return
+        if args.action == "trial":
+            return trial(record)
+        if args.action == "scheduled" and mode == "local":
+            if gaming():
+                schedule(repo, "local", deferred=True)
+                return
+            schedule(repo, "local")
+        require(mode in ("local", "restored"), "interrupted switch, run rollback --apply")
+        info = revision(repo)
+        if mode == "local":
+            require(info["state"] == "disabled_manually", "GitHub changed, run rollback")
+            preflight(info)
+        else:
+            require(info["state"] == "active", "workflow not active")
+        run = Run(info)
+        if args.action in ("switch", "arm"):
+            require(mode == "restored", "already managed")
+            preflight(info)
+            print(args.action, "only e2e.yml", info["sha"], "(apply)" if args.apply else "(dry run)")
+            if args.apply:
+                if args.action == "arm":
+                    require(gaming(), "use switch when game mode is off")
+                    call("systemctl", "--user", "is-active", "--quiet", "devloop-browser-trial.timer")
+                    call("systemctl", "--user", "is-active", "--quiet", "devloop-browser-trial.path")
+                    schedule(repo, "armed", sha=info["sha"], key=run.key)
+                else:
+                    switch(info, run)
+        else:
+            try:
+                run.check(fresh=args.action == "run")
+            except GameDeferred:
+                if args.action != "scheduled":
+                    raise
+                schedule(repo, "local", deferred=True)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, OSError, KeyError, TypeError, EOFError, sp.SubprocessError, tarfile.TarError) as exc:
+        msg = str(exc) if type(exc) is ValueError else type(exc).__name__
+        if sys.argv[1:2] in (["scheduled"], ["trial"]):
+            try:
+                service = "devloop-browser-trial" if sys.argv[1] == "trial" else "devloop-browser"
+                sp.run(["notify-send", "Nightly browser tests", f"Check {service}.service on this PC."],
+                       timeout=8, check=False)
+            except (OSError, sp.SubprocessError):
+                pass
+        sys.exit(msg)

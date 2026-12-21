@@ -1,0 +1,10 @@
+[Unit]
+Description=Wake the Brontes Mac on a failed main CI run
+ConditionPathExists=%h/.local/state/brontes-mac/control.json
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin
+UMask=0077
+TimeoutStartSec=7min
+ExecStart=%h/.local/bin/brontes-mac ci

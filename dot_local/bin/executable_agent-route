@@ -127,7 +127,7 @@ def rank(job, meters, authors=(), skip=(), lead=None, rotation=0):
         reserve_band = 0
         if job == "code" and week:
             reserve_band = int(2 * week[0] / caps["weekly"]["cap"])
-        ranked.append((int(pressure * 10), not week, not affinity, reserve_band, tie, name))
+        ranked.append((int(pressure * 20), not week, not affinity, reserve_band, tie, name))
     return [row[-1] for row in sorted(ranked)]
 
 
