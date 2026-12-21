@@ -1,0 +1,651 @@
+#!/usr/bin/env python3
+"""Wake a specific Grok Build Mac via the Brontes extension, without API keys."""
+import argparse
+import base64
+import http.client
+from urllib.parse import urlencode
+import datetime as dt
+import fcntl
+import json
+import os
+import re
+import secrets
+import subprocess as sp
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path.home() / ".local/state/brontes-mac"
+STATE = ROOT / "control.json"
+DEFAULT = Path.home() / ".pickforge/lab/mac.json"
+URL = "https://cursor.com/agents"
+AGENT = re.compile(re.escape(URL) + r"/bc-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+TAG = "tag:brontes-mac"
+WEEK = 7 * 86400
+WAKE = ("Retome a mesma VM do Mac e confira o Tailscale em ~/.brontes-mac/ts.sock. "
+        "Não crie outra máquina. Não altere configurações nem exiba credenciais.")
+
+
+class Stop(Exception):
+    pass
+
+
+def require(ok, message):
+    if not ok:
+        raise Stop(message)
+
+
+def save(data):
+    with tempfile.NamedTemporaryFile(mode="w", dir=STATE.parent, delete=False) as f:
+        json.dump(data, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(f.name, STATE)
+    fd = os.open(STATE.parent, os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def call(*args, timeout=45, text=None, cwd=None):
+    result = sp.run(args, capture_output=True, input=text, text=True, cwd=cwd, timeout=timeout)
+    require(result.returncode == 0, f"{args[0]} indisponível. Confira o estado antes de repetir.")
+    return result.stdout
+
+
+def lab(*args):
+    return json.loads(call("brontes-lab", *args, "--json"))
+
+
+def peer_list():
+    status = json.loads(call("tailscale", "status", "--json"))
+    require(status.get("BackendState") == "Running", "Tailscale do PC desconectado.")
+    peers = status["Peer"]
+    if peers is None:
+        return []
+    require(isinstance(peers, dict), "Lista do Tailscale indisponível.")
+    return [p for p in peers.values() if isinstance(p, dict) and p.get("OS") == "macOS"
+            and p.get("Tags") == [TAG] and not p.get("Expired")]
+
+
+def check_default(target):
+    selected = json.loads(DEFAULT.read_text())
+    require(all(selected[k] == target[k] for k in ("node", "user")),
+            "O Mac principal mudou. Confira o cadastro antes de continuar.")
+
+
+def target_args(record):
+    return ["--node", record["node"], "--user", record["user"]]
+
+
+def ready(record):
+    report = lab("macos", "doctor", *target_args(record))
+    require(report.get("ok") and report.get("runtimes"), "SSH, Xcode ou runtime iOS indisponível.")
+    return report
+
+
+def session(cfg):
+    profile, project = cfg["profile"], cfg["project"]
+    def sessions():
+        return [s for s in lab("session", "status")["sessions"]
+                if s.get("status") == "running" and s.get("type") == "browser"
+                and (s.get("projectDir") == project or s["browser"].get("profileName") == profile)]
+    found = sessions()
+    if not found:
+        lab("session", "create", "--type", "browser", "--profile", profile, "--title",
+            "Mac · Grok Build", "--project-dir", project, "--url", cfg["current"]["url"],
+            "--width", "1440", "--height", "900", "--no-viewer")
+        found = sessions()
+    require(len(found) == 1, "Sessão ambígua no Brontes.")
+    s = found[0]
+    b = s["browser"]
+    require(s["projectDir"] == project and b.get("profileName") == profile
+            and b.get("profileMode") == "named" and b.get("transport") == "extension"
+            and b.get("browserAlive") and s["desktop"].get("xvfbAlive"), "Perfil do Mac indisponível.")
+    return s["id"]
+
+
+class Panel:
+    def __init__(self, cfg):
+        self.project = cfg["project"]
+        self.sid = session(cfg)
+
+    def tool(self, name, **args):
+        require(lab("takeover", "status", "--session", self.sid).get("active") is False,
+                "Control ativo. Volte para Watch.")
+        rpc = [{"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18",
+                "capabilities": {}, "clientInfo": {"name": "brontes-mac", "version": "1"}}},
+               {"method": "notifications/initialized"},
+               {"id": 2, "method": "tools/call", "params": {"name": name, "arguments": args}}]
+        request = "".join(json.dumps(dict(x, jsonrpc="2.0")) + "\n" for x in rpc)
+        raw = call("brontes-lab", "browser", "devtools-mcp", text=request, cwd=self.project)
+        reply, = [r for r in map(json.loads, raw.splitlines()) if r.get("id") == 2]
+        result = reply.get("result", {})
+        require(result.get("content") and not result.get("isError"), "Confira a extensão e o login no PiP.")
+        return json.loads(result["content"][0]["text"])
+
+    def pages(self):
+        return self.tool("list_pages")["pages"]
+
+    def open(self, url, fresh=False):
+        require(AGENT.fullmatch(url) or (fresh and url == URL), "Destino inválido.")
+        matches = [p for p in self.pages() if p["url"] == url]
+        require(len(matches) <= 1, "Há abas duplicadas para o mesmo agente.")
+        if not matches:
+            page = self.tool("new_page", url=url)
+        else:
+            page = matches[0]
+            if not page["selected"]:
+                self.tool("select_page", pageId=page["pageId"])
+        self.page = page["pageId"]
+        self.url = url
+        self.guard()
+
+    def current(self):
+        pages = [p for p in self.pages() if p["selected"] and p["pageId"] == self.page]
+        require(len(pages) == 1, "A aba ativa mudou.")
+        return pages[0]["url"]
+
+    def guard(self):
+        require(self.current() == self.url, "Confira o login ou a conversa no PiP.")
+
+    def snapshot(self):
+        self.guard()
+        return self.tool("take_snapshot")["snapshot"]
+
+    def wait(self, label, seconds=12):
+        end = time.monotonic() + seconds
+        while True:
+            snapshot = self.snapshot()
+            if label in snapshot:
+                return snapshot
+            require(time.monotonic() < end, "Painel inesperado. Confira o login e a conversa no PiP.")
+            time.sleep(1)
+
+    @staticmethod
+    def uid(snapshot, role, label):
+        found = re.findall(r'^uid=(\d+_\d+) ' + role + ' ' + re.escape(json.dumps(label)) +
+                           r' (?:focused)?$', snapshot, re.M)
+        require(len(found) == 1, "Controle ausente ou ambíguo. Confira o painel no PiP.")
+        return found[0]
+
+    def click(self, uid):
+        self.guard()
+        require(self.tool("click", uid=uid).get("dispatched"), "O clique não foi confirmado.")
+
+    def composer(self):
+        snap = self.wait('button "Automations"')
+        if 'button "Exit Full Screen"' in snap and 'textbox "Prompt"' not in snap:
+            self.click(self.uid(snap, "button", "Exit Full Screen"))
+        return self.wait('textbox "Prompt"')
+
+    def new_mac(self, env):
+        self.open(URL, fresh=True)
+        snap = self.composer()
+        require("Chat: New Agent" in snap, "Esperava uma nova conversa.")
+        if f'"{env}, select project"' not in snap:
+            choices = re.findall(r'^uid=(\d+_\d+) combobox "[^"\n]+, select project" (?:focused)?$', snap, re.M)
+            require(len(choices) == 1, "Seletor de projeto ambíguo.")
+            self.click(choices[0])
+            snap = self.wait('dialog "Select a project"')
+            options = re.findall(r'^uid=(\d+_\d+) option "" [^\n]*\n' +
+                                 re.escape(env) + r'\nNo repository$', snap, re.M)
+            require(len(options) == 1, "Ambiente sem repositório não encontrado.")
+            self.click(options[0])
+        snap = self.wait(f'"{env}, select project"')
+        self.uid(snap, "button", "Cloud, select environment")
+        self.uid(snap, "button", "macOS, select operating system")
+        return snap
+
+    def send(self, snap, prompt, before_click):
+        self.uid(snap, "button", "Start voice chat")
+        uid = self.uid(snap, "textbox", "Prompt")
+        self.guard()
+        require(self.tool("fill", uid=uid, value=prompt).get("filled") == 1, "Falha ao preparar mensagem.")
+        filled = self.wait('button "Send message"')
+        button = self.uid(filled, "button", "Send message")
+        before_click()
+        self.click(button)
+
+
+REPO = "pickforge/brontes"
+WORKFLOW = 302831951
+
+
+def github(route):
+    return json.loads(call("gh", "api", "--hostname", "github.com", f"repos/{REPO}/{route}", timeout=20))
+
+
+def latest_failure(since):
+    sha = github("git/ref/heads/main")["object"]["sha"]
+    require(re.fullmatch("[0-9a-f]{40}", sha), "Revisão inválida da main.")
+    runs = github(f"actions/workflows/{WORKFLOW}/runs?branch=main&event=push&head_sha={sha}&per_page=1")
+    if not runs["workflow_runs"]:
+        return None
+    run = runs["workflow_runs"][0]
+    if (run["status"], run["conclusion"]) != ("completed", "failure"):
+        return None
+    require(run["workflow_id"] == WORKFLOW and run["path"] == ".github/workflows/ci.yml"
+            and run["event"] == "push" and run["head_branch"] == "main" and run["head_sha"] == sha
+            and run["repository"]["full_name"] == run["head_repository"]["full_name"] == REPO,
+            "Origem do CI divergente.")
+    if dt.datetime.fromisoformat(run["updated_at"]).timestamp() < since:
+        return None
+    return [int(run["id"]), int(run["run_attempt"])]
+
+
+def check_ci(cfg):
+    if "ci" not in cfg:
+        cfg["ci"] = {"since": int(time.time())}
+        save(cfg)
+    ci = cfg["ci"]
+    event = latest_failure(ci["since"])
+    if not event or event == ci.get("handled"):
+        return
+    def recheck():
+        require(latest_failure(ci["since"]) == event, "Resultado do CI mudou antes do envio.")
+    wake(cfg, recheck, event)
+    ci["handled"] = event
+    save(cfg)
+    print(f"Mac pronto para CI {event[0]}, tentativa {event[1]}.")
+
+
+def wake(cfg, recheck=None, event=None):
+    target = cfg["current"]
+    check_default(target)
+    matches = [p for p in peer_list() if p["ID"] == target["node"]]
+    require(len(matches) == 1, "O nó anterior está ausente, expirou ou perdeu a tag. Confira o cadastro.")
+    if matches[0].get("Online"):
+        try:
+            return ready(target)
+        except (Stop, sp.TimeoutExpired):
+            pass
+    elif time.time() - target.get("sent", 0) > 600:
+        require(time.time() < target["due"] or cfg.get("pending"), "Use brontes-mac cycle para iniciar a troca.")
+        panel = Panel(cfg)
+        panel.open(target["url"])
+        snap = panel.composer()
+        require('region "Chat transcript"' in snap and "\n" + cfg["env"] + "\n" in snap,
+                "O ambiente do chat mudou.")
+        if recheck:
+            recheck()  # No network calls between filling the composer and reserving the click.
+            snap = panel.composer()
+            require('region "Chat transcript"' in snap and "\n" + cfg["env"] + "\n" in snap,
+                    "O ambiente do chat mudou.")
+        def mark():
+            if event:
+                cfg["ci"]["handled"] = event
+            target["sent"] = int(time.time())
+            save(cfg)
+        panel.send(snap, WAKE, mark)
+    deadline = time.monotonic() + 240
+    while time.monotonic() < deadline:
+        time.sleep(6)
+        if any(p["ID"] == target["node"] and p.get("Online") for p in peer_list()):
+            check_default(target)
+            try:
+                return ready(target)
+            except (Stop, sp.TimeoutExpired):
+                continue
+    raise Stop("A VM não voltou em quatro minutos. Confira o chat. Bloqueei reenvios por dez minutos.")
+
+
+CLIENT = ROOT / "tailscale.cred"
+RECIPIENT = re.compile(r"age1(?:pq1[0-9a-z]{1952}|[0-9a-z]{58})")
+
+
+def ts_api(route, body=None, token=None):
+    # Direct TLS, no redirects, no proxy credentials and no logging of responses.
+    conn = http.client.HTTPSConnection("api.tailscale.com", timeout=20)
+    headers = {"Content-Type": "application/json" if token else "application/x-www-form-urlencoded"}
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    try:
+        conn.request("POST" if body else "GET", "/api/v2/" + route, body, headers)
+        res = conn.getresponse()
+        require(res.status in (200, 201), f"Tailscale recusou a operação ({res.status}).")
+        return json.loads(res.read(65536))
+    except http.client.HTTPException:
+        raise Stop("Falha na API do Tailscale.") from None
+    finally:
+        conn.close()
+
+
+def access_token(data):
+    client_id, secret = data.splitlines()
+    require(re.fullmatch(r"[a-zA-Z0-9_-]{6,80}", client_id) and secret.startswith("tskey-client-"),
+            "Informe apenas o ID e o segredo de um cliente OAuth do Tailscale.")
+    # Tailscale supports the tags parameter on token requests. Do not mask extra
+    # client scopes by downscoping the token before checking its default grant.
+    body = urlencode(dict(grant_type="client_credentials", client_id=client_id,
+                          client_secret=secret, tags=TAG))
+    grant = ts_api("oauth/token", body)
+    require(grant.get("scope", "").split() == ["auth_keys"] and grant.get("access_token"),
+            "O cliente deve ter somente Auth Keys (Write) e a tag do Mac.")
+    return grant["access_token"]
+
+
+def credentials(action, data):
+    return call("/usr/bin/systemd-creds", "--user", action, "--name=brontes-mac", "-", "-", text=data)
+
+
+def install_client():
+    require(not CLIENT.exists() and not sys.stdin.isatty(), "Use a entrada privada para um cliente novo.")
+    data = sys.stdin.read(4096)
+    access_token(data)
+    encrypted = credentials("encrypt", data)
+    require(credentials("decrypt", encrypted) == data, "Falha ao conferir a credencial local.")
+    with CLIENT.open("x") as f:
+        f.write(encrypted)
+    print("Cliente restrito conferido e cifrado neste PC.")
+
+
+def seal(recipient, data):
+    result = sp.run(["/usr/bin/age", "-r", recipient], input=data, capture_output=True, timeout=10)
+    require(result.returncode == 0 and result.stdout.startswith(b"age-encryption.org/v1"),
+            "O destinatário da VM não foi validado.")
+    return base64.b64encode(result.stdout).decode("ascii")
+
+
+def issue(recipient, reserve):
+    seal(recipient, b"probe")
+    token = access_token(credentials("decrypt", CLIENT.read_text()))
+    caps = dict(reusable=False, ephemeral=False, preauthorized=True, tags=[TAG])
+    body = json.dumps(dict(keyType="auth", expirySeconds=600, description="brontes-mac",
+                           capabilities=dict(devices=dict(create=caps))))
+    reserve()
+    response = ts_api("tailnet/-/keys", body, token)
+    create = response["capabilities"]["devices"]["create"]
+    lifetime = (dt.datetime.fromisoformat(response["expires"]) -
+                dt.datetime.fromisoformat(response["created"])).total_seconds()
+    require(0 < lifetime <= 601 and response["key"].startswith("tskey-auth-")
+            and all(create.get(k) == v for k, v in caps.items()), "Escopo ou validade da chave divergente.")
+    return seal(recipient, response["key"].encode())
+
+
+def enroll(cfg):
+    p = cfg["pending"]
+    host = p["host"]
+    require(re.fullmatch(r"brontes-mac-[0-9a-f]{12}", host) and AGENT.fullmatch(p["url"])
+            and p["url"] != cfg["current"]["url"], "Confira a identidade da VM pendente.")
+    check_default(cfg["current"])
+    fallback = "Peça login interativo no mesmo chat pelo PiP e aprove no Tailscale."
+    if p.get("issued"):
+        require(time.time() - p["issued"] < 600, "Inscrição sem confirmação. " + fallback)
+        return
+    require(time.time() - p["started"] < 3600, "Prazo de inscrição encerrado. " + fallback)
+    panel = Panel(cfg)
+    panel.open(p["url"])
+    def recipient(snap):
+        require('region "Chat transcript"' in snap and "\n" + cfg["env"] + "\n" in snap,
+                "Ambiente de inscrição divergente.")
+        prefix = "BRONTES_ENROLL " + host + " "
+        matches = {s[len(prefix):] for s in snap.splitlines() if s.startswith(prefix)}
+        if not matches or 'button "Start voice chat"' not in snap:
+            return None
+        require(len(matches) == 1, "Destinatário ambíguo.")
+        dest = matches.pop()
+        require(RECIPIENT.fullmatch(dest), "Destinatário inválido.")
+        panel.uid(snap, "button", "Start voice chat")
+        panel.uid(snap, "textbox", "Prompt")
+        return dest
+
+    dest = recipient(panel.composer())
+    if not dest:
+        return
+
+    def reserve():
+        p["issued"] = int(time.time())
+        save(cfg)  # Never repeat a key creation POST after an uncertain response.
+
+    envelope = issue(dest, reserve)
+    snap = panel.composer()
+    require(recipient(snap) == dest, "O destinatário da VM mudou. " + fallback)
+    prompt = (
+        f"Somente nesta VM {host}, use o envelope abaixo uma vez. Sem logs, sem set -x. "
+        "Passe o conteúdo base64 a /usr/bin/base64 -D | age -d -i CAMINHO_DA_IDENTIDADE_TEMPORARIA | "
+        f'tailscale --socket="$HOME/.brontes-mac/ts.sock" up --auth-key=file:/dev/stdin --hostname={host} '
+        f"--advertise-tags={TAG} --ssh --accept-dns=false --accept-routes=false\n"
+        "Substitua o caminho pela identidade temporária criada por você. Nunca salve, exiba ou capture "
+        "a saída da descriptografia. Descarte a identidade temporária após o uso. "
+        "Confira Running, SSH, hostname, tag e Self.ID no mesmo socket. "
+        f"Responda só com uma linha BRONTES_READY {host} seguida de espaço e do Self.ID real.\n{envelope}"
+    )
+    panel.send(snap, prompt, lambda: None)
+
+
+def request(host, automatic=False):
+    setup = (
+        f"Prepare este novo Mac de desenvolvimento com hostname Tailscale {host}. "
+        "Trabalhe apenas nesta VM. Confirme usuário lume e Xcode com iOS Simulator. "
+        "Instale Tailscale por Homebrew e configure LaunchAgent dev.brontes.tailnet no login de lume "
+        "com tailscaled --tun=userspace-networking, socket ~/.brontes-mac/ts.sock, diretório privado "
+        "~/.brontes-mac (0700) e estado persistente próprio (0600). Não copie a identidade de outro Mac. "
+        "Se já existir identidade ou outro daemon, pare. "
+    )
+    if automatic:
+        return setup + (
+            "Não faça login ainda. Instale age via Homebrew. Com umask 077, gere uma identidade temporária "
+            "age-keygen -o em arquivo novo num diretório privado temporário. Preserve até a próxima mensagem. "
+            "Não exiba a identidade privada ou credenciais. Não mude ACLs nem permissões do macOS. "
+            f"Responda apenas com uma linha BRONTES_ENROLL {host} seguida de espaço e da chave PÚBLICA "
+            "age1 obtida por age-keygen -y nesse arquivo. Aguarde o envelope cifrado."
+        )
+    return setup + (
+        "Inicie login interativo Tailscale no socket "
+        f"com --hostname={host} --advertise-tags={TAG} --ssh --accept-dns=false --accept-routes=false. "
+        "Mostre a URL de autorização apenas no Terminal da área de trabalho da VM para o dono abrir em seu PC. "
+        "Não mostre links de autorização, chaves ou senhas no chat ou nos logs. Não mude ACLs ou permissões do macOS. "
+        "Após a aprovação, confira Running, SSH, hostname, tag e Self.ID no mesmo socket. "
+        f"Responda com a linha BRONTES_READY {host} seguida de espaço e do Self.ID real. "
+        "Se o login vencer, aguarde nova instrução sem criar outro Mac."
+    )
+
+
+def begin(cfg, panel):
+    current = cfg["current"]
+    check_default(current)
+    host = "brontes-mac-" + secrets.token_hex(6)
+    baseline = [p["ID"] for p in peer_list()]
+    baseline.append(current["node"])
+    automatic = CLIENT.is_file()
+    if automatic:
+        access_token(credentials("decrypt", CLIENT.read_text()))
+    snap = panel.new_mac(cfg["env"])
+    def reserve():
+        cfg["pending"] = {"host": host, "started": int(time.time()), "baseline": baseline,
+                          "page": panel.page, "session": panel.sid, "automatic": automatic}
+        save(cfg)
+    panel.send(snap, request(host, automatic), reserve)
+    for _ in range(20):
+        time.sleep(1)
+        if AGENT.fullmatch(panel.current()):
+            break
+    bind(cfg, panel.current())
+
+
+def bind(cfg, url):
+    pending = cfg["pending"]
+    require(AGENT.fullmatch(url) and url != cfg["current"]["url"] and not pending.get("url"),
+            "Envio sem confirmação. Verifique o chat e use brontes-mac bind URL. Não vou duplicar a VM.")
+    pending["url"] = url
+    save(cfg)
+
+
+def candidate(cfg):
+    pending = cfg["pending"]
+    all_matches = [p for p in peer_list() if p.get("HostName") == pending["host"]]
+    if not all_matches:
+        return None
+    require(len(all_matches) == 1, "Hostname ambíguo. O Mac anterior continua selecionado.")
+    peer = all_matches[0]
+    node = peer["ID"]
+    require(node not in pending["baseline"] and node != cfg["current"]["node"] and peer.get("Online")
+            and dt.datetime.fromisoformat(peer["Created"]).timestamp() >= pending["started"] - 60,
+            "A identidade nova não foi confirmada.")
+    if not pending.get("node"):
+        panel = Panel(cfg)
+        panel.open(pending["url"])
+        snapshot = panel.wait('region "Chat transcript"')
+        marker = "BRONTES_READY " + pending["host"] + " " + node
+        require(marker in snapshot.splitlines() and "\n" + cfg["env"] + "\n" in snapshot,
+                "Falta a confirmação BRONTES_READY no novo chat. Não vou mudar o nó.")
+    else:
+        require(node == pending["node"], "A identidade da máquina pendente mudou.")
+    return {"node": node, "user": cfg["current"]["user"], "url": pending["url"],
+            "due": pending["started"] + WEEK}
+
+
+def promote(cfg, target):
+    check = ready(target)
+    devices = lab("macos", "simulators", *target_args(target))
+    require(devices.get("ok") and devices.get("devices") and check.get("sdk"), "Falta um simulador.")
+    old = cfg["current"]
+    cfg["pending"]["node"] = target["node"]
+    save(cfg)
+    selected = json.loads(DEFAULT.read_text())
+    if selected.get("node") != target["node"]:
+        check_default(old)
+        require(lab("macos", "use", *target_args(target)).get("ok"), "Falha ao selecionar a nova VM.")
+    check_default(target)
+    cfg.setdefault("history", []).append(old)
+    cfg.update(previous=old, current=target)
+    del cfg["pending"]
+    save(cfg)
+    return "Novo Mac verificado e selecionado. O anterior foi preservado."
+
+
+def cycle(cfg):
+    if not cfg.get("pending"):
+        if time.time() < cfg["current"]["due"]:
+            return
+        begin(cfg, Panel(cfg))
+    pending = cfg["pending"]
+    require(pending.get("url"), "Confira a criação no painel. Não vou enviar de novo. Use brontes-mac bind URL.")
+    require(time.time() < pending["started"] + WEEK, "A VM pendente venceu. Revise o cadastro.")
+    target = candidate(cfg)
+    if target:
+        return promote(cfg, target)
+    if pending.get("automatic"):
+        if time.time() - pending["started"] < 60:
+            return
+        return enroll(cfg)
+    if time.time() - pending.get("notice", 0) > 21600:
+        pending["notice"] = int(time.time())
+        save(cfg)
+        return "Aprove a nova VM no Tailscale. Use brontes-mac panel para abrir o chat."
+    return None
+
+
+def abandon(cfg, args):
+    pending = cfg.get("pending")
+    require(pending and args == [pending["host"], "--confirmed-no-active-replacement"],
+            "Confira se não há uma VM nova ativa e confirme o hostname pendente.")
+    require(not pending.get("node") and (not pending.get("url") or
+            time.time() >= pending["started"] + WEEK), "Confira o chat pendente antes de prosseguir.")
+    check_default(cfg["current"])
+    require(not any(p.get("HostName") == pending["host"] for p in peer_list()),
+            "O nó pendente já existe. Confira o Tailscale.")
+    cfg.setdefault("abandoned", []).append(cfg.pop("pending"))
+    save(cfg)
+
+
+def inform(message, error=False):
+    marker = ROOT / "last-alert"
+    if error and marker.exists() and time.time() - marker.stat().st_mtime < 21600:
+        return
+    try:
+        call("notify-send", "Brontes Mac", message, timeout=8)
+        if error:
+            marker.touch()
+    except (OSError, Stop, sp.TimeoutExpired):
+        print("Notificação indisponível.", file=sys.stderr)
+
+
+def show(cfg):
+    current = cfg["current"]
+    print("Próxima troca:", dt.datetime.fromtimestamp(current["due"]).astimezone().isoformat())
+    if "pending" in cfg:
+        print("Pendente:", cfg["pending"]["host"], cfg["pending"].get("url", "conferir criação"))
+    print("Inscrição para a próxima VM:", "OAuth" if CLIENT.is_file() else "manual")
+    print("Ativo:", current["url"])
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=["status", "doctor", "wake", "build", "simulators",
+                                             "view", "cycle", "ci", "install-client", "panel", "session", "bind", "abandon", "check-panel"])
+    parser.add_argument("args", nargs=argparse.REMAINDER)
+    opts = parser.parse_args()
+    if not STATE.is_file():
+        raise Stop("Configure o Mac deste PC antes de ativar o timer.")
+    if opts.command == "status":
+        return show(json.loads(STATE.read_text()))
+    with (ROOT / "lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | (fcntl.LOCK_NB if opts.command in ("ci", "cycle") else 0))
+        except BlockingIOError:
+            return
+        cfg = json.loads(STATE.read_text())
+        cmd = opts.command
+        require(AGENT.fullmatch(cfg["current"]["url"]) and cfg["current"]["user"] == "lume"
+                and re.fullmatch(r"[a-z0-9-]+", cfg["env"]), "Cadastro inválido.")
+        if cmd == "abandon":
+            return abandon(cfg, opts.args)
+        if cmd == "bind":
+            require(len(opts.args) == 1 and cfg.get("pending"), "Use bind URL apenas após envio incerto.")
+            return bind(cfg, opts.args[0])
+        if cmd == "install-client":
+            return install_client()
+        if cmd == "ci":
+            return check_ci(cfg)
+        if cmd == "cycle":
+            result = cycle(cfg)
+            if result:
+                print(result)
+                inform(result)
+            return
+        if cmd in ("panel", "session", "check-panel"):
+            panel = Panel(cfg)
+            dest = cfg.get("pending", cfg["current"]).get("url")
+            if dest:
+                panel.open(dest)
+            else:
+                require(cmd != "check-panel", "Confira a conversa nova no perfil do Mac.")
+                pending = cfg["pending"]
+                if (pending.get("session") == panel.sid
+                        and any(p["pageId"] == pending["page"] and AGENT.fullmatch(p["url"])
+                                for p in panel.pages())):
+                    panel.tool("select_page", pageId=pending["page"])
+            if cmd == "session":
+                print(panel.sid)
+                return
+            if cmd == "check-panel":
+                snap = panel.composer()
+                require("\n" + cfg["env"] + "\n" in snap, "Ambiente diferente.")
+                panel.uid(snap, "textbox", "Prompt")
+                print("Perfil, conversa e campo do agente confirmados.")
+                return
+            os.execlp("brontes-lab", "brontes-lab", "watch", "--session", panel.sid)
+        require(not any(a.startswith(("--node", "--user")) for a in opts.args),
+                "Use brontes-lab macos para outros Macs.")
+        report = wake(cfg)
+        if cmd in ("wake", "doctor"):
+            print(json.dumps(report))
+            return
+        target = target_args(cfg["current"])
+    os.execlp("brontes-lab", "brontes-lab", "macos", cmd, *target, *opts.args)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (Stop, OSError, KeyError, TypeError, ValueError, AttributeError, sp.SubprocessError) as error:
+        msg = str(error) if isinstance(error, Stop) else "Verifique cadastro, Brontes e conectividade."
+        if sys.argv[1:2] == ["cycle"]:
+            inform("Troca interrompida. " + msg, error=True)
+        print("brontes-mac:", msg, file=sys.stderr)
+        sys.exit(1)

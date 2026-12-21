@@ -1,0 +1,998 @@
+#!/usr/bin/env python3
+"""Fast, zero-discovery Wayland/GPU desktop session recorder for AI agents.
+
+Subcommands:
+  start   Start a background GPU screen+audio recording and return immediately (<1s).
+  stop    Cleanly stop via exact PID SIGINT, verify MP4, and optionally transcribe/extract frames.
+  inspect Extract frames, contact sheet, and/or transcript from any MP4 (or 'last').
+  status  Show active recordings and the last completed recording.
+  cancel  Stop and delete an active recording.
+"""
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+import glob
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+import uuid
+
+DEFAULT_WHISPER_URL = os.environ.get("SESSION_RECORD_WHISPER_URL", "http://127.0.0.1:18765/inference")
+RES_ALIASES = {
+    "1080p": "1920x1080",
+    "720p": "1280x720",
+    "1440p": "2560x1440",
+    "4k": "3840x2160",
+    "native": "",
+}
+WHISPER_MODEL_CANDIDATES = (
+    "~/.local/share/whisper.cpp/models/ggml-large-v3-turbo.bin",
+    "~/.local/share/pickscribe/models/ggml-large-v3-turbo.bin",
+    "~/.local/share/whisper.cpp/models/ggml-small.bin",
+    "~/.local/share/whisper.cpp/models/ggml-base.bin",
+    "~/.local/share/voxtype/models/ggml-base.en.bin",
+)
+
+
+def runtime_dir() -> Path:
+    base = os.environ.get("XDG_RUNTIME_DIR")
+    if base and Path(base).is_dir():
+        return Path(base)
+    uid_dir = Path(f"/run/user/{os.getuid()}")
+    if uid_dir.is_dir():
+        return uid_dir
+    fallback = Path.home() / ".local/state/session-record"
+    fallback.mkdir(parents=True, exist_ok=True)
+    return fallback
+
+
+def state_dir() -> Path:
+    d = runtime_dir() / "session-record"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def default_output_dir() -> Path:
+    env_dir = os.environ.get("SESSION_RECORD_DIR")
+    if env_dir:
+        p = Path(env_dir).expanduser()
+    else:
+        p = Path.home() / "Videos" / "agent-sessions"
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def sanitize_slug(value: str, fallback: str = "default") -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9_-]+", "-", value.strip()).strip("-_").lower()
+    return cleaned[:48] or fallback
+
+
+def detect_wayland_display(rt: Path) -> str:
+    wl = os.environ.get("WAYLAND_DISPLAY", "").strip()
+    if wl and (rt / wl).exists():
+        return wl
+    socks = sorted(
+        p for p in glob.glob(str(rt / "wayland-*"))
+        if not p.endswith(".lock")
+    )
+    if socks:
+        return os.path.basename(socks[0])
+    return wl or "wayland-1"
+
+
+def detect_hyprland_sig(rt: Path) -> str:
+    sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "").strip()
+    if sig:
+        return sig
+    hypr_root = rt / "hypr"
+    if hypr_root.is_dir():
+        entries = sorted(
+            (p for p in hypr_root.iterdir() if p.is_dir()),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        if entries:
+            return entries[0].name
+    return ""
+
+
+def focused_hyprland_monitor(env: dict[str, str]) -> str:
+    if not shutil.which("hyprctl") or not env.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        return ""
+    try:
+        raw = subprocess.check_output(
+            ["hyprctl", "monitors", "-j"],
+            env=env,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+            text=True,
+        )
+        monitors = json.loads(raw)
+        for mon in monitors:
+            if mon.get("focused"):
+                return str(mon.get("name", ""))
+        if monitors:
+            return str(monitors[0].get("name", ""))
+    except Exception:
+        return ""
+    return ""
+
+
+def pid_is_recorder(pid: int) -> bool:
+    if pid <= 1:
+        return False
+    proc = Path(f"/proc/{pid}")
+    if not proc.is_dir():
+        return False
+    try:
+        stat = (proc / "stat").read_text(errors="replace")
+        after_comm = stat.rsplit(")", 1)[-1].lstrip()
+        if after_comm.startswith("Z"):
+            return False
+        cmdline = (proc / "cmdline").read_bytes().replace(b"\x00", b" ").decode(errors="replace")
+        return any(name in cmdline for name in ("gpu-screen-recorder", "wf-recorder"))
+    except OSError:
+        return False
+
+
+def pid_exists(pid: int) -> bool:
+    if pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+        stat = Path(f"/proc/{pid}/stat").read_text(errors="replace")
+        after_comm = stat.rsplit(")", 1)[-1].lstrip()
+        return not after_comm.startswith("Z")
+    except OSError:
+        return False
+
+
+def state_path(name: str) -> Path:
+    return state_dir() / f"slot-{sanitize_slug(name)}.json"
+
+
+def latest_slot_path() -> Path:
+    return state_dir() / "latest-slot"
+
+
+def last_finished_path() -> Path:
+    return state_dir() / "last-finished.json"
+
+
+def read_json(path: Path) -> dict | None:
+    try:
+        return json.loads(path.read_text())
+    except Exception:
+        return None
+
+
+def write_json(path: Path, data: dict) -> None:
+    tmp = path.with_suffix(path.suffix + f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n")
+    tmp.replace(path)
+
+
+def emit(data: dict, code: int = 0) -> None:
+    print(json.dumps(data, ensure_ascii=False))
+    sys.exit(code)
+
+
+def resolve_slot_name(explicit: str | None) -> str:
+    if explicit:
+        return sanitize_slug(explicit)
+    lp = latest_slot_path()
+    if lp.exists():
+        candidate = sanitize_slug(lp.read_text().strip())
+        st = read_json(state_path(candidate))
+        if st and pid_is_recorder(int(st.get("pid", 0))):
+            return candidate
+    for p in sorted(state_dir().glob("slot-*.json"), key=lambda x: x.stat().st_mtime, reverse=True):
+        st = read_json(p)
+        if st and pid_is_recorder(int(st.get("pid", 0))):
+            return str(st.get("name", "default"))
+    return "default"
+
+
+def build_audio_arg(mode: str) -> str:
+    if mode == "both":
+        return "default_output|default_input"
+    if mode == "mic":
+        return "default_input"
+    if mode == "desktop":
+        return "default_output"
+    if mode == "none":
+        return ""
+    return mode
+
+
+def stop_pid_cleanly(pid: int, unit: str | None = None, timeout_s: float = 6.0) -> tuple[bool, int]:
+    t0 = time.monotonic()
+    if not pid_is_recorder(pid):
+        return False, 0
+
+    try:
+        os.kill(pid, signal.SIGINT)
+    except ProcessLookupError:
+        return True, int((time.monotonic() - t0) * 1000)
+
+    deadline = t0 + timeout_s
+    while time.monotonic() < deadline:
+        if not pid_exists(pid):
+            return True, int((time.monotonic() - t0) * 1000)
+        time.sleep(0.04)
+
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return True, int((time.monotonic() - t0) * 1000)
+
+    term_deadline = time.monotonic() + 2.0
+    while time.monotonic() < term_deadline:
+        if not pid_exists(pid):
+            return True, int((time.monotonic() - t0) * 1000)
+        time.sleep(0.05)
+
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    if unit and shutil.which("systemctl"):
+        subprocess.run(
+            ["systemctl", "--user", "stop", unit],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+        )
+    return True, int((time.monotonic() - t0) * 1000)
+
+
+def probe_video(path: Path) -> dict:
+    info: dict = {
+        "exists": path.exists(),
+        "size_bytes": path.stat().st_size if path.exists() else 0,
+        "size_mb": round((path.stat().st_size if path.exists() else 0) / (1024 * 1024), 2),
+    }
+    if not path.exists() or not shutil.which("ffprobe"):
+        return info
+    try:
+        raw = subprocess.check_output(
+            [
+                "ffprobe",
+                "-v", "error",
+                "-show_entries", "format=duration:stream=codec_type,codec_name,width,height,r_frame_rate",
+                "-of", "json",
+                str(path),
+            ],
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+            text=True,
+        )
+        parsed = json.loads(raw)
+        dur = float(parsed.get("format", {}).get("duration", 0) or 0)
+        info["duration_s"] = round(dur, 2)
+        streams = parsed.get("streams", [])
+        info["has_audio"] = any(s.get("codec_type") == "audio" for s in streams)
+        for s in streams:
+            if s.get("codec_type") == "video":
+                info["codec"] = s.get("codec_name")
+                info["width"] = s.get("width")
+                info["height"] = s.get("height")
+                break
+    except Exception as exc:
+        info["probe_error"] = str(exc)
+    return info
+
+
+def fmt_ts(seconds: float) -> str:
+    sec = max(0, int(round(seconds)))
+    m, s = divmod(sec, 60)
+    h, m = divmod(m, 60)
+    if h:
+        return f"{h:02d}:{m:02d}:{s:02d}"
+    return f"{m:02d}:{s:02d}"
+
+
+def build_multipart(fields: dict[str, str], file_field: str, filename: str, data: bytes) -> tuple[bytes, str]:
+    boundary = f"----SessionRecord{uuid.uuid4().hex}"
+    chunks: list[bytes] = []
+    for k, v in fields.items():
+        chunks.append(
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n".encode()
+        )
+    chunks.append(
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"{file_field}\"; filename=\"{filename}\"\r\n"
+        f"Content-Type: audio/wav\r\n\r\n".encode()
+    )
+    chunks.append(data)
+    chunks.append(f"\r\n--{boundary}--\r\n".encode())
+    return b"".join(chunks), f"multipart/form-data; boundary={boundary}"
+
+
+def transcribe_via_server(wav_path: Path, prompt: str = "") -> dict | None:
+    try:
+        wav_bytes = wav_path.read_bytes()
+        fields = {"response_format": "verbose_json"}
+        if prompt:
+            fields["prompt"] = prompt
+        body, content_type = build_multipart(fields, "file", wav_path.name, wav_bytes)
+        req = urllib.request.Request(
+            DEFAULT_WHISPER_URL,
+            data=body,
+            headers={"Content-Type": content_type},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+        return {"backend": "whisper-server", "payload": payload}
+    except Exception:
+        return None
+
+
+def find_whisper_model() -> Path | None:
+    env_model = os.environ.get("SESSION_RECORD_WHISPER_MODEL")
+    if env_model and Path(env_model).expanduser().is_file():
+        return Path(env_model).expanduser()
+    for cand in WHISPER_MODEL_CANDIDATES:
+        p = Path(cand).expanduser()
+        if p.is_file():
+            return p
+    return None
+
+
+def transcribe_via_cli(wav_path: Path, prompt: str = "") -> dict | None:
+    cli = shutil.which("whisper-cli")
+    model = find_whisper_model()
+    if not cli or not model:
+        return None
+    with tempfile.TemporaryDirectory(prefix="session-record-whisper-") as td:
+        out_prefix = Path(td) / "out"
+        cmd = [cli, "-m", str(model), "-f", str(wav_path), "-l", "auto", "-oj", "-of", str(out_prefix)]
+        if prompt:
+            cmd += ["--prompt", prompt]
+        proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=180, text=True)
+        json_file = out_prefix.with_suffix(".json")
+        if proc.returncode != 0 or not json_file.exists():
+            return None
+        raw = json.loads(json_file.read_text())
+        segments = []
+        for seg in raw.get("transcription", []):
+            offsets = seg.get("offsets", {})
+            text = (seg.get("text") or "").strip()
+            if text:
+                segments.append({
+                    "start": round(offsets.get("from", 0) / 1000.0, 2),
+                    "end": round(offsets.get("to", 0) / 1000.0, 2),
+                    "text": text,
+                })
+        return {
+            "backend": "whisper-cli",
+            "payload": {
+                "language": raw.get("result", {}).get("language", ""),
+                "text": " ".join(s["text"] for s in segments),
+                "segments": segments,
+            },
+        }
+
+
+def run_transcription(video: Path, prompt: str = "") -> dict:
+    if not shutil.which("ffmpeg"):
+        return {"ok": False, "error": "ffmpeg_missing"}
+    t0 = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix="session-record-audio-") as td:
+        wav = Path(td) / "audio.wav"
+        proc = subprocess.run(
+            [
+                "ffmpeg", "-y", "-i", str(video),
+                "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
+                str(wav),
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            timeout=60,
+            text=True,
+        )
+        if proc.returncode != 0 or not wav.exists() or wav.stat().st_size < 100:
+            return {"ok": False, "error": "no_audio_track"}
+
+        res = transcribe_via_server(wav, prompt=prompt) or transcribe_via_cli(wav, prompt=prompt)
+        if not res:
+            return {"ok": False, "error": "whisper_unavailable"}
+
+    payload = res["payload"]
+    segments = payload.get("segments") or []
+    lines: list[str] = []
+    for seg in segments:
+        text = str(seg.get("text", "")).strip()
+        if not text:
+            continue
+        start = float(seg.get("start", 0) or 0)
+        end = float(seg.get("end", start) or start)
+        lines.append(f"[{fmt_ts(start)} - {fmt_ts(end)}] {text}")
+
+    full_text = "\n".join(lines) if lines else str(payload.get("text", "")).strip()
+    transcript_path = video.with_suffix(".transcript.txt")
+    transcript_path.write_text((full_text + "\n") if full_text else "(no speech detected)\n")
+
+    preview = full_text[:3000]
+    if len(full_text) > 3000:
+        preview += "\n... (truncated; read transcript_file for full text)"
+
+    return {
+        "ok": True,
+        "backend": res["backend"],
+        "language": payload.get("detected_language") or payload.get("language") or "",
+        "transcript_file": str(transcript_path),
+        "segments_count": len(lines),
+        "transcript": preview,
+        "transcribe_ms": int((time.monotonic() - t0) * 1000),
+    }
+
+
+def extract_frames_and_sheet(
+    video: Path,
+    duration_s: float,
+    want_frames: bool,
+    want_sheet: bool,
+    max_frames: int = 12,
+    at_points: list[float] | None = None,
+    time_range: tuple[float, float] | None = None,
+    range_fps: float = 1.0,
+) -> dict:
+    if not shutil.which("ffmpeg"):
+        return {"ok": False, "error": "ffmpeg_missing"}
+
+    t0 = time.monotonic()
+    frames_dir = video.parent / f"{video.stem}.frames"
+    frames_dir.mkdir(parents=True, exist_ok=True)
+
+    timestamps: list[float] = []
+    if at_points:
+        timestamps = sorted(max(0.0, t) for t in at_points)
+    elif time_range:
+        start_s, end_s = time_range
+        end_s = min(end_s, duration_s) if duration_s > 0 else end_s
+        step = 1.0 / max(0.2, range_fps)
+        cur = max(0.0, start_s)
+        while cur <= end_s and len(timestamps) < 60:
+            timestamps.append(round(cur, 2))
+            cur += step
+    else:
+        dur = max(0.5, duration_s)
+        count = max(1, min(max_frames, max(2, int(math.ceil(dur / 3.0)))))
+        if count == 1:
+            timestamps = [round(dur * 0.5, 2)]
+        else:
+            step = dur / count
+            timestamps = [round(min(dur - 0.1, (i + 0.5) * step), 2) for i in range(count)]
+
+    extracted: list[tuple[float, Path]] = []
+    for ts in timestamps:
+        tag = f"t{ts:06.1f}s".replace(".", "_")
+        out_jpg = frames_dir / f"{tag}.jpg"
+        proc = subprocess.run(
+            [
+                "ffmpeg", "-y",
+                "-ss", f"{ts:.2f}",
+                "-i", str(video),
+                "-frames:v", "1",
+                "-vf", "scale='min(1280,iw)':-2",
+                "-q:v", "4",
+                str(out_jpg),
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=20,
+        )
+        if proc.returncode == 0 and out_jpg.exists() and out_jpg.stat().st_size > 0:
+            extracted.append((ts, out_jpg))
+
+    result: dict = {
+        "ok": bool(extracted),
+        "frames_dir": str(frames_dir),
+        "frames": [str(p) for _, p in extracted],
+        "frame_count": len(extracted),
+    }
+
+    if want_sheet and extracted:
+        sheet_path = video.with_suffix(".sheet.jpg")
+        if build_contact_sheet(extracted, sheet_path):
+            result["sheet_file"] = str(sheet_path)
+
+    if not want_frames and want_sheet:
+        # Keep frames_dir only when frames were explicitly requested.
+        shutil.rmtree(frames_dir, ignore_errors=True)
+        result.pop("frames_dir", None)
+        result.pop("frames", None)
+
+    result["frames_ms"] = int((time.monotonic() - t0) * 1000)
+    return result
+
+
+def build_contact_sheet(frames: list[tuple[float, Path]], out_path: Path) -> bool:
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+
+        cols = 3 if len(frames) >= 3 else max(1, len(frames))
+        rows = math.ceil(len(frames) / cols)
+        tile_w = 640
+        sample = Image.open(frames[0][1])
+        tile_h = max(180, int(round(tile_w * (sample.height / max(1, sample.width)))))
+        sample.close()
+
+        pad = 6
+        sheet_w = cols * tile_w + (cols + 1) * pad
+        sheet_h = rows * tile_h + (rows + 1) * pad
+        sheet = Image.new("RGB", (sheet_w, sheet_h), (18, 18, 22))
+        draw = ImageDraw.Draw(sheet)
+        try:
+            font = ImageFont.load_default(size=22)
+        except TypeError:
+            font = ImageFont.load_default()
+
+        for idx, (ts, fpath) in enumerate(frames):
+            r, c = divmod(idx, cols)
+            x = pad + c * (tile_w + pad)
+            y = pad + r * (tile_h + pad)
+            with Image.open(fpath) as im:
+                resized = im.resize((tile_w, tile_h), Image.Resampling.LANCZOS)
+                sheet.paste(resized, (x, y))
+            label = f" {fmt_ts(ts)} ({ts:.1f}s) "
+            bbox = draw.textbbox((0, 0), label, font=font)
+            tw = bbox[2] - bbox[0]
+            th = bbox[3] - bbox[1]
+            draw.rectangle([x + 8, y + 8, x + 16 + tw, y + 16 + th], fill=(0, 0, 0))
+            draw.text((x + 12, y + 10), label, fill=(255, 235, 130), font=font)
+
+        sheet.save(out_path, "JPEG", quality=86, optimize=True)
+        return out_path.exists()
+    except Exception:
+        return False
+
+
+def cmd_start(args: argparse.Namespace) -> None:
+    t0 = time.monotonic()
+    slot = sanitize_slug(args.name)
+    sp = state_path(slot)
+    existing = read_json(sp)
+    if existing and pid_is_recorder(int(existing.get("pid", 0))):
+        if not args.replace:
+            emit(
+                {
+                    "ok": False,
+                    "error": "already_recording",
+                    "name": slot,
+                    "pid": existing.get("pid"),
+                    "file": existing.get("file"),
+                    "started_at": existing.get("started_at"),
+                    "hint": "Run 'session-record stop' first or pass '--replace'.",
+                },
+                code=2,
+            )
+        stop_pid_cleanly(int(existing["pid"]), existing.get("unit"))
+        sp.unlink(missing_ok=True)
+    elif sp.exists():
+        sp.unlink(missing_ok=True)
+
+    gsr = shutil.which("gpu-screen-recorder")
+    if not gsr:
+        emit({"ok": False, "error": "gpu_screen_recorder_not_found"}, code=1)
+
+    rt = runtime_dir()
+    wl = detect_wayland_display(rt)
+    hypr_sig = detect_hyprland_sig(rt)
+
+    env = os.environ.copy()
+    env["XDG_RUNTIME_DIR"] = str(rt)
+    env["WAYLAND_DISPLAY"] = wl
+    if hypr_sig:
+        env["HYPRLAND_INSTANCE_SIGNATURE"] = hypr_sig
+
+    if args.out:
+        out_path = Path(args.out).expanduser().resolve()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+        suffix = f"-{sanitize_slug(args.label)}" if args.label else ""
+        out_path = default_output_dir() / f"session-{ts}{suffix}.mp4"
+
+    if out_path.exists():
+        out_path.unlink()
+
+    target = args.target
+    if target == "focused":
+        target = focused_hyprland_monitor(env) or "screen"
+
+    res_value = RES_ALIASES.get(args.res.lower(), args.res)
+    audio_arg = build_audio_arg(args.audio)
+
+    cmd = [gsr, "-w", target]
+    if res_value:
+        cmd += ["-s", res_value]
+    cmd += [
+        "-f", str(args.fps),
+        "-q", args.quality,
+        "-k", "auto",
+        "-cursor", args.cursor,
+        "-c", "mp4",
+        "-fallback-cpu-encoding", "yes",
+    ]
+    if audio_arg:
+        cmd += ["-a", audio_arg, "-ac", "aac"]
+    cmd += ["-o", str(out_path)]
+
+    log_path = state_dir() / f"slot-{slot}.log"
+    log_path.write_text("")
+
+    unit_name = ""
+    pid = 0
+    if shutil.which("systemd-run") and shutil.which("systemctl"):
+        unit_name = f"session-record-{slot}-{int(time.time() * 1000)}.service"
+        sd_cmd = [
+            "systemd-run", "--user", "--collect",
+            f"--unit={unit_name}",
+            "--property=KillMode=process",
+            f"--setenv=XDG_RUNTIME_DIR={rt}",
+            f"--setenv=WAYLAND_DISPLAY={wl}",
+            f"--property=StandardOutput=file:{log_path}",
+            f"--property=StandardError=file:{log_path}",
+            "--",
+            *cmd,
+        ]
+        run_res = subprocess.run(sd_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        if run_res.returncode == 0:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if pid <= 0:
+                    pid_out = subprocess.check_output(
+                        ["systemctl", "--user", "show", unit_name, "-p", "MainPID", "--value"],
+                        text=True,
+                        stderr=subprocess.DEVNULL,
+                    ).strip()
+                    if pid_out.isdigit() and int(pid_out) > 0:
+                        pid = int(pid_out)
+                if pid > 0 and out_path.exists():
+                    break
+                if pid > 0 and not pid_exists(pid):
+                    break
+                time.sleep(0.04)
+        else:
+            unit_name = ""
+
+    if not unit_name:
+        log_fp = open(log_path, "wb")
+        proc = subprocess.Popen(
+            cmd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=log_fp,
+            stderr=log_fp,
+            start_new_session=True,
+            close_fds=True,
+        )
+        log_fp.close()
+        pid = proc.pid
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if out_path.exists() and pid_exists(pid):
+                break
+            if proc.poll() is not None:
+                break
+            time.sleep(0.04)
+
+    if not (pid > 0 and pid_is_recorder(pid) and out_path.exists()):
+        if pid > 0 and pid_exists(pid):
+            stop_pid_cleanly(pid, unit_name or None, timeout_s=2.0)
+        err_tail = log_path.read_text(errors="replace")[-1000:] if log_path.exists() else ""
+        emit(
+            {
+                "ok": False,
+                "error": "recorder_failed_to_start",
+                "cmd": cmd,
+                "log_tail": err_tail,
+            },
+            code=1,
+        )
+
+    started_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    record = {
+        "name": slot,
+        "pid": pid,
+        "unit": unit_name,
+        "file": str(out_path),
+        "log": str(log_path),
+        "started_at": started_at,
+        "started_epoch": time.time(),
+        "audio": args.audio,
+        "res": res_value or "native",
+        "fps": args.fps,
+        "target": target,
+        "label": args.label or "",
+        "note": args.note or "",
+    }
+    write_json(sp, record)
+    latest_slot_path().write_text(slot + "\n")
+
+    emit(
+        {
+            "ok": True,
+            "action": "started",
+            "name": slot,
+            "pid": pid,
+            "file": str(out_path),
+            "started_at": started_at,
+            "ready_ms": int((time.monotonic() - t0) * 1000),
+            "audio": args.audio,
+            "res": res_value or "native",
+            "fps": args.fps,
+            "target": target,
+            "note": args.note or "",
+        }
+    )
+
+
+def run_post_processing(
+    video: Path,
+    probe: dict,
+    do_transcribe: bool,
+    do_frames: bool,
+    do_sheet: bool,
+    max_frames: int,
+    prompt: str = "",
+    at_points: list[float] | None = None,
+    time_range: tuple[float, float] | None = None,
+    range_fps: float = 1.0,
+) -> dict:
+    extra: dict = {}
+    futures = {}
+    duration_s = float(probe.get("duration_s", 0) or 0)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        if do_transcribe:
+            futures["transcribe"] = pool.submit(run_transcription, video, prompt)
+        if do_frames or do_sheet or at_points or time_range:
+            futures["visuals"] = pool.submit(
+                extract_frames_and_sheet,
+                video,
+                duration_s,
+                want_frames=(do_frames or bool(at_points) or bool(time_range)),
+                want_sheet=do_sheet,
+                max_frames=max_frames,
+                at_points=at_points,
+                time_range=time_range,
+                range_fps=range_fps,
+            )
+        for key, fut in futures.items():
+            res = fut.result()
+            if key == "transcribe":
+                if res.get("ok"):
+                    extra["transcript_file"] = res["transcript_file"]
+                    extra["transcript_backend"] = res["backend"]
+                    extra["transcript_language"] = res["language"]
+                    extra["transcript"] = res["transcript"]
+                    extra["transcribe_ms"] = res["transcribe_ms"]
+                else:
+                    extra["transcript_error"] = res.get("error")
+            elif key == "visuals":
+                for k in ("sheet_file", "frames_dir", "frames", "frame_count", "frames_ms"):
+                    if k in res:
+                        extra[k] = res[k]
+    return extra
+
+
+def cmd_stop(args: argparse.Namespace) -> None:
+    slot = resolve_slot_name(args.name)
+    sp = state_path(slot)
+    st = read_json(sp)
+    if not st:
+        emit({"ok": False, "error": "not_recording", "name": slot}, code=1)
+
+    pid = int(st.get("pid", 0))
+    unit = st.get("unit") or None
+    video = Path(st["file"])
+    stopped, stop_ms = stop_pid_cleanly(pid, unit=unit)
+    sp.unlink(missing_ok=True)
+
+    probe = probe_video(video)
+    result: dict = {
+        "ok": bool(probe.get("exists") and probe.get("size_bytes", 0) > 0),
+        "action": "stopped",
+        "name": slot,
+        "was_running": stopped,
+        "stop_ms": stop_ms,
+        "file": str(video),
+        "started_at": st.get("started_at"),
+        "note": st.get("note", ""),
+        **probe,
+    }
+
+    do_transcribe = args.transcribe or args.review
+    do_frames = args.frames or args.review
+    do_sheet = args.sheet or args.review
+
+    if result["ok"] and (do_transcribe or do_frames or do_sheet):
+        result.update(
+            run_post_processing(
+                video,
+                probe,
+                do_transcribe=do_transcribe,
+                do_frames=do_frames,
+                do_sheet=do_sheet,
+                max_frames=args.max_frames,
+                prompt=args.prompt or "",
+            )
+        )
+
+    write_json(last_finished_path(), result)
+    emit(result, code=0 if result["ok"] else 1)
+
+
+def parse_range(spec: str) -> tuple[float, float]:
+    m = re.match(r"^\s*(\d+(?:\.\d+)?)\s*[-:]\s*(\d+(?:\.\d+)?)\s*$", spec)
+    if not m:
+        raise argparse.ArgumentTypeError("range must look like START-END in seconds (e.g. 42-55)")
+    a, b = float(m.group(1)), float(m.group(2))
+    if b < a:
+        a, b = b, a
+    return (a, b)
+
+
+def cmd_inspect(args: argparse.Namespace) -> None:
+    if args.file == "last":
+        last = read_json(last_finished_path())
+        if not last or not last.get("file"):
+            emit({"ok": False, "error": "no_last_recording"}, code=1)
+        video = Path(last["file"])
+    else:
+        video = Path(args.file).expanduser().resolve()
+
+    if not video.is_file():
+        emit({"ok": False, "error": "file_not_found", "file": str(video)}, code=1)
+
+    probe = probe_video(video)
+    at_points = [float(x.strip()) for x in args.at.split(",") if x.strip()] if args.at else None
+    time_range = parse_range(args.range) if args.range else None
+
+    do_transcribe = args.transcribe or args.review
+    do_frames = args.frames or args.review
+    do_sheet = args.sheet or args.review
+    if not (do_transcribe or do_frames or do_sheet or at_points or time_range):
+        do_transcribe = True
+        do_sheet = True
+
+    extra = run_post_processing(
+        video,
+        probe,
+        do_transcribe=do_transcribe,
+        do_frames=do_frames,
+        do_sheet=do_sheet,
+        max_frames=args.max_frames,
+        prompt=args.prompt or "",
+        at_points=at_points,
+        time_range=time_range,
+        range_fps=args.fps,
+    )
+    emit({"ok": True, "action": "inspected", "file": str(video), **probe, **extra})
+
+
+def cmd_status(args: argparse.Namespace) -> None:
+    active = []
+    for p in sorted(state_dir().glob("slot-*.json")):
+        st = read_json(p)
+        if not st:
+            continue
+        if args.name and st.get("name") != sanitize_slug(args.name):
+            continue
+        pid = int(st.get("pid", 0))
+        if pid_is_recorder(pid):
+            f = Path(st["file"])
+            active.append({
+                "name": st.get("name"),
+                "pid": pid,
+                "file": st.get("file"),
+                "started_at": st.get("started_at"),
+                "elapsed_s": round(max(0.0, time.time() - float(st.get("started_epoch", time.time()))), 1),
+                "size_mb": round((f.stat().st_size if f.exists() else 0) / (1024 * 1024), 2),
+                "audio": st.get("audio"),
+                "res": st.get("res"),
+                "note": st.get("note", ""),
+            })
+        else:
+            p.unlink(missing_ok=True)
+    last = read_json(last_finished_path())
+    emit({
+        "ok": True,
+        "recording": bool(active),
+        "active": active,
+        "last": {
+            "file": last.get("file"),
+            "duration_s": last.get("duration_s"),
+            "size_mb": last.get("size_mb"),
+        } if last else None,
+    })
+
+
+def cmd_cancel(args: argparse.Namespace) -> None:
+    slot = resolve_slot_name(args.name)
+    sp = state_path(slot)
+    st = read_json(sp)
+    if not st:
+        emit({"ok": False, "error": "not_recording", "name": slot}, code=1)
+    pid = int(st.get("pid", 0))
+    stop_pid_cleanly(pid, st.get("unit") or None)
+    sp.unlink(missing_ok=True)
+    video = Path(st["file"])
+    video.unlink(missing_ok=True)
+    emit({"ok": True, "action": "cancelled", "name": slot, "deleted": str(video)})
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="session-record", description="Fast GPU screen+audio session recorder.")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    ps = sub.add_parser("start", help="Start recording immediately in background.")
+    ps.add_argument("--name", default="default", help="Session slot name.")
+    ps.add_argument("--label", default="", help="Short filename label.")
+    ps.add_argument("--out", default="", help="Explicit output .mp4 path.")
+    ps.add_argument("--audio", default="both", help="both (default), mic, desktop, none, or raw gsr device.")
+    ps.add_argument("--res", default="1080p", help="1080p (default), 720p, native, or WxH.")
+    ps.add_argument("--fps", type=int, default=30, help="Frame rate (default 30).")
+    ps.add_argument("--quality", default="medium", choices=["medium", "high", "very_high"])
+    ps.add_argument("--target", default="screen", help="screen (default), focused, monitor name, or region.")
+    ps.add_argument("--cursor", default="yes", choices=["yes", "no"])
+    ps.add_argument("--note", default="", help="Optional bookmark/context note stored in state.")
+    ps.add_argument("--replace", action="store_true", help="Stop existing recording in same slot first.")
+    ps.set_defaults(func=cmd_start)
+
+    pt = sub.add_parser("stop", help="Stop recording cleanly and optionally review.")
+    pt.add_argument("--name", default=None, help="Session slot name (defaults to latest active).")
+    pt.add_argument("--review", action="store_true", help="Transcribe audio + extract keyframes + contact sheet.")
+    pt.add_argument("--transcribe", action="store_true", help="Transcribe audio with timestamps.")
+    pt.add_argument("--frames", action="store_true", help="Extract evenly spaced keyframes.")
+    pt.add_argument("--sheet", action="store_true", help="Build a timestamped contact sheet JPEG.")
+    pt.add_argument("--max-frames", type=int, default=12, help="Max keyframes for summary/sheet (default 12).")
+    pt.add_argument("--prompt", default="", help="Optional Whisper prompt hint.")
+    pt.set_defaults(func=cmd_stop)
+
+    pi = sub.add_parser("inspect", help="Inspect a saved recording (or 'last').")
+    pi.add_argument("file", help="Path to .mp4 file or 'last'.")
+    pi.add_argument("--review", action="store_true", help="Transcribe + keyframes + contact sheet.")
+    pi.add_argument("--transcribe", action="store_true", help="Transcribe audio with timestamps.")
+    pi.add_argument("--frames", action="store_true", help="Extract evenly spaced keyframes.")
+    pi.add_argument("--sheet", action="store_true", help="Build timestamped contact sheet.")
+    pi.add_argument("--at", default="", help="Comma-separated timestamps in seconds (e.g. 12.5,48,51.2).")
+    pi.add_argument("--range", default="", help="Time range START-END in seconds (e.g. 42-55).")
+    pi.add_argument("--fps", type=float, default=1.0, help="FPS for --range extraction (default 1.0).")
+    pi.add_argument("--max-frames", type=int, default=12, help="Max keyframes for default overview.")
+    pi.add_argument("--prompt", default="", help="Optional Whisper prompt hint.")
+    pi.set_defaults(func=cmd_inspect)
+
+    pst = sub.add_parser("status", help="Show active recordings.")
+    pst.add_argument("--name", default=None)
+    pst.set_defaults(func=cmd_status)
+
+    pc = sub.add_parser("cancel", help="Stop and delete active recording.")
+    pc.add_argument("--name", default=None)
+    pc.set_defaults(func=cmd_cancel)
+
+    return p
+
+
+def main() -> None:
+    parser = build_parser()
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,15 +1,11 @@
 #!/bin/sh
 set -eu
 
-# Register the read-only Sentry MCP at Claude user scope.
-# Claude Code ignores mcpServers in settings.json, so register through the CLI.
+# Stop auto-registering Sentry MCP globally (0 Claude calls in 7d); keep ~/.local/bin/sentry-mcp for on-demand use.
 if ! command -v claude >/dev/null 2>&1; then
-  printf '%s\n' 'warning: Claude CLI is unavailable; Sentry MCP registration skipped' >&2
   exit 0
 fi
 
 if claude mcp get sentry >/dev/null 2>&1; then
-  exit 0
+  claude mcp remove --scope user sentry >/dev/null
 fi
-
-claude mcp add --scope user sentry -- "$HOME/.local/bin/sentry-mcp" >/dev/null

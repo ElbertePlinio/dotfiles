@@ -1,0 +1,108 @@
+--- a/.github/workflows/release.yml
++++ b/.github/workflows/release.yml
+@@ -12,7 +12,7 @@
+     inputs:
+       confirm:
+         description: >-
+-          Leave empty for a dry run. To publish, type the exact release tag,
++          Leave empty for a dry run. To publish npm, select and type the exact tag,
+           for example v0.4.0.
+         required: false
+         default: ""
+@@ -55,7 +55,7 @@
+           if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+             node scripts/check-release-versions.mjs "$GITHUB_REF_NAME" >/dev/null
+             PUBLISH=true
+-          elif [ "$CONFIRM" = "$TAG" ] && [ "$GITHUB_REF" = "refs/heads/main" ]; then
++          elif [ "$CONFIRM" = "$TAG" ] && [ "$GITHUB_REF" = "refs/tags/$TAG" ]; then
+             PUBLISH=true
+           elif [ -n "$CONFIRM" ]; then
+             echo "::notice::confirm \"$CONFIRM\" is not \"$TAG\" on main; this run is a dry run"
+@@ -69,10 +69,10 @@
+             echo "## Release $TAG"
+             echo
+             if [ "$PUBLISH" = "true" ]; then
+-              echo "This run publishes after every gate and every candidate smoke pass."
++              echo "Tags prepare a draft. Only a confirmed dispatch from that tag publishes to npm."
+             else
+               echo "Dry run: every gate and every candidate smoke run, and nothing is published."
+-              echo "To publish from a dispatch, type \`$TAG\` in the confirm input on \`main\`."
++              echo "To publish from a dispatch, type \`$TAG\` in the confirm input on that tag."
+             fi
+           } >> "$GITHUB_STEP_SUMMARY"
+ 
+@@ -183,7 +183,7 @@
+             test "$GITHUB_REF_NAME" = "$RELEASE_TAG"
+           else
+             test "$CONFIRM" = "$RELEASE_TAG"
+-            test "$GITHUB_REF" = "refs/heads/main"
++            test "$GITHUB_REF" = "refs/tags/$RELEASE_TAG"
+           fi
+ 
+       - uses: actions/download-artifact@v4
+@@ -274,7 +274,9 @@
+       # Publishing the packed tarball, not a rebuild, is what makes the smokes
+       # meaningful. If npm ever rejects provenance for a tarball publish, fix
+       # the workflow: do not fall back to publishing a rebuilt, unsmoked tree.
++      # A release tag only prepares the GitHub draft. npm needs a manual dispatch.
+       - name: Publish @pickforge/brontes
++        if: github.event_name == 'workflow_dispatch' && inputs.confirm == needs.resolve.outputs.tag
+         run: |
+           set -eu
+           if npm view "@pickforge/brontes@$RELEASE_VERSION" version >/dev/null 2>&1; then
+@@ -290,6 +292,7 @@
+       # the job must refuse too. Assets are only ever replaced on a draft, and a
+       # re-run that finds the draft already complete leaves it exactly as it is.
+       - name: Create the draft GitHub release
++        if: github.event_name == 'push'
+         env:
+           GH_TOKEN: ${{ github.token }}
+         run: |
+@@ -316,9 +319,9 @@
+       - name: Summarize
+         run: |
+           {
+-            echo "## Published $RELEASE_TAG"
++            echo "## Prepared $RELEASE_TAG"
+             echo
+-            echo "- npm: the packed candidate tarball, published with provenance"
++            echo "- npm requires a manual dispatch from the confirmed release tag."
+             echo "- GitHub: draft release with the smoked Rust assets, the standalone bundle, checksums, and the signed update.json"
+             echo "- A human still has to review and publish the draft."
+           } >> "$GITHUB_STEP_SUMMARY"
+--- a/docs/releases/CHECKLIST.md
++++ b/docs/releases/CHECKLIST.md
+@@ -188,8 +188,9 @@
+ 
+ ## 8. Create the tag and wait for the release workflow
+ 
+-Only the owner creates and pushes the tag. The workflow publishes through npm OIDC only
+-after the Linux container smoke, Apple silicon smoke, and lab and Rust gates all pass:
++The owner reviews and merges the version PR. The local release timer tags the verified
++merge. Wait for its signed GitHub draft. A tag push never publishes to npm.
++For manual recovery only, confirm the exact reviewed revision before tagging it:
+ 
+ ```sh
+ test -z "$(git status --porcelain)"
+@@ -197,6 +198,13 @@
+ git pull --ff-only
+ git tag -a "$TAG" -m "Pickforge $VERSION"
+ git push origin "$TAG"
++```
++
++When ready to publish to npm, the owner runs this from the exact release tag.
++The dispatch repeats the candidate checks and leaves the draft assets intact.
++
++```sh
++gh workflow run release.yml --repo "$REPO" --ref "$TAG" -f confirm="$TAG"
+ ```
+ 
+ Match the workflow run by both tag and commit SHA so a recent step 7 dry run is never
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -10,4 +10,4 @@
+ 
+ `test/security` protects argv arrays rather than shell strings, redaction before storage or return, no sudo from MCP, and loopback-only, read-only VNC. MCP screenshot `out` stays inside the project directory; CLI `--out` is deliberately unrestricted.
+ 
+-Releases bump all `packages/*/package.json`, `Cargo.toml` and `bun.lock` together. `node scripts/check-release-versions.mjs [tag]` is the gate; only `packages/cli` is published. Publishing waits for `scripts/candidate-smoke.sh` to install and execute the exact artifacts in a clean Flutter container and on Apple silicon. Workflow dispatch publishes only when `confirm` exactly matches the release tag on `main`.
++Releases bump all `packages/*/package.json`, `Cargo.toml` and `bun.lock` together. `node scripts/check-release-versions.mjs [tag]` is the gate; only `packages/cli` is published. Publishing waits for `scripts/candidate-smoke.sh` to install and execute the exact artifacts in a clean Flutter container and on Apple silicon. Workflow dispatch publishes only when `confirm` exactly matches the selected release tag. Tag pushes prepare a GitHub draft only.

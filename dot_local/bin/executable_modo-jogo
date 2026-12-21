@@ -14,30 +14,53 @@ COTA=${MODO_JOGO_COTA:-400%}
 INTERVALO=${MODO_JOGO_INTERVALO:-5}
 # Other launchers, by exact process name.
 OUTROS=${MODO_JOGO_OUTROS:-'gamescope|lutris-wrapper|umu-run'}
+# Optional space-separated list of user services to stop during game mode and restart after.
+PAUSAR_SERVICOS=${MODO_JOGO_PAUSAR_SERVICOS:-}
 run=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
 flag=$run/modo-jogo
 manual=$run/modo-jogo.manual
-# The units this script limited, one per line with the CPU weight each had before, so it never
+# The units this script limited, one per line with the weight and quota each had before, so it never
 # resets a limit that someone else set.
 dono=$run/modo-jogo.unidades
+pausados=$run/modo-jogo.servicos
 
 # T3 Code puts every agent and its children in app-t3code.slice. OpenBot runs its browser agents in
-# app-openbot-*.scope. All are siblings of a game under app.slice, so idle weight there yields to it.
+# app-openbot-*.scope. Devloop background runners live in app-devloop.slice and devloop-release.service.
+# Numbered Panteão jobs can run directly under app.slice. Leave panteao-jogo itself alone.
 unidades() {
-  systemctl --user list-units --plain --no-legend --type=slice,scope 'app-t3code.slice' 'app-openbot-*.scope' |
+  systemctl --user list-units --plain --no-legend --type=slice,scope,service \
+    'app-t3code.slice' 'app-openbot-*.scope' 'app-devloop.slice' 'devloop-release.service' 'panteao-[0-9]*.service' |
     awk '{print $1}'
 }
 
+quota_para_pct() {
+  local val="$1" us
+  if [ -z "$val" ] || [ "$val" = "infinity" ] || [ "$val" = "[not set]" ]; then
+    printf '%s' '-'
+    return 0
+  fi
+  us=$(systemd-analyze timespan "$val" 2>/dev/null | awk '/μs:/ {print $2; exit}')
+  if [ -z "$us" ] || ! [ "$us" -gt 0 ] 2>/dev/null; then
+    printf '%s' '-'
+    return 0
+  fi
+  printf '%s%%' $(( us / 10000 ))
+}
+
 # Each unit enters the list before its limit, so a watcher killed in between leaves nothing untracked.
-# A listed unit still without a quota failed to take the limit, so the next pass tries again.
+# A unit that already has a tighter quota is left alone; a looser quota is saved and restored later.
 limitar() {
-  local u w
+  local u w q_raw q_pct cota_num=${COTA%\%}
   for u in $(unidades); do
-    [ "$(systemctl --user show -P CPUQuotaPerSecUSec "$u")" = infinity ] || continue
-    if ! { [ -e "$dono" ] && awk -v u="$u" '$1 == u {f = 1} END {exit !f}' "$dono"; }; then
+    if ! { [ -e "$dono" ] && awk -F'\t' -v u="$u" '$1 == u {f = 1} END {exit !f}' "$dono"; }; then
+      q_raw=$(systemctl --user show -P CPUQuotaPerSecUSec "$u") || continue
+      q_pct=$(quota_para_pct "$q_raw")
+      if [ "$q_pct" != "-" ] && [ "${q_pct%\%}" -le "$cota_num" ] 2>/dev/null; then
+        continue
+      fi
       w=$(systemctl --user show -P CPUWeight "$u") || continue
-      [ "$w" = "[not set]" ] && w=
-      printf '%s %s\n' "$u" "$w" >>"$dono"
+      [ -z "$w" ] || [ "$w" = "[not set]" ] && w='-'
+      printf '%s\t%s\t%s\n' "$u" "$w" "$q_pct" >>"$dono"
     fi
     systemctl --user set-property --runtime "$u" CPUWeight=idle CPUQuota="$COTA" || true
   done
@@ -47,18 +70,55 @@ limitar() {
 # next pass tries again. A unit that no longer exists drops out.
 soltar() {
   [ -e "$dono" ] || return 0
-  local u w estado resto=()
-  while read -r u w; do
-    if ! estado=$(systemctl --user show -P LoadState "$u"); then resto+=("$u $w"); continue; fi
+  local u w q_pct w_arg estado resto=() need_reload=0
+  local ctrl_dir="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/systemd/user.control"
+  while IFS=$'\t' read -r u w q_pct; do
+    [ -n "$u" ] || continue
+    [ -n "${w:-}" ] || w='-'
+    [ -n "${q_pct:-}" ] || q_pct='-'
+    if ! estado=$(systemctl --user show -P LoadState "$u"); then resto+=("${u}"$'\t'"${w}"$'\t'"${q_pct}"); continue; fi
     [ "$estado" = loaded ] || continue
-    systemctl --user set-property --runtime "$u" CPUWeight="$w" CPUQuota= || resto+=("$u $w")
+    w_arg="$w"; [ "$w_arg" = "-" ] && w_arg=""
+    if [ "$q_pct" = "-" ]; then
+      # Remove only the runtime quota drop-in so any persistent drop-in in ~/.config stays active.
+      rm -f "${ctrl_dir}/${u}.d/50-CPUQuota.conf"
+      need_reload=1
+      systemctl --user set-property --runtime "$u" CPUWeight="$w_arg" || resto+=("${u}"$'\t'"${w}"$'\t'"${q_pct}")
+    else
+      systemctl --user set-property --runtime "$u" CPUWeight="$w_arg" CPUQuota="$q_pct" || resto+=("${u}"$'\t'"${w}"$'\t'"${q_pct}")
+    fi
   done <"$dono"
+  [ "$need_reload" -eq 1 ] && systemctl --user daemon-reload || true
   if [ ${#resto[@]} -eq 0 ]; then rm -f "$dono"; return 0; fi
   printf '%s\n' "${resto[@]}" >"$dono"
   return 1
 }
 
-limpar() { soltar || true; rm -f "$flag"; }
+pausar_servicos() {
+  [ -n "$PAUSAR_SERVICOS" ] || return 0
+  local s
+  for s in $PAUSAR_SERVICOS; do
+    systemctl --user is-active --quiet "$s" || continue
+    if ! { [ -e "$pausados" ] && grep -Fxq "$s" "$pausados"; }; then
+      printf '%s\n' "$s" >>"$pausados"
+    fi
+    systemctl --user stop "$s" || true
+  done
+}
+
+retomar_servicos() {
+  [ -e "$pausados" ] || return 0
+  local s resto=()
+  while IFS= read -r s; do
+    [ -n "$s" ] || continue
+    systemctl --user start "$s" || resto+=("$s")
+  done <"$pausados"
+  if [ ${#resto[@]} -eq 0 ]; then rm -f "$pausados"; return 0; fi
+  printf '%s\n' "${resto[@]}" >"$pausados"
+  return 1
+}
+
+limpar() { soltar || true; retomar_servicos || true; rm -f "$flag"; }
 
 # A game process found by its name, so a command that only mentions one never counts. Steam starts
 # every game, native or Proton, through a process named reaper with "SteamLaunch AppId=".
@@ -81,6 +141,7 @@ vigiar() {
     if [ -n "$motivo" ]; then
       # Applied on every pass, because T3 Code or OpenBot can start new units mid-game.
       limitar
+      pausar_servicos
       if [ ! -e "$flag" ]; then
         printf '%s\n' "$motivo" >"$flag"
         echo "modo jogo ligado: $motivo"
@@ -91,6 +152,7 @@ vigiar() {
         echo "modo jogo desligado"
       fi
       soltar || echo "aviso: não consegui soltar todas as unidades; tento de novo" >&2
+      retomar_servicos || echo "aviso: não consegui retomar todos os serviços; tento de novo" >&2
     fi
     sleep "$INTERVALO"
   done

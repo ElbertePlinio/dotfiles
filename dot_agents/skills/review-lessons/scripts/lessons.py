@@ -6,7 +6,8 @@
                                            create a store with core.md and checks.json
   lessons.py harvest --pr N [--pr M ...]   print the review points of PRs as JSON
   lessons.py harvest --mine --limit 30     the same for your latest merged PRs
-  lessons.py route [--base REF]            list the lesson files that apply to the diff
+  lessons.py harvest --all                 cache all GitHub PRs with review activity
+  lessons.py route [--base REF] [--path PATH] [--query TEXT]            list the lesson files that apply to the diff
   lessons.py check [--base REF] [--head REF]
                                            grep added lines for the rules in checks.json
   lessons.py audit                         report size, recurrence, staleness and near copies
@@ -19,16 +20,11 @@ BITBUCKET_TOKEN_FILE holding "email:token". The store layout is in references/fo
 from __future__ import annotations
 
 import argparse
-import base64
-import difflib
 import json
 import os
 import re
 import subprocess
 import sys
-import urllib.error
-import urllib.parse
-import urllib.request
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -174,11 +170,11 @@ def gh_json(args: list[str]) -> Any:
 
 GH_QUERY = """
 query($owner:String!,$name:String!,$number:Int!,$cursor:String){
-  repository(owner:$owner,name:$name){pullRequest(number:$number){
+  repository(owner:$owner,name:$name){databaseId pullRequest(number:$number){
     number title url state mergedAt author{login}
     reviewThreads(first:50,after:$cursor){pageInfo{hasNextPage endCursor}
       nodes{isResolved isOutdated path line originalLine
-        comments(first:30){nodes{author{login __typename} body url createdAt}}}}
+        id comments(first:30){pageInfo{hasNextPage endCursor} nodes{author{login __typename} body url createdAt}}}}
   }}}
 """
 
@@ -197,9 +193,22 @@ def gh_threads(owner: str, name: str, number: int) -> tuple[dict, list]:
                 "-F", f"number={number}"]
         if cursor:
             args += ["-F", f"cursor={cursor}"]
-        pr = gh_json(args)["data"]["repository"]["pullRequest"]
+        repo = gh_json(args)["data"]["repository"]
+        pr = repo["pullRequest"]
+        pr["repo_id"] = repo["databaseId"]
         page = pr["reviewThreads"]
-        threads += page["nodes"]
+        for thread in page["nodes"]:
+            comments = thread["comments"]
+            info = comments["pageInfo"]
+            while info["hasNextPage"]:
+                query = """query($id:ID!,$after:String!){node(id:$id){... on PullRequestReviewThread{
+                  comments(first:100,after:$after){pageInfo{hasNextPage endCursor}
+                    nodes{author{login __typename} body url createdAt}}}}}"""
+                more = gh_json(["api", "graphql", "-f", f"query={query}", "-f", f"id={thread['id']}",
+                                "-f", f"after={info['endCursor']}"])["data"]["node"]["comments"]
+                comments["nodes"].extend(more["nodes"])
+                info = more["pageInfo"]
+            threads.append(thread)
         if not page["pageInfo"]["hasNextPage"]:
             return pr, threads
         cursor = page["pageInfo"]["endCursor"]
@@ -221,7 +230,7 @@ def gh_thread_point(t: dict, pr_author: str) -> dict:
 def gh_rest_points(path: str, kind: str, date_key: str, pr_author: str) -> list:
     """Review bodies or PR comments from people other than the PR author, minus our own reply notes."""
     points = []
-    for item in gh_json(["api", path, "--paginate"]):
+    for item in (item for page in gh_json(["api", path, "--paginate", "--slurp"]) for item in page):
         user = item.get("user") or {}
         body = (item.get("body") or "").strip()
         if not body or user.get("login") == pr_author or NOTE_MARK in body:
@@ -235,14 +244,93 @@ def gh_rest_points(path: str, kind: str, date_key: str, pr_author: str) -> list:
     return points
 
 
-def gh_pr(owner: str, name: str, number: int) -> dict:
+def gh_pr(owner: str, name: str, number: int, counts: dict | None = None) -> dict:
     pr, threads = gh_threads(owner, name, number)
     pr_author = (pr.get("author") or {}).get("login", "")
     points = [gh_thread_point(t, pr_author) for t in threads if t["comments"]["nodes"]]
-    points += gh_rest_points(f"repos/{owner}/{name}/pulls/{number}/reviews", "review", "submitted_at", pr_author)
-    points += gh_rest_points(f"repos/{owner}/{name}/issues/{number}/comments", "comment", "created_at", pr_author)
-    return {"number": pr["number"], "title": pr["title"], "url": pr["url"], "state": pr["state"],
+    if counts is None or counts["reviews"]["totalCount"]:
+        points += gh_rest_points(f"repos/{owner}/{name}/pulls/{number}/reviews", "review", "submitted_at", pr_author)
+    if counts is None or counts["comments"]["totalCount"]:
+        points += gh_rest_points(f"repos/{owner}/{name}/issues/{number}/comments", "comment", "created_at", pr_author)
+    return {"repo_id": pr["repo_id"], "number": pr["number"], "title": pr["title"], "url": pr["url"], "state": pr["state"],
             "merged_at": pr.get("mergedAt"), "author": pr_author, "points": points}
+
+
+GH_INDEX = """
+query($owner:String!,$name:String!,$cursor:String){
+  repository(owner:$owner,name:$name){
+    databaseId pullRequests(first:50,after:$cursor,orderBy:{field:CREATED_AT,direction:ASC}){
+      totalCount pageInfo{hasNextPage endCursor}
+      nodes{number updatedAt reviews{totalCount} reviewThreads{totalCount} comments{totalCount}}
+    }
+  }
+}
+"""
+
+
+def gh_index(owner: str, name: str) -> tuple[int, list]:
+    items, cursor, repo_id = {}, None, None
+    while True:
+        args = ["api", "graphql", "-f", f"query={GH_INDEX}", "-f", f"owner={owner}", "-f", f"name={name}"]
+        if cursor:
+            args += ["-f", f"cursor={cursor}"]
+        repo = gh_json(args)["data"]["repository"]
+        if repo_id is not None and repo_id != repo["databaseId"]:
+            die("repository changed during collection")
+        repo_id = int(repo["databaseId"])
+        page = repo["pullRequests"]
+        for pr in page["nodes"]:
+            items[pr["number"]] = pr
+        if not page["pageInfo"]["hasNextPage"]:
+            if len(items) != page["totalCount"]:
+                die("incomplete PR index, retry collection")
+            return repo_id, list(items.values())
+        cursor = page["pageInfo"]["endCursor"]
+
+
+def save_json(path: Path, obj: dict) -> None:
+    import tempfile
+    tmp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False)
+    try:
+        with tmp:
+            json.dump(obj, tmp, ensure_ascii=False)
+        os.replace(tmp.name, path)
+    except BaseException:
+        Path(tmp.name).unlink(missing_ok=True)
+        raise
+
+
+def gh_history(owner: str, name: str, refresh: bool) -> dict:
+    repo_id, index = gh_index(owner, name)
+    cache = Path.home() / ".pickforge" / "review-lessons" / str(repo_id)
+    cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+    marker = cache / "refresh.json"
+    cycle = json.loads(marker.read_text())["cycle"] if marker.exists() else None
+    if refresh and not cycle:
+        cycle = os.urandom(16).hex()
+        save_json(marker, {"cycle": cycle})
+    prs = []
+    for item in index:
+        if not any(item[k]["totalCount"] for k in ("reviews", "reviewThreads", "comments")):
+            continue
+        number = item["number"]
+        path = cache / f"pr-{number}.json"
+        saved = json.loads(path.read_text()) if path.exists() else {}
+        if ((cycle and saved.get("cycle") != cycle) or saved.get("index") != item or saved["pr"]["repo_id"] != repo_id
+                or saved["pr"]["number"] != number):
+            pr = gh_pr(owner, name, number, item)
+            if pr["number"] != number or pr["repo_id"] != repo_id:
+                die("PR identity changed during collection")
+            if sum(x["type"] == "thread" for x in pr["points"]) != item["reviewThreads"]["totalCount"]:
+                die(f"thread count changed for PR #{number}, retry collection")
+            saved = {"index": item, "pr": pr, "cycle": cycle}
+            save_json(path, saved)
+        prs.append(saved["pr"])
+    counts = {"prs": len(index), "with_activity": len(prs), "points": sum(len(p["points"]) for p in prs)}
+    save_json(cache / "index.json", {"repo": f"{owner}/{name}", "index": index, "counts": counts})
+    if cycle:
+        save_json(marker, {"cycle": None})
+    return {"repo": f"github.com/{owner}/{name}", "repo_id": repo_id, "prs": prs, "counts": counts}
 
 
 def gh_mine(owner: str, name: str, limit: int) -> list[int]:
@@ -252,6 +340,7 @@ def gh_mine(owner: str, name: str, limit: int) -> list[int]:
 
 
 def bb_auth() -> str:
+    import base64
     pair = ""
     token_file = os.environ.get("BITBUCKET_TOKEN_FILE")
     if token_file:
@@ -264,6 +353,8 @@ def bb_auth() -> str:
 
 
 def bb_get(url: str, auth: str) -> dict:
+    import urllib.request
+    import urllib.error
     req = urllib.request.Request(url, headers={"Authorization": auth, "Accept": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
@@ -333,6 +424,7 @@ def bb_pr(ws: str, name: str, number: int, auth: str) -> dict:
 
 
 def bb_mine(ws: str, name: str, limit: int, auth: str) -> list[int]:
+    import urllib.parse
     me = bb_get("https://api.bitbucket.org/2.0/user", auth)
     q = urllib.parse.quote(f'state="MERGED" AND author.uuid="{me.get("uuid")}"')
     numbers = []
@@ -376,9 +468,10 @@ class Attribution:
     project. A workspace session counts only when that workspace holds this repo's lesson store, so a
     wrong guess there stays inside the same client. Other checkouts are never scanned."""
 
-    def __init__(self, root: Path, name: str):
+    def __init__(self, root: Path, name: str, former: str | None = None):
         self.checkout = main_checkout(root).resolve()
-        self.name = name
+        self.former = self.checkout.parent / former if former else None
+        self.names = "|".join(map(re.escape, sorted({name, former} if former else {name})))
         self.own = git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=str(root), check=False)
         refs = git("for-each-ref", "--format=%(refname:short)", "refs/heads", "refs/remotes", cwd=str(root),
                    check=False).splitlines()
@@ -401,7 +494,10 @@ class Attribution:
         for candidate in {path, real}:
             if candidate.startswith(f"{self.checkout}/"):
                 return self.file_here(candidate[len(str(self.checkout)) + 1:])
-        m = re.search(rf"^(.*/\.?worktrees/{re.escape(self.name)})/(.+)$", path)
+            if self.former and candidate.startswith(f"{self.former}/"):
+                trusted = self.shares_git(self.former) if self.former.exists() else own_project
+                return trusted and self.file_here(candidate[len(str(self.former)) + 1:])
+        m = re.search(rf"^(.*/\.?worktrees/(?:{self.names}))/(.+)$", path)
         if not m:
             return False
         base, parts = Path(m.group(1)), m.group(2).split("/")
@@ -493,7 +589,7 @@ def review_title(body: str, session: str) -> str:
     return head.group(2) if head else f"session {session[:8].lower()}"
 
 
-def add_round(entry: dict, verdict: str, kept: list, created: int, name: str) -> None:
+def add_round(entry: dict, verdict: str, kept: list, created: int, names: str) -> None:
     sig = (verdict, tuple((f["id"], f["text"][:60]) for f in kept))
     if sig in entry["seen"]:
         return  # the same reply stored twice, as a tool result and a notification
@@ -501,7 +597,7 @@ def add_round(entry: dict, verdict: str, kept: list, created: int, name: str) ->
     date = time_str(created)
     entry["dates"].append(date)
     for f in kept:
-        entry["branches"].update(re.findall(rf"\.worktrees/{re.escape(name)}/([^/\s)]+)/", f["text"]))
+        entry["branches"].update(re.findall(rf"\.worktrees/(?:{names})/([^/\s)]+)/", f["text"]))
         f["text"] = clip(f["text"])[:700]
         f["status"] = finding_status(f["text"])
         f["date"] = date
@@ -536,17 +632,26 @@ def read_reply(row: tuple, attr: "Attribution", own_project: bool, series: dict)
     if kept or key in series:
         entry = series.setdefault(key, {"title": re.sub(r"\s+", " ", ROUND.sub(" ", title)).strip(" :-,"),
                                         "branches": set(), "dates": [], "rounds": [], "seen": set()})
-        add_round(entry, verdict, kept, created, attr.name)
+        add_round(entry, verdict, kept, created, attr.names)
     return len(findings) - len(kept)
 
 
-def session_reviews(root: Path, since: str | None) -> list[dict]:
+def session_reviews(root: Path, since: str | None, former: str | None = None) -> list[dict]:
     """Read in-session review rounds (review-loop, Neon, Fable) from the ai-memory store, read-only."""
     db, projects = open_memory()
     host, owner, name = remote_info(root)
     identity = f"{host}/{owner}/{name}".lower() if host else ""
-    attr = Attribution(root, name)
+    if former:
+        if host != "github.com" or not re.fullmatch(r"[a-zA-Z0-9_.-]+", former) or former in (".", ".."):
+            die("--former-name requires a GitHub repository name")
+        current = gh_json(["api", f"repos/{owner}/{name}"])
+        old = gh_json(["api", f"repos/{owner}/{former}"])
+        if current["id"] != old["id"] or current["full_name"].lower() != f"{owner}/{name}".lower():
+            die("former name does not resolve to the current GitHub repository")
+    attr = Attribution(root, name, former)
     scopes = review_scopes(projects, identity, trusted_workspace(root, name, attr.checkout))
+    if former and former.lower() != name.lower():
+        scopes += review_scopes(projects, f"{host}/{owner}/{former}".lower(), None)
     series: dict[str, dict] = {}
     dropped = 0
     for pid, ws in scopes:
@@ -568,17 +673,16 @@ def time_str(us: int) -> str:
 
 
 def emit(out: dict, path: str | None) -> None:
-    text = json.dumps(out, indent=1, ensure_ascii=False)
     if not path:
-        print(text)
+        print(json.dumps(out, indent=1, ensure_ascii=False))
         return
     Path(path).parent.mkdir(parents=True, exist_ok=True)
-    Path(path).write_text(text + "\n")
+    save_json(Path(path), out)
     print(f"{path}: {out['counts']}")
 
 
-def harvest_sessions(root: Path, since: str | None) -> dict:
-    reviews = session_reviews(root, since)
+def harvest_sessions(root: Path, since: str | None, former: str | None = None) -> dict:
+    reviews = session_reviews(root, since, former)
     findings = [f for r in reviews for f in r["findings"]]
     return {"repo": remote_info(root)[2], "source": "ai-memory session reviews", "reviews": reviews,
             "counts": {"reviews": len(reviews), "findings": len(findings),
@@ -596,6 +700,13 @@ def harvest_forge(root: Path, args: argparse.Namespace) -> dict:
     host, owner, name = remote_info(root)
     if not host:
         die("origin is not a GitHub or Bitbucket Cloud repo")
+    if args.all:
+        if host != "github.com":
+            die("--all requires a GitHub origin")
+        local = root / ".agents" / "lessons"
+        if find_store(root) != local or (local / "core.md").resolve().parent != local:
+            die("--all requires a repo-local lesson store")
+        return gh_history(owner, name, args.refresh)
     if not args.pr and not args.mine:
         die("pass --pr N, --mine or --sessions")
     prs = forge_prs(host, owner, name, args)
@@ -608,7 +719,17 @@ def harvest_forge(root: Path, args: argparse.Namespace) -> dict:
 
 def cmd_harvest(args: argparse.Namespace) -> None:
     root = repo_root()
-    emit(harvest_sessions(root, args.since) if args.sessions else harvest_forge(root, args), args.out)
+    if args.all and args.out:
+        output = Path(args.out).resolve()
+        worktrees = git("worktree", "list", "--porcelain", "-z", cwd=str(root)).split("\0")
+        folders = [Path(row[9:]) for row in worktrees if row.startswith("worktree ")]
+        if any(output.is_relative_to(folder.resolve()) for folder in folders):
+            die("keep the GitHub backfill outside the repository")
+    if args.refresh and not args.all:
+        die("--refresh requires --all")
+    if args.former_name and not args.sessions:
+        die("--former-name requires --sessions")
+    emit(harvest_sessions(root, args.since, args.former_name) if args.sessions else harvest_forge(root, args), args.out)
 
 
 # ---------- route ----------
@@ -695,13 +816,30 @@ def classify_topics(store: Path, files: list[str]) -> tuple[list, list]:
 def cmd_route(args: argparse.Namespace) -> None:
     root = repo_root()
     store = require_store(root, args.store)
-    files = changed_files(root, args.base, args.head)
+    paths = set(changed_files(root, args.base, args.head))
+    for path in args.path:
+        try:
+            paths.add(Path(os.path.normpath(root / path)).relative_to(root).as_posix())
+        except ValueError:
+            die("--path must stay inside this repository")
+    files = sorted(paths)
     read, judge = classify_topics(store, files)
     print(f"store: {store}")
     print(f"changed files: {len(files)}")
     print(f"read: {store / 'core.md'}")
     for topic, n in read:
         print(f"read: {topic}  ({n} changed files match)")
+    if args.query:
+        terms = set(re.findall(r"\w{2,}", args.query.casefold()))
+        hits = [(topic, when, terms.intersection(re.findall(r"\w{2,}", topic.read_text().casefold())))
+                for topic, when in judge]
+        # Terms shared by every optional topic cannot distinguish them.
+        common = set.intersection(*(words for _, _, words in hits)) if hits else set()
+        ranked = [(-len(words - common), topic, when) for topic, when, words in hits if words - common]
+        if ranked:
+            if len(judge) > min(5, len(ranked)):
+                print(f"{len(judge) - min(5, len(ranked))} optional topics hidden, omit --query to see all")
+            judge = [(topic, when) for _, topic, when in sorted(ranked)[:5]]
     for topic, when in judge:
         print(f"maybe: {topic}  read when: {when or 'no read_when set'}")
     if load_rules(store):
@@ -859,6 +997,7 @@ def audit_entry(item: str, fname: str, checks: list, root: Path, cache: dict, re
 
 
 def near_copies(all_entries: list) -> list:
+    import difflib
     norm = [(f, re.sub(r"\[[^\]]*\]\([^)]*\)|_[^_]+_", "", e).lower()) for f, e in all_entries]
     pairs = [(norm[i], norm[j]) for i in range(len(norm)) for j in range(i + 1, len(norm))]
     out = []
@@ -919,9 +1058,13 @@ def main() -> None:
     g.add_argument("--workspace", help="store in <workspace>/.agents/lessons/<repo>")
     p.set_defaults(fn=cmd_init)
     p = sub.add_parser("harvest")
-    p.add_argument("--pr", type=int, action="append")
-    p.add_argument("--mine", action="store_true", help="your latest merged PRs")
-    p.add_argument("--sessions", action="store_true", help="in-session review rounds from ai-memory")
+    source = p.add_mutually_exclusive_group(required=True)
+    source.add_argument("--all", action="store_true", help="all GitHub PRs, with resumable local cache")
+    p.add_argument("--refresh", action="store_true", help="refresh all cached GitHub PRs")
+    source.add_argument("--pr", type=int, action="append")
+    source.add_argument("--mine", action="store_true", help="your latest merged PRs")
+    source.add_argument("--sessions", action="store_true", help="in-session review rounds from ai-memory")
+    p.add_argument("--former-name", help="also read sessions under this verified former GitHub name")
     p.add_argument("--since", help="with --sessions: only rounds on or after YYYY-MM-DD")
     p.add_argument("--limit", type=int, default=30)
     p.add_argument("--out", help="write JSON here instead of stdout")
@@ -930,6 +1073,9 @@ def main() -> None:
         p = sub.add_parser(name)
         p.add_argument("--base", default="origin/main")
         p.add_argument("--head")
+        if name == "route":
+            p.add_argument("--path", action="append", default=[], help="planned repo-relative path")
+            p.add_argument("--query", help="rank optional topics by terms in the task")
         p.set_defaults(fn=fn)
     p = sub.add_parser("audit")
     p.add_argument("--json", action="store_true")

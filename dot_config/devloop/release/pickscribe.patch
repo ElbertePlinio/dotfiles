@@ -1,0 +1,11 @@
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -9,7 +9,7 @@
+   contents: read
+ 
+ concurrency:
+-  group: ci-${{ github.ref }}
++  group: ci-${{ github.event.pull_request.number || github.run_id }}
+   cancel-in-progress: true
+ 
+ jobs:

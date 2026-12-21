@@ -11,8 +11,12 @@
     "antigravity": {
       "displayName": "Antigravity",
       "binary": "agy",
-      "versionArgs": ["--version"],
-      "configPaths": ["~/.gemini/GEMINI.md"]
+      "versionArgs": [
+        "--version"
+      ],
+      "configPaths": [
+        "~/.gemini/GEMINI.md"
+      ]
     },
     "claude": {
       "displayName": "Claude",
@@ -206,6 +210,17 @@
         "--version"
       ],
       "configPaths": []
+    },
+    "opencode": {
+      "displayName": "OpenCode",
+      "binary": "opencode",
+      "versionArgs": [
+        "--version"
+      ],
+      "configPaths": [
+        "~/.config/opencode/AGENTS.md",
+        "~/.config/opencode/opencode.jsonc"
+      ]
     }
   },
   "lanes": {

@@ -1,6 +1,7 @@
 ---
 name: tiktok
 description: Use when the user asks to scroll, watch, or browse TikTok on their phone, such as the For You feed on a topic, a search, or a hashtag, with likes and comments.
+disable-model-invocation: true
 ---
 
 Run TikTok sessions on the user's Android phone with `tt` in `~/Projects/Personal/tiktok-scroll`. The script runs on this computer and drives the phone over ADB with uiautomator2. Claude Haiku 5.5 judges compressed frames. Never drive TikTok by hand with screenshots; that path is slow.

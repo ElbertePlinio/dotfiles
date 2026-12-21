@@ -1,6 +1,6 @@
 ---
 name: catch-up
-description: 'Use para retomar o contexto de uma conversa, tarefa ou PR com /catch-up, $catch-up, “onde paramos?”, “me situa”, “catch up” ou “catch me up”. No T3, execute a verificação final antes de informar a conclusão de cada entrega.'
+description: 'Use para retomar o contexto de uma conversa, tarefa ou PR com /catch-up, $catch-up, “onde paramos?”, “me situa”, “catch up” ou “catch me up”. No T3, execute a verificação final só em entregas autônomas mergeadas ou pedidos explícitos de encerramento.'
 license: MIT
 metadata:
   origin: "Adapted from https://github.com/t3dotgg/tstack/tree/main/skills/catch-up (Copyright 2026 Theo Browne)."
@@ -28,6 +28,10 @@ No T3, um pedido explícito de catch-up da conversa atual, por comando ou por ex
 
 ## Verificação final
 
-Antes de encerrar, confira cada resultado pedido, inclusive testes, merge, issue e instalação quando exigidos. Verifique o estado atual no T3, mesmo após um pedido anterior de settle. Só prossiga na conversa principal do perfil padrão, aberta, sem fixação, adiamento ou coordenação. Exclua filhos e automações. Confira fila, agentes ativos, tarefas em segundo plano, perguntas, aprovações, PRs abertos da tarefa, acompanhamentos e reservas de merge. Se faltar prova ou houver pendência, mantenha a conversa aberta.
+Mantenha a conversa aberta por padrão. Só peça settle automático em dois casos: pedido explícito do usuário, como `/catch-up` ou ordem para encerrar, ou fim de um fluxo autônomo até o merge (`full-send`, `full-stop` ou `kickoff`) com o PR já mergeado e verificado.
+
+Nunca peça settle automático quando o usuário ainda precisa ler, assistir, testar ou opinar sobre a resposta. Isso bloqueia settle em pesquisas, benchmarks, comparações, análises, rascunhos, respostas com gráficos, vídeos ou prévias e edições locais sem PR mergeado.
+
+Antes de encerrar um caso permitido, confira cada resultado pedido, inclusive testes, merge, issue e instalação quando exigidos. Verifique o estado atual no T3, mesmo após um pedido anterior de settle. Só prossiga na conversa principal do perfil padrão, aberta, sem fixação, adiamento ou coordenação. Exclua filhos e automações. Confira fila, agentes ativos, tarefas em segundo plano, perguntas, aprovações, PRs abertos da tarefa, acompanhamentos e reservas de merge. Se faltar prova ou houver pendência, mantenha a conversa aberta.
 
 Se elegível, chame `t3_thread_organize(action="settle")` uma vez, sem indicar outra conversa, como última chamada antes de responder. O pedido só vale ao fim do turno. Uma nova mensagem pode impedir o settle. Não anuncie sucesso antecipado. Se falhar, informe o impedimento na resposta.

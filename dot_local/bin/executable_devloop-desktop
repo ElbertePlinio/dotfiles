@@ -43,3 +43,9 @@ else
   mv -Tf "$current.new-$$" "$current"
 fi
 printf '%s\n' "$previous" > "$DEVLOOP_STATE/previous"
+# Stop a Remote Hub left by an older build, unless a human controls a session
+# through it. The next `remote start` or `remote url` starts the new build.
+if [[ $name == pickforge ]]; then
+  "$target/bin/brontes-lab" remote stop --if-stale --json >/dev/null \
+    || echo "devloop-desktop: Remote Hub refresh skipped" >&2
+fi

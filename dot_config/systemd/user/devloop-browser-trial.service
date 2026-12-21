@@ -1,0 +1,11 @@
+[Unit]
+Description=Verify the pinned browser suite before switching the schedule
+ConditionPathExists=%h/.local/state/devloop-browser/schedule
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin
+EnvironmentFile=-%h/.config/devloop/ci.env
+UMask=0077
+TimeoutStartSec=4h
+ExecStart=%h/.local/bin/devloop-browser trial

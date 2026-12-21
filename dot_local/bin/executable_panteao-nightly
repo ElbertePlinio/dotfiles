@@ -4,6 +4,23 @@ dir="$HOME/.local/share/devloop/panteao-linux"
 # Both channels already use the same Secret Service account, keyed by the
 # application ID. Keep the existing XDG paths and avoid concurrent writers.
 exec 9>"$dir/profile.lock"
+# A compositor restart leaves the old app running without a window. Stop it
+# only when every running copy belongs to a different Hyprland session.
+orphans() {
+  local pid sig found=1
+  [[ -n ${HYPRLAND_INSTANCE_SIGNATURE:-} ]] || return 1
+  for pid in $(pgrep -u "$UID" -x pickdeck); do
+    sig=$(tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | sed -n 's/^HYPRLAND_INSTANCE_SIGNATURE=//p')
+    [[ -n $sig && $sig != "$HYPRLAND_INSTANCE_SIGNATURE" ]] || return 1
+    printf '%s\n' "$pid"; found=0
+  done
+  return "$found"
+}
+if stale=$(orphans); then
+  kill -TERM $stale 2>/dev/null || true
+  for _ in {1..20}; do pgrep -u "$UID" -x pickdeck >/dev/null || break; sleep 0.5; done
+  flock -w 5 9 || true
+fi
 if ! flock -n 9 || pgrep -u "$UID" -x pickdeck >/dev/null; then
   echo "Panteão is already running. Close it before switching builds." >&2
   exit 75

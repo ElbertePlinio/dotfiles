@@ -1,0 +1,10 @@
+[Unit]
+Description=Check the seven-day Brontes Mac handover
+ConditionPathExists=%h/.local/state/brontes-mac/control.json
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin
+UMask=0077
+TimeoutStartSec=6min
+ExecStart=%h/.local/bin/brontes-mac cycle

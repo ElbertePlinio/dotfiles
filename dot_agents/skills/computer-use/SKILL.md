@@ -8,7 +8,7 @@ Drive browsers, Linux desktops, and Android mobile targets through Brontes (`bro
 Choose the mode with this first-match-wins order:
 
 1. Brontes is the single default for computer use, browser use, and mobile use on PC and phone, across T3 Code and Panteão (`brontes-use`, `brontes-lab`, `brontes-mcp`). Reserve T3 `preview_*` strictly for showing the Brontes Remote Hub tab to the user (`preview_open` with `target: { kind: "environment-port", port, path }`) and for localhost dev-server QA or `device-pass`.
-2. The user explicitly names Helium, their PC browser, or a personal logged-in site: use `--mode helium`.
+2. The user explicitly names Helium, their PC browser, or a personal logged-in site: use `--mode helium`. That request is the permission for this task, in T3 Code or Panteão. Do not ask again or fall back to a lab.
 3. The user explicitly authorizes driving a native desktop app on Hyprland: use `--mode host`.
 4. Android, Flutter, or React Native mobile work: use Brontes Android sessions (`brontes-lab` / `brontes-mcp`), preferring Redroid Tier 1 (`brontes-lab android pool up`) for dense parallel runs, AVD Tier 2 (`-read-only -gpu host -no-snapshot-save`) for Google Play Services, foldables, or hosts without binderfs, Genymotion Tier 3 where installed, or the user's connected phone with `HumanLease` protection. Pair mobile/web UI verification with language packs (`brontes init --pack flutter|react|react-native|nextjs|android`) and Brontes Unslop measured checks.
 5. Everything else (dedicated accounts, wide browser access, web tasks, QA apps, or untrusted sites): use `--mode lab` (`--isolation native` for trusted profiles and QA; `--isolation container` for untrusted web browsing or third-party binaries).
@@ -32,7 +32,7 @@ Trust boundary and hard stops. The root-owned policy (`/etc/brontes/helium-polic
 - `E_DOMAIN_NOT_ALLOWED` or `E_POLICY_INVALID`: the origin is not allowlisted in `/etc/brontes/helium-policy.json`. Ask the user to add it or use `--mode lab`.
 - `E_READ_ONLY_ORIGIN`: the origin only permits reading and safe navigation.
 - `E_DRAFT_STOP`: the target submits, sends, posts, replies, likes, follows, saves, deletes, merges, resets, or pays. Leave it as a draft and hand off to the user.
-- `E_SENSITIVE_FIELD`, password, 2FA/OTP, payment, or CAPTCHA: in this harness, never solve CAPTCHAs in any mode; stop and hand over (`session watch --control` in `lab`). Never type or read credentials.
+- `E_SENSITIVE_FIELD`, password, 2FA/OTP, payment, or CAPTCHA: in this harness, never solve CAPTCHAs in any mode; stop and hand over (`session watch --control` in `lab`). Never type or read credentials. Exception: when the `captcha` skill is loaded for a browser-automation task the user asked for, that skill owns the rule — solve it yourself (refresh, audio route, GLM bridge), and hand over only when the page truly locks. The general rule is the default; the `captcha` skill is the override.
 - `E_EXT_DISCONNECTED`, `E_NEEDS_HUMAN`, or `E_SESSION_AMBIGUOUS`: stop cleanly and surface the blocker.
 - Human control in `lab` (busy error, or after you hand over): keep the task open and run `brontes-use --mode lab session takeover --id <id> --wait [--timeout-ms N]`. It returns when the person presses Return control; take a fresh screenshot and continue. End the turn only if it times out.
 

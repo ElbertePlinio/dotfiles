@@ -1,0 +1,10 @@
+[Unit]
+Description=Check for a due Brontes Mac replacement or an approved successor
+
+[Timer]
+OnCalendar=*:0/5
+Persistent=true
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

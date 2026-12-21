@@ -1,0 +1,8 @@
+[Unit]
+Description=Resume the approved one-time browser trial after game mode
+
+[Path]
+PathChanged=%t/modo-jogo
+
+[Install]
+WantedBy=default.target
