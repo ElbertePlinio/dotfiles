@@ -187,33 +187,33 @@ class Candidate:
             entry["Melhorias"] = ["Atualizações " + (", ".join(topics) or "no aplicativo") + "."]
         self.files[path] = json.dumps([entry, *entries], ensure_ascii=False, indent=2) + "\n"
 
+    def authored_notes(self):
+        """Authored notes, without the previous release and the template instructions."""
+        if not self.git("ls-tree", self.sha, "--", self.notes):
+            return ""
+        previous = self.read(self.notes)
+        if previous.startswith("# Unreleased"):
+            return previous.split("\n# ", 1)[0].split("\n", 1)[-1]
+        if previous.startswith("# Pickforge <version>"):
+            return previous.split("## Validation")[0].split("## Changes")[-1]
+        if self.key == "pickscribe" and self.git("rev-parse", self.sha + ":" + self.notes) == "a1558491fa284623f0a604be150f5976b6d1d861":
+            # The edited 0.4.0 history mixes older release copy and new artwork.
+            archive = "docs/releases/0.4.0.md"
+            require(not self.git("ls-tree", self.sha, "--", archive), "release history already exists")
+            self.files[archive] = previous
+            return ("Desktop updates preserve dictation data. The Calliope portrait now uses "
+                    "an orange waveform on desktop and in the Android launcher and bubble.")
+        require(previous.startswith(("# " + self.name + " ", "# Pickforge Lalia ")), "review existing release notes")
+        base = self.baseline()
+        require(base, "review release notes without baseline")
+        if not self.git("diff", "--name-only", base, self.sha, "--", self.notes):
+            return ""
+        prior = run("git", "show", base + ":" + self.notes, cwd=self.repo)
+        require(previous.startswith(prior), "review edited release notes")
+        return previous[len(prior):]
+
     def write_notes(self, changes):
-        # Preserve authored notes, excluding the previous release and template instructions.
-        previous = ""
-        if self.git("ls-tree", self.sha, "--", self.notes):
-            previous = self.read(self.notes)
-            if previous.startswith("# Unreleased"):
-                previous = previous.split("\n# ", 1)[0].split("\n", 1)[-1]
-            elif previous.startswith("# Pickforge <version>"):
-                previous = previous.split("## Validation")[0].split("## Changes")[-1]
-            elif self.key == "pickscribe" and self.git("rev-parse", self.sha + ":" + self.notes) == "a1558491fa284623f0a604be150f5976b6d1d861":
-                # The edited 0.4.0 history mixes older release copy and new artwork.
-                archive = "docs/releases/0.4.0.md"
-                require(not self.git("ls-tree", self.sha, "--", archive), "release history already exists")
-                self.files[archive] = previous
-                previous = ("Desktop updates preserve dictation data. The Calliope portrait now uses "
-                            "an orange waveform on desktop and in the Android launcher and bubble.")
-            elif previous.startswith("# " + self.name + " ") or previous.startswith("# Pickforge Lalia "):
-                base = self.baseline()
-                require(base, "review release notes without baseline")
-                if self.git("diff", "--name-only", base, self.sha, "--", self.notes):
-                    prior = run("git", "show", base + ":" + self.notes, cwd=self.repo)
-                    require(previous.startswith(prior), "review edited release notes")
-                    previous = previous[len(prior):]
-                else:
-                    previous = ""
-            else:
-                raise ValueError("review existing release notes")
+        previous = self.authored_notes()
         lines = [f"# {self.name} {self.new}", "", previous.strip(), "", "## Included changes", ""]
         for change in changes:
             short, _, subject = change.partition(" ")

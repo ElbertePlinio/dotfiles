@@ -300,6 +300,22 @@ def save_json(path: Path, obj: dict) -> None:
         raise
 
 
+def cached_pr(owner: str, name: str, repo_id: int, item: dict, path: Path, cycle: str | None) -> dict:
+    """The PR from the cache, collected again when the index, the identity or the refresh cycle changed."""
+    number = item["number"]
+    saved = json.loads(path.read_text()) if path.exists() else {}
+    fresh = saved.get("index") == item and (not cycle or saved.get("cycle") == cycle)
+    if fresh and saved["pr"]["repo_id"] == repo_id and saved["pr"]["number"] == number:
+        return saved["pr"]
+    pr = gh_pr(owner, name, number, item)
+    if pr["number"] != number or pr["repo_id"] != repo_id:
+        die("PR identity changed during collection")
+    if sum(x["type"] == "thread" for x in pr["points"]) != item["reviewThreads"]["totalCount"]:
+        die(f"thread count changed for PR #{number}, retry collection")
+    save_json(path, {"index": item, "pr": pr, "cycle": cycle})
+    return pr
+
+
 def gh_history(owner: str, name: str, refresh: bool) -> dict:
     repo_id, index = gh_index(owner, name)
     cache = Path.home() / ".pickforge" / "review-lessons" / str(repo_id)
@@ -309,23 +325,8 @@ def gh_history(owner: str, name: str, refresh: bool) -> dict:
     if refresh and not cycle:
         cycle = os.urandom(16).hex()
         save_json(marker, {"cycle": cycle})
-    prs = []
-    for item in index:
-        if not any(item[k]["totalCount"] for k in ("reviews", "reviewThreads", "comments")):
-            continue
-        number = item["number"]
-        path = cache / f"pr-{number}.json"
-        saved = json.loads(path.read_text()) if path.exists() else {}
-        if ((cycle and saved.get("cycle") != cycle) or saved.get("index") != item or saved["pr"]["repo_id"] != repo_id
-                or saved["pr"]["number"] != number):
-            pr = gh_pr(owner, name, number, item)
-            if pr["number"] != number or pr["repo_id"] != repo_id:
-                die("PR identity changed during collection")
-            if sum(x["type"] == "thread" for x in pr["points"]) != item["reviewThreads"]["totalCount"]:
-                die(f"thread count changed for PR #{number}, retry collection")
-            saved = {"index": item, "pr": pr, "cycle": cycle}
-            save_json(path, saved)
-        prs.append(saved["pr"])
+    active = [item for item in index if any(item[k]["totalCount"] for k in ("reviews", "reviewThreads", "comments"))]
+    prs = [cached_pr(owner, name, repo_id, item, cache / f"pr-{item['number']}.json", cycle) for item in active]
     counts = {"prs": len(index), "with_activity": len(prs), "points": sum(len(p["points"]) for p in prs)}
     save_json(cache / "index.json", {"repo": f"{owner}/{name}", "index": index, "counts": counts})
     if cycle:
@@ -497,6 +498,9 @@ class Attribution:
             if self.former and candidate.startswith(f"{self.former}/"):
                 trusted = self.shares_git(self.former) if self.former.exists() else own_project
                 return trusted and self.file_here(candidate[len(str(self.former)) + 1:])
+        return self.own_worktree(path, own_project)
+
+    def own_worktree(self, path: str, own_project: bool) -> bool:
         m = re.search(rf"^(.*/\.?worktrees/(?:{self.names}))/(.+)$", path)
         if not m:
             return False
@@ -813,16 +817,32 @@ def classify_topics(store: Path, files: list[str]) -> tuple[list, list]:
     return read, judge
 
 
+def inside(root: Path, path: str) -> str:
+    try:
+        return Path(os.path.normpath(root / path)).relative_to(root).as_posix()
+    except ValueError:
+        die("--path must stay inside this repository")
+
+
+def rank_optional(judge: list, query: str) -> list:
+    """The optional topics that match the query best, or all of them when no term tells them apart."""
+    terms = set(re.findall(r"\w{2,}", query.casefold()))
+    hits = [(topic, when, terms.intersection(re.findall(r"\w{2,}", topic.read_text().casefold())))
+            for topic, when in judge]
+    # Terms shared by every optional topic cannot distinguish them.
+    common = set.intersection(*(words for _, _, words in hits)) if hits else set()
+    ranked = [(-len(words - common), topic, when) for topic, when, words in hits if words - common]
+    if not ranked:
+        return judge
+    if len(judge) > min(5, len(ranked)):
+        print(f"{len(judge) - min(5, len(ranked))} optional topics hidden, omit --query to see all")
+    return [(topic, when) for _, topic, when in sorted(ranked)[:5]]
+
+
 def cmd_route(args: argparse.Namespace) -> None:
     root = repo_root()
     store = require_store(root, args.store)
-    paths = set(changed_files(root, args.base, args.head))
-    for path in args.path:
-        try:
-            paths.add(Path(os.path.normpath(root / path)).relative_to(root).as_posix())
-        except ValueError:
-            die("--path must stay inside this repository")
-    files = sorted(paths)
+    files = sorted(set(changed_files(root, args.base, args.head)).union(inside(root, path) for path in args.path))
     read, judge = classify_topics(store, files)
     print(f"store: {store}")
     print(f"changed files: {len(files)}")
@@ -830,16 +850,7 @@ def cmd_route(args: argparse.Namespace) -> None:
     for topic, n in read:
         print(f"read: {topic}  ({n} changed files match)")
     if args.query:
-        terms = set(re.findall(r"\w{2,}", args.query.casefold()))
-        hits = [(topic, when, terms.intersection(re.findall(r"\w{2,}", topic.read_text().casefold())))
-                for topic, when in judge]
-        # Terms shared by every optional topic cannot distinguish them.
-        common = set.intersection(*(words for _, _, words in hits)) if hits else set()
-        ranked = [(-len(words - common), topic, when) for topic, when, words in hits if words - common]
-        if ranked:
-            if len(judge) > min(5, len(ranked)):
-                print(f"{len(judge) - min(5, len(ranked))} optional topics hidden, omit --query to see all")
-            judge = [(topic, when) for _, topic, when in sorted(ranked)[:5]]
+        judge = rank_optional(judge, args.query)
     for topic, when in judge:
         print(f"maybe: {topic}  read when: {when or 'no read_when set'}")
     if load_rules(store):
