@@ -13,8 +13,9 @@ def render(path):
 hashes = json.loads((ROOT / "scripts/check/hermes-policy-render-hashes.json").read_text())
 routing = (ROOT / ".chezmoitemplates/agents-routing.md").read_bytes()
 for path, expected in hashes.items():
-    assert render(path).count(routing) == 1, path
-    assert hashlib.sha256(render(path)).hexdigest() == expected, path + " changed semantics/bytes"
+    rendered = render(path)
+    assert rendered.count(routing) == 1, path
+    assert hashlib.sha256(rendered).hexdigest() == expected, path + " changed semantics/bytes"
 policy = render("dot_agents/hermes-system-prompt.md.tmpl").decode()
 assert policy.count(routing.decode()) == 1
 for part in ("prefix", "suffix"):

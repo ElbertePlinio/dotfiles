@@ -13,7 +13,7 @@ HARNESS=(
 )
 # Size ratchet: the shared policy shrank deliberately (2026-07); the budget stops
 # it regrowing. Raise only with an explicit decision, never to make a check pass.
-SHARED_MAX_BYTES=9200
+SHARED_MAX_BYTES=7800
 
 ADAPTER_BUDGETS=(
   'dot_claude/CLAUDE.md.tmpl|3800'
@@ -201,6 +201,10 @@ for routing_rule in \
   'Never switch accounts or buy overflow.' \
   'Run resolve-library-id' \
   'then query-docs' \
+  'Never edit or merge devloop-release PRs.' \
+  'Never merge failing checks, even flaky ones.' \
+  'Never use Agent Browser or personal browsers.' \
+  'Never expose, commit, or send secrets or private production data.' \
   'Exclude every author family from review.' \
   'Use xhigh only after a verified gap at high.' \
   'Use review-loop for routine changes and council for T2.' \
