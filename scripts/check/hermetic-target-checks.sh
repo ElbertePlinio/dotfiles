@@ -4,9 +4,6 @@ TARGETS=(
   "$DEST/.copilot/copilot-instructions.md" "$DEST/.gemini/GEMINI.md"
   "$DEST/.zshenv" "$DEST/.zshrc" "$DEST/.bashrc"
   "$DEST/.claude/CLAUDE.md"
-  "$DEST/.claude/agents/final-reviewer.md"
-  "$DEST/.claude/agents/final-reviewer-high.md"
-  "$DEST/.claude/agents/final-reviewer-xhigh.md"
   "$DEST/.claude/settings.json"
   "$DEST/.codex/AGENTS.md"
   "$DEST/.grok/AGENTS.md" "$DEST/.pi/agent/AGENTS.md" "$DEST/.omp/agent/AGENTS.md"
@@ -50,7 +47,7 @@ chezmoi "${TMP_SRC[@]}" --destination "$DEST" --dry-run status >/dev/null 2>"$TM
 
 mkdir -p "$DEST/.grok" "$DEST/.codex" \
   "$DEST/.local/bin" "$DEST/.config/agent-config-sync" \
-  "$DEST/.claude/rules" "$DEST/.claude/skills" "$DEST/.claude/agents" \
+  "$DEST/.claude/rules" "$DEST/.claude/skills" \
   "$DEST/.grok/skills" \
   "$DEST/.pi/agent/skills" "$DEST/.omp/agent/skills" \
   "$DEST/.pi/agent/extensions" "$DEST/.omp/agent/extensions" \

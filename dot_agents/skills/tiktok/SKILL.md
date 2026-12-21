@@ -10,7 +10,7 @@ Run TikTok sessions on the user's Android phone with `tt` in `~/Projects/Persona
 2. Run from the project directory, with a timeout above the session length:
    - For You: `uv run tt fyp -m 5`. To favor a topic: `uv run tt fyp "jogos" -m 5`.
    - Search or hashtag: `uv run tt search "#receitas" -m 5`.
-   - Add `--dry-run` to do everything except likes and saves.
+   - Likes and saves follow the request. Add `--dry-run`, which skips them, unless the user asked for likes or saves this time. That instruction is their permission, so do not ask again.
    - To inspect exposure, run `uv run tt exposure`.
 3. The command prints a JSON summary when it ends. Per-video details are in `runs/<stamp>-<mode>/log.jsonl`, with one small WebP frame per video beside it.
 4. Report videos watched, likes, comment likes, saves, copied links, model cost, and `stopped_by`. Mention notable videos from the log notes.

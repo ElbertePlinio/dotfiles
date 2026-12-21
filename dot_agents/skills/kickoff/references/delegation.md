@@ -11,3 +11,5 @@ Quota. Use only providers the project permits, and respect account boundaries an
 Handoff. Give each worker the goal, scope, files and checks. Authors test their own work. The lead integrates and verifies each result. Filter logs, keep context small and compact handoffs past 120K. Compare accepted outcomes, retries and time, excluding diagnostics.
 
 Review. Send reviewers the original spec verbatim. Exclude every author family. Coordination alone is not authorship.
+
+No fixed roles. Launch a general agent with the model, effort, access and brief the job needs. Do not create predefined agents such as a backend reviewer or an xhigh reviewer.

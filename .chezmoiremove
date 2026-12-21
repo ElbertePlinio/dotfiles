@@ -132,3 +132,12 @@ Projects/Personal/.agent-safety
 .grok/skills/complexity-gate
 .pi/agent/skills/complexity-gate
 .omp/agent/skills/complexity-gate
+
+# Predefined role agents. Launch a general agent with the model and effort instead.
+.claude/agents/final-reviewer.md
+.claude/agents/final-reviewer-high.md
+.claude/agents/final-reviewer-xhigh.md
+.codex/agents/architecture-reviewer.toml
+.codex/agents/frontend-correctness-reviewer.toml
+.omp/agent/agents/reviewer.md
+.omp/agent/agents/task.md
