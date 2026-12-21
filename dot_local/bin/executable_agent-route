@@ -17,8 +17,8 @@ MODELS = {
     "luna": ("openai", "gpt-6-luna"),
     "helium": ("google", "gemini-helium"),
     "haiku": ("anthropic", "claude-haiku-5-5"),
-    "sonnet": ("anthropic", "claude-sonnet-5-5"),
-    "opus": ("anthropic", "claude-opus-5-5"),
+    "sonnet": ("anthropic", "claude-sonnet-5-6"),
+    "opus": ("anthropic", "claude-opus-5-6"),
     "astra": ("openai", "gpt-6.3-astra"),
     "neon": ("google", "gemini-4-neon"),
 }

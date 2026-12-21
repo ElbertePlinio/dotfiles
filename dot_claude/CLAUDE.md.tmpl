@@ -2,4 +2,6 @@
 
 {{ template "agents-shared.md" . }}
 
-Reuse loaded CLAUDE.md imports. Continue independent work while waiting or after progress updates. Use native agents for Anthropic tasks. In T3 use delegate_task for other providers. Use final-reviewer or final-reviewer-high for eligible Claude reviews. Honor the repo’s ticket and review flow.
+Run the tests for what you changed once, and the full suite once at the end. Do not benchmark, compare old and new, or rerun passing checks unless I ask or their inputs changed. For a bug that is hard to reproduce or a risky change such as a migration, check as much as you need.
+
+Reuse loaded CLAUDE.md imports. Keep doing independent work while you wait. Use native agents for Anthropic tasks and T3 delegate_task for other providers. Use final-reviewer or final-reviewer-high for eligible Claude reviews. Honor the repo's ticket and review flow.
