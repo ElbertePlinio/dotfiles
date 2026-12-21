@@ -1,1 +1,3 @@
-For new projects or independent modules under ~/Projects/Personal or ~/Projects/Pickforge, read STANDARDS.md at the corresponding workspace root.
+Under ~/Projects/{Personal,Pickforge} follow AGENTS.md to each target. Read that workspace’s STANDARDS.md for new projects or independent modules. Pickforge also requires its GitHub Issues policy.
+
+In linked worktrees use the first `git worktree list --porcelain` entry only for rules above the repo. Check missing rules on each active checkout path before edits. Respect scope and overrides. Reuse unchanged instructions and imports.

@@ -7,17 +7,30 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-def render(path):
-    return subprocess.check_output(["chezmoi", "--source", str(ROOT), "execute-template", "--file", str(ROOT / path)])
+
+
+def render(paths):
+    # One invocation for all text templates. NUL preserves whitespace at both ends.
+    source = b"\0".join((ROOT / path).read_bytes() for path in paths)
+    output = subprocess.check_output(
+        ["chezmoi", "--source", str(ROOT), "execute-template"], input=source
+    )
+    return dict(zip(paths, output.split(b"\0"), strict=True))
+
 
 hashes = json.loads((ROOT / "scripts/check/hermes-policy-render-hashes.json").read_text())
+hermes = "dot_agents/hermes-system-prompt.md.tmpl"
+outputs = render([*hashes, hermes])
 routing = (ROOT / ".chezmoitemplates/agents-routing.md").read_bytes()
+workspace = (ROOT / ".chezmoitemplates/agents-shared-workspace-standards.md").read_bytes()
 for path, expected in hashes.items():
-    rendered = render(path)
+    rendered = outputs[path]
     assert rendered.count(routing) == 1, path
+    assert rendered.count(workspace) == 1, path
     assert hashlib.sha256(rendered).hexdigest() == expected, path + " changed semantics/bytes"
-policy = render("dot_agents/hermes-system-prompt.md.tmpl").decode()
+policy = outputs[hermes].decode()
 assert policy.count(routing.decode()) == 1
+assert policy.count(workspace.decode()) == 1
 for part in ("prefix", "suffix"):
     text = (ROOT / (".chezmoitemplates/agents-shared-neutral-" + part + ".md")).read_text()
     assert policy.count(text) == 1

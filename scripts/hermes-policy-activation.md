@@ -1,8 +1,8 @@
 # Hermes neutral policy: source-only handoff
 
-Shared policy is owned by agent-config-sync. `agents-shared.md` composes neutral prefix, managed Lanes policy, and neutral suffix in their original order. Recorded SHA-256 fixtures enforce the deliberately approved render of the five existing harnesses. Update those fixtures only when the shared policy intentionally changes.
+agent-config-sync manages the shared policy. `agents-shared.md` combines the neutral prefix, workspace rules, launch policy and neutral suffix. The SHA-256 fixtures check five clients. Update them only after an intentional change to the rendered instructions.
 
-`dot_agents/hermes-system-prompt.md.tmpl` composes only the neutral sections and a native Hermes adapter. Its target is `~/.agents/hermes-system-prompt.md`, not an automatically loaded context file. No Hermes configuration root, SOUL, profile, plugin, or credential file is managed by this change.
+`dot_agents/hermes-system-prompt.md.tmpl` adds Hermes instructions to that shared policy. Hermes does not automatically load the resulting `~/.agents/hermes-system-prompt.md`. No Hermes configuration root, SOUL, profile, plugin, or credential file is managed by this change.
 
 The supported input is profile-local `config.yaml` -> `agent.system_prompt`. `hermes_cli/personality.py:resolve_ephemeral_system_prompt` resolves it; CLI and gateway consume that resolver. This is an ephemeral request overlay, not part of cached prompt assembly (`agent/system_prompt.py`). A selected personality, HERMES_EPHEMERAL_SYSTEM_PROMPT, or gateway channel override can replace it. Do not claim mandatory always-on policy enforcement.
 

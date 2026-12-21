@@ -1,5 +1,7 @@
-{{ template "agents-shared-neutral-prefix.md" . }}
+{{ includeTemplate "agents-shared-neutral-prefix.md" . }}
 
-{{ template "agents-routing.md" . }}
+{{ includeTemplate "agents-shared-workspace-standards.md" . }}
 
-{{ template "agents-shared-neutral-suffix.md" . }}
+{{ includeTemplate "agents-routing.md" . }}
+
+{{ includeTemplate "agents-shared-neutral-suffix.md" . }}
