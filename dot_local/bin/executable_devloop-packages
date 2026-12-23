@@ -1,0 +1,323 @@
+#!/usr/bin/env python3
+"""Keep one PR per app that updates its shared Pickforge packages. Never merge."""
+import argparse
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+import unicodedata
+from contextlib import contextmanager
+from pathlib import Path
+
+HOME = Path.home()
+STATE = HOME / ".local/state/devloop/packages"
+WORKTREES = HOME / "Projects/.worktrees"
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(HOME / ".config/devloop/release"))
+from prepare import APPS as PRODUCTS, require
+
+PLATFORM = HOME / "Projects/Pickforge/pickforge-platform"
+PLATFORM_SLUG = "pickforge/pickforge-platform"
+PLATFORM_URL = "https://github.com/" + PLATFORM_SLUG
+TITLE = "chore(deps): update Pickforge packages"
+MANIFESTS = {
+    "pickforge-cli-ui": "packages/cli_ui/Cargo.toml",
+    "pickforge-ui-tokens": "packages/ui_tokens/Cargo.toml",
+    "pickforge_brand": "packages/flutter_brand/pubspec.yaml",
+}
+# Checkout, repository and the file that pins each package.
+APPS = {
+    "brontes": ("Pickforge/pickforge", "pickforge/brontes", {
+        "pickforge-cli-ui": "crates/pickforge-cli/Cargo.toml",
+        "pickforge-ui-tokens": "crates/pickforge-viewer/Cargo.toml"}),
+    "lalia": ("Pickforge/pickscribe", "pickforge/lalia", {
+        "pickforge-cli-ui": "Cargo.toml",
+        "pickforge-ui-tokens": "Cargo.toml",
+        "pickforge_brand": "mobile/pubspec.yaml"}),
+    "talanton": ("Pickforge/pickcheck", "pickforge/talanton", {"pickforge-cli-ui": "Cargo.toml"}),
+    "pickdeck": ("Personal/pickdeck", "ElbertePlinio/pickdeck", {"pickforge_brand": "app/pubspec.yaml"}),
+}
+
+
+def run(*args, cwd=None, data=None, timeout=900):
+    stdin = {"stdin": subprocess.DEVNULL} if data is None else {"input": data}
+    result = subprocess.run(args, cwd=cwd, text=True, capture_output=True, timeout=timeout, **stdin)
+    # Command output can hold remote text or credentials, so report only the command.
+    require(result.returncode == 0, f"{args[0]} {args[1]} failed ({result.returncode})")
+    return result.stdout
+
+
+def git(repo, *args):
+    return run("git", *args, cwd=repo).strip()
+
+
+def github(slug, path, method="GET", data=None):
+    body = [] if data is None else ["--input", "-"]
+    return json.loads(run("gh", "api", f"repos/{slug}/{path}", "--method", method, *body,
+                          data=None if data is None else json.dumps(data)))
+
+
+def tip(repo, branch):
+    return git(repo, "ls-remote", "origin", "refs/heads/" + branch).partition("\t")[0]
+
+
+def fetch(repo, *shas):
+    # Objects only. No branch, remote-tracking ref or FETCH_HEAD changes in the checkout.
+    git(repo, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-auto-maintenance",
+        "--refmap=", "origin", *shas)
+
+
+def check_origin(repo, slug):
+    urls = git(repo, "config", "--get-regexp", r"^remote\.origin\.(push)?url$").splitlines()
+    require(len(urls) == 1 and urls[0].split()[1].removesuffix(".git") in
+            (f"git@github.com:{slug}", f"https://github.com/{slug}"), "unexpected origin")
+
+
+def semver(text):
+    match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+.*)?", text)
+    require(match, "unsupported package version")
+    pre = [(0, int(p), "") if p.isdigit() else (1, 0, p) for p in (match[4] or "").split(".")]
+    return *map(int, match.group(1, 2, 3)), match[4] is None, pre
+
+
+def version(sha, package):
+    text = git(PLATFORM, "show", f"{sha}:{MANIFESTS[package]}")
+    match = re.search(r'^version(?: = "|: )([^"\s]+)', text, re.M)
+    require(match, "missing package version")
+    return match[1]
+
+
+def pin(text, package, new=None):
+    """Return the pinned commit, or the text with a new one."""
+    pattern = (rf'^({package} = \{{[^}}\n]*\brev = ")([0-9a-f]{{40}})(?=")' if "-" in package else
+               rf'^(  {package}:\n    git:\n(?:      .*\n)*?      ref: "?)([0-9a-f]{{40}})')
+    found = re.findall(pattern, text, re.M)
+    require(len(found) == 1, f"{package} pin not found")
+    return re.sub(pattern, lambda m: m[1] + new, text, flags=re.M) if new else found[0][1]
+
+
+def find_updates(repo, base, files, declined):
+    pins = {p: pin(git(repo, "show", f"{base}:{file}"), p) for p, file in files.items()}
+    main = tip(PLATFORM, "main")
+    fetch(PLATFORM, main, *set(pins.values()))
+    updates = {}
+    for package, old in pins.items():
+        before, after = version(old, package), version(main, package)
+        if semver(before) < semver(after) and (
+                package not in declined or semver(declined[package]) < semver(after)):
+            updates[package] = {"old": old, "before": before, "after": after}
+    for kind in ("Cargo.toml", "pubspec.yaml"):
+        # Rust crates that move together share one commit.
+        group = [p for p in updates if MANIFESTS[p].endswith(kind)]
+        folders = [str(Path(MANIFESTS[p]).parent) for p in group]
+        for package in group:
+            updates[package]["new"] = git(PLATFORM, "log", "-1", "--first-parent", "--format=%H", main, "--", *folders)
+    return updates
+
+
+@contextmanager
+def checkout(repo, sha):
+    """Temporary detached checkout, never the developer's. An interrupted one is replaced."""
+    path = WORKTREES / repo.name / "devloop-packages"
+    common = ("rev-parse", "--path-format=absolute", "--git-common-dir")
+    remove = ("worktree", "remove", "--force", "--force", str(path))
+    if path.exists():
+        require((path / ".git").is_file() and git(path, *common) == git(repo, *common)
+                and not git(path, "branch", "--show-current"), f"unexpected content in {path}")
+        git(repo, *remove)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    git(repo, "worktree", "add", "--quiet", "--force", "--detach", str(path), sha)
+    try:
+        # The global hook dispatcher looks in the per-worktree git directory.
+        hook = Path(git(repo, *common)) / "hooks/pre-push"
+        if os.access(hook, os.X_OK):
+            link = Path(git(path, "rev-parse", "--absolute-git-dir")) / "hooks/pre-push"
+            link.parent.mkdir(exist_ok=True)
+            link.symlink_to(hook)
+        yield path
+    finally:
+        git(repo, *remove)
+
+
+def update_lock(path, lock, packages, updates, *command):
+    file = path / lock
+    before = file.read_text()
+    run(*command, cwd=file.parent)
+    after = file.read_text()
+    for package in packages:
+        entry = (rf'^\[\[package\]\]\nname = "{package}"\n(?:.+\n)*' if "-" in package else
+                 rf"^  {package}:\n(?:    .*\n)+")
+        found = re.findall(entry, after, re.M)
+        require(len(found) == 1 and updates[package]["new"] in found[0]
+                and f'"{updates[package]["after"]}"' in found[0], f"{lock} did not take the new {package}")
+        before, after = (re.sub(entry, "", text, flags=re.M) for text in (before, after))
+    require(before == after, f"{lock} changed other entries, update this app by hand")
+
+
+def build(path, files, updates, base, prior):
+    """Commit the new pins and lockfiles on top of the default branch."""
+    changed = set()
+    for package, update in updates.items():
+        file = path / files[package]
+        file.write_text(pin(file.read_text(), package, update["new"]))
+        changed.add(files[package])
+    rust = [p for p in updates if "-" in p]
+    if rust:
+        update_lock(path, "Cargo.lock", rust, updates, "cargo", "update", "--workspace")
+        changed.add("Cargo.lock")
+    if "pickforge_brand" in updates:
+        lock = str(Path(files["pickforge_brand"]).with_suffix(".lock"))
+        update_lock(path, lock, ["pickforge_brand"], updates, "fvm", "flutter", "pub", "get")
+        changed.add(lock)
+    git(path, "add", "--", *sorted(changed))
+    parents = [arg for sha in (prior, base) if sha for arg in ("-p", sha)]
+    head = git(path, "commit-tree", git(path, "write-tree"), *parents, "-m", TITLE)
+    git(path, "switch", "--quiet", "--force", "--detach", head)
+    return head
+
+
+def private(subject):
+    def plain(text):
+        return unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode().lower()
+    names = {plain(name) for key, (title, slug, _) in PRODUCTS.items() if not slug.startswith("pickforge/")
+             for name in (key, title, slug.split("/")[1])}
+    return any(re.search(rf"\b{re.escape(name)}\b", plain(subject)) for name in names)
+
+
+def describe(slug, updates):
+    lines = ["Managed by devloop-packages.", "", "| Package | Old | New | Changes |", "| --- | --- | --- | --- |"]
+    commits = {}
+    for package, u in updates.items():
+        lines.append(f"| {package} | {u['before']} | {u['after']} | [Compare]({PLATFORM_URL}/compare/{u['old']}...{u['new']}) |")
+        log = git(PLATFORM, "log", "--first-parent", "--format=%H %s", f"{u['old']}..{u['new']}",
+                  "--", str(Path(MANIFESTS[package]).parent))
+        commits.update(line.split(" ", 1) for line in log.splitlines())
+    lines += ["", "Platform commits:", ""]
+    for sha, subject in commits.items():
+        # Code spans stop mentions, issue links and closing keywords. Public PRs never name private apps.
+        hidden = slug.startswith("pickforge/") and private(subject)
+        lines.append(f"- [{sha[:8]}]({PLATFORM_URL}/commit/{sha})" + ("" if hidden else f" `{subject.replace('`', '')}`"))
+    if "pickforge-cli-ui" in updates:
+        lines += ["", "`scripts/install.*` hold snippets generated by pickforge-cli-ui. They may need regenerating."]
+    return "\n".join(lines) + "\n"
+
+
+def save(file, record):
+    temp = file.with_suffix(".tmp")
+    temp.write_text(json.dumps(record, indent=2) + "\n")
+    temp.replace(file)
+
+
+def settle(repo, slug, record):
+    """Match the saved record with GitHub. Return it with its PR, or a fresh record."""
+    if not record.get("branch"):
+        return record, None
+    head = tip(repo, record["branch"])
+    if record["number"]:
+        pr = github(slug, f"pulls/{record['number']}")
+    else:
+        found = github(slug, f"pulls?state=all&head={slug.split('/')[0]}:{record['branch']}")
+        pr = found[0] if found else None
+    if record["pending"] and head == record["prior"] and (record["number"] or not pr):
+        # The push never happened. Forget that attempt and compare again.
+        return settle(repo, slug, record["before"])
+    if pr and pr["state"] == "closed":
+        declined = record["declined"] if pr["merged_at"] else record["declined"] | record["versions"]
+        return {"declined": declined}, None
+    require(head == record["head"], "someone else changed the update branch")
+    return record, pr
+
+
+def publish(slug, file, record):
+    """Create or refresh the PR for a pushed branch."""
+    data = {"title": TITLE, "body": record["body"]}
+    if record["number"]:
+        github(slug, f"pulls/{record['number']}", "PATCH", data)
+    else:
+        record["number"] = github(slug, "pulls", "POST", data | {"head": record["branch"], "base": "main"})["number"]
+    record.update(pending=False, before=None)
+    save(file, record)
+
+
+def conflicts(repo, base, head):
+    fetch(repo, head)
+    result = subprocess.run(["git", "merge-tree", "--write-tree", base, head], cwd=repo, capture_output=True, timeout=120)
+    require(result.returncode in (0, 1), "git merge-tree failed")
+    return result.returncode == 1
+
+
+def sync(app, preview):
+    folder, slug, files = APPS[app]
+    repo, file = HOME / "Projects" / folder, STATE / (app + ".json")
+    check_origin(repo, slug)
+    check_origin(PLATFORM, PLATFORM_SLUG)
+    record, pr = json.loads(file.read_text()) if file.exists() else {"declined": {}}, None
+    if preview:
+        record = {"declined": record["declined"]}
+    else:
+        record, pr = settle(repo, slug, record)
+        if record.get("pending"):
+            record["number"] = pr and pr["number"]
+            publish(slug, file, record)
+        save(file, record)
+    # Read the default branch after the PR, so a merge seen above is already in it.
+    base = tip(repo, "main")
+    fetch(repo, base)
+    updates = find_updates(repo, base, files, record["declined"])
+    url = f"https://github.com/{slug}/pull/{record.get('number')}"
+    if not updates:
+        return f"{url} is no longer needed" if record.get("number") else "no update"
+    versions = {package: u["after"] for package, u in updates.items()}
+    if record.get("number") and versions.items() <= record["versions"].items() and not conflicts(repo, base, record["head"]):
+        return url
+    prior = record.get("head", "")
+    with checkout(repo, base) as path:
+        head = build(path, files, updates, base, prior)
+        body = describe(slug, updates)
+        if preview:
+            return f"would open a PR\n\n{TITLE}\n\n{body}\n{git(path, 'diff', base, head)}\n"
+        # Saved before the push, so an interrupted run can tell its own work apart.
+        record = {"branch": record.get("branch") or "chore/pickforge-packages-" + head[:8], "head": head,
+                  "prior": prior, "number": record.get("number"), "versions": versions, "body": body,
+                  "declined": record["declined"], "pending": True, "before": record}
+        save(file, record)
+        # Git does not match this URL to origin, so no remote-tracking branch appears in the checkout.
+        run("git", "push", "--quiet", "--no-follow-tags", f"ssh://git@github.com/{slug}.git",
+            "HEAD:refs/heads/" + record["branch"], cwd=path, timeout=2400)
+    publish(slug, file, record)
+    return f"https://github.com/{slug}/pull/{record['number']}"
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=["sync", "status", "preview"])
+    parser.add_argument("app", nargs="?", choices=APPS)
+    args = parser.parse_args()
+    apps = [args.app] if args.app else APPS
+    STATE.mkdir(parents=True, exist_ok=True)
+    if args.action == "status":
+        for app in apps:
+            file = STATE / (app + ".status")
+            print(app, file.read_text().strip() if file.exists() else "not run")
+        return 0
+    failed = False
+    with (STATE / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        for app in apps:
+            try:
+                result = sync(app, args.action == "preview")
+            except subprocess.TimeoutExpired as exc:
+                result, failed = f"blocked: {exc.cmd[0]} {exc.cmd[1]} timed out", True
+            except (ValueError, KeyError, TypeError, OSError) as exc:
+                result, failed = f"blocked: {exc}", True
+            if args.action == "sync":
+                (STATE / (app + ".status")).write_text(result + "\n")
+            print(app, result, flush=True)
+    return int(failed)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

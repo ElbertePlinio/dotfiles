@@ -1,0 +1,10 @@
+[Unit]
+Description=Check shared Pickforge packages for new versions
+
+[Timer]
+OnBootSec=10min
+OnUnitInactiveSec=6h
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

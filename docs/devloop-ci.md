@@ -92,3 +92,22 @@ outside the original path filters. The first failure stops that workflow.
 A successful starter result requires all five checks. Keep the main CI and
 publish workflows active. Use the repository rollback to restore all its
 managed checks together.
+
+## Shared package updates
+
+`devloop-packages` keeps one update PR open per app when `ui_tokens`, `cli_ui`
+or `flutter_brand` gets a new version on the platform default branch. It covers
+Brontes, Lalia, Talanton and PickDeck. A user timer runs it every six hours,
+except in game mode.
+
+```sh
+devloop-packages preview [APP]
+devloop-packages sync [APP]
+devloop-packages status
+```
+
+Preview prints the PR text and diff without pushing. Merge the PR yourself. Close
+it without merging to decline those versions. A push by anyone else to its branch
+stops that app. Records live in `~/.local/state/devloop/packages/`. The tool builds
+in `~/Projects/.worktrees/<repo>/devloop-packages` and removes that checkout after
+each run, so never work there.
