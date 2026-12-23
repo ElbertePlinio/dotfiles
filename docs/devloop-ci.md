@@ -108,6 +108,5 @@ devloop-packages status
 
 Preview prints the PR text and diff without pushing. Merge the PR yourself. Close
 it without merging to decline those versions. A push by anyone else to its branch
-stops that app. Records live in `~/.local/state/devloop/packages/`. The tool builds
-in `~/Projects/.worktrees/<repo>/devloop-packages` and removes that checkout after
-each run, so never work there.
+stops that app. Records and temporary checkouts live in
+`~/.local/state/devloop/packages/`.

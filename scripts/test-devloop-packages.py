@@ -189,7 +189,7 @@ class Packages(unittest.TestCase):
         self.git(dev, "add", "-A")
         (dev / "Cargo.toml").write_text("unsaved")
         before = self.snapshot()
-        self.release("0.2.0", "pickforge-cli-ui", message="feat: closes #7 for Panteão")
+        self.release("0.2.0", "pickforge-cli-ui", message="feat: closes #7 for pickdeck_theme")
         both = self.release("0.2.0", "pickforge-ui-tokens", message="feat: tokens, closes #8")
         self.assertIn("+pickforge-ui-tokens", self.tool("preview", "lalia"))
         self.assertEqual(self.prs, [])
@@ -198,7 +198,7 @@ class Packages(unittest.TestCase):
         self.assertIn("lalia/pull/1", self.sync())
         self.assertEqual((len(self.prs), self.head()), (1, head))
         self.assertEqual(before.items() ^ self.snapshot().items(), set())
-        self.assertFalse((self.home / "Projects/.worktrees/pickscribe/devloop-packages").exists())
+        self.assertFalse((self.home / ".local/state/devloop/packages/checkouts/pickscribe").exists())
         self.assertEqual(self.remote("diff", "--name-only", "main", head).split(), ["Cargo.lock", "Cargo.toml"])
         self.assertEqual(self.remote("show", head + ":Cargo.toml").count(both), 2)
         body = self.prs[0]["body"]
@@ -206,7 +206,7 @@ class Packages(unittest.TestCase):
         self.assertIn("| pickforge-ui-tokens | 0.1.0 | 0.2.0 |", body)
         self.assertIn("`feat: tokens, closes #8`", body)
         self.assertIn("scripts/install.*", body)
-        self.assertNotIn("Pante", body)
+        self.assertNotIn("pickdeck", body)
 
     def test_newer_version_or_conflict_refreshes_the_same_pr(self):
         self.release("0.9.0", "pickforge_brand")
@@ -250,6 +250,30 @@ class Packages(unittest.TestCase):
         self.assertNotIn("pickforge-cli-ui", self.prs[1]["body"])
         self.assertNotEqual(self.prs[0]["head"], self.prs[1]["head"])
 
+    def test_reopened_pr_takes_the_next_version(self):
+        self.release("0.2.0", "pickforge_brand")
+        self.sync()
+        self.close(1)
+        self.sync()
+        prs = self.prs
+        prs[0]["state"] = "open"
+        (self.home / "gh.json").write_text(json.dumps(prs))
+        self.release("0.3.0", "pickforge_brand")
+        self.assertIn("lalia/pull/1", self.sync())
+        self.assertEqual(len(self.prs), 1)
+        self.assertIn("| 0.3.0 |", self.prs[0]["body"])
+
+    def test_package_adopted_elsewhere_leaves_the_pr(self):
+        self.release("0.2.0", "pickforge_brand")
+        new = self.release("0.2.0", "pickforge-cli-ui")
+        self.sync()
+        old = self.home / "author/lalia/Cargo.toml"
+        lines = [line.rsplit('rev = "', 1)[0] + f'rev = "{new}" }}' if "cli-ui" in line else line for line in old.read_text().splitlines()]
+        self.pin("lalia", {"Cargo.toml": "\n".join(lines) + "\n"})
+        self.assertIn("lalia/pull/1", self.sync())
+        self.assertNotIn("pickforge-cli-ui", self.prs[0]["body"])
+        self.assertEqual(self.remote("diff", "--name-only", "main", self.head()).split(), ["mobile/pubspec.lock", "mobile/pubspec.yaml"])
+
     def test_merge_starts_fresh(self):
         self.release("0.2.0", "pickforge_brand")
         self.sync()
@@ -291,6 +315,10 @@ class Packages(unittest.TestCase):
         self.assertIn("lalia blocked: mobile/pubspec.lock changed other entries", out)
         self.assertIn("talanton https://github.com/pickforge/talanton/pull/1", out)
         self.assertEqual([p["slug"] for p in self.prs], ["pickforge/talanton"])
+        status = self.home / ".local/state/devloop/packages/lalia.status"
+        status.unlink()
+        status.mkdir()
+        self.assertIn("talanton https://github.com/pickforge/talanton/pull/1", self.tool("sync", code=1))
         self.assertEqual(self.remote("branch", "--format=%(refname:short)"), "main")
 
 
