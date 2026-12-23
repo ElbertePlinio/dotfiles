@@ -1,0 +1,15 @@
+[Unit]
+Description=Update shared Pickforge packages in each app
+After=devloop-fetch.service
+ConditionPathExists=!%t/modo-jogo
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:%h/.cargo/bin:%h/.bun/bin:%h/.pub-cache/bin:%h/ProgramsDev/flutter/bin:/usr/local/bin:/usr/bin
+Environment=GH_PROMPT_DISABLED=1 GIT_TERMINAL_PROMPT=0
+ExecStart=%h/.local/bin/devloop-packages sync
+TimeoutStartSec=100min
+Nice=15
+CPUQuota=200%
+MemoryHigh=4G
+MemoryMax=7G
