@@ -262,6 +262,16 @@ class Packages(unittest.TestCase):
         self.assertIn("lalia/pull/1", self.sync())
         self.assertEqual(len(self.prs), 1)
         self.assertIn("| 0.3.0 |", self.prs[0]["body"])
+        self.release("0.4.0", "pickforge_brand")
+        (self.home / "gh-fail").write_text("before")
+        self.assertIn("gh api failed", self.sync(code=1))
+        self.close(1)
+        self.sync()
+        prs = self.prs
+        prs[0]["state"] = "open"
+        (self.home / "gh.json").write_text(json.dumps(prs))
+        self.assertIn("lalia/pull/1", self.sync())
+        self.assertIn("| 0.4.0 |", self.prs[0]["body"])
 
     def test_package_adopted_elsewhere_leaves_the_pr(self):
         self.release("0.2.0", "pickforge_brand")

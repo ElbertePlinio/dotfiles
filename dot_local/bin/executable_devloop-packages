@@ -228,8 +228,7 @@ def settle(repo, slug, record):
     if pr and pr["state"] == "closed":
         if pr["merged_at"]:
             return {"declined": record["declined"]}, None
-        closed = record | {"number": pr["number"], "pending": False, "before": None}
-        return {"declined": record["declined"] | record["versions"], "closed": closed}, None
+        return {"declined": record["declined"] | record["versions"], "closed": record | {"number": pr["number"]}}, None
     require(head == record["head"], "someone else changed the update branch")
     return record, pr
 
