@@ -13,7 +13,7 @@ HARNESS=(
 )
 # Size ratchet: the shared policy shrank deliberately (2026-07); the budget stops
 # it regrowing. Raise only with an explicit decision, never to make a check pass.
-SHARED_MAX_BYTES=5800
+SHARED_MAX_BYTES=6400
 
 ADAPTER_BUDGETS=(
   'dot_claude/CLAUDE.md.tmpl|3800'
@@ -201,6 +201,8 @@ else
 fi
 
 for routing_rule in \
+  'Write everything for GitHub in English, in every public or private repository' \
+  'In private chat, answer me in Brazilian Portuguese.' \
   'A lead, worker, effort or reviewer I explicitly request takes precedence' \
   '~/.agents/skills/kickoff/references/delegation.md' \
   'Do not delegate automatically for discussion, investigation or PR review.' \

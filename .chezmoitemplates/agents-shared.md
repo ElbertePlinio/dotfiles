@@ -1,3 +1,5 @@
+{{ includeTemplate "agents-common.md" . | trim }}
+
 {{ includeTemplate "agents-shared-neutral-prefix.md" . }}
 
 {{ includeTemplate "agents-shared-workspace-standards.md" . }}

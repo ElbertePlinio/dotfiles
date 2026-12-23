@@ -57,6 +57,7 @@ Keep automatic delegation and complexity hooks retired. Preserve capture and wor
 Use the same Context7 lookup procedure across adapters. Keep native reviewer definitions where the client supports them.
 Portable skills supply the common roles and commands. Do not mirror every native subagent or add parallel slash commands.
 
-Hermes has no managed MCP profile. Keep its optional prompt and portable skill links.
+Hermes has no managed MCP profile. The pickdeck plugin loads the shared rules and the linked skills in each profile. See [Shared rules in Hermes](../scripts/hermes-policy-activation.md).
+Cursor loads `~/.cursor/rules/shared.mdc`. Grok and OMP read that file too, so it holds the common rules and points to the full policy.
 The retired SOUL template and private skills tree are absent. Legacy bridge exclusions protect local runtime state.
 Do not delete live Hermes content or remove the guarded retirement list.
