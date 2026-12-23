@@ -19,7 +19,10 @@ SCOPES = {
     "routing": [".local/bin/agent-route"],
     "motion": [".local/bin/motion-frames", ".agents/motion-recordings.md"],
     "instructions": [".codex/AGENTS.md", ".claude/CLAUDE.md", ".grok/AGENTS.md", ".config/opencode/AGENTS.md",
-                     ".agents/hermes-system-prompt.md", ".agents/skills/kickoff/references/delegation.md"],
+                     ".agents/hermes-system-prompt.md", ".agents/skills/kickoff/references/delegation.md",
+                     ".agents/shared/INDEX.md", ".agents/shared/coding-rules.md", ".agents/shared/browser-use.md",
+                     ".agents/shared/desktop-capture.md", ".agents/shared/motion-recordings.md",
+                     ".cursor/rules/shared.mdc"],
     "cli": [".local/bin/agent-config-sync"],
 }
 CLIENTS = {".codex/": "codex", ".claude/": "claude", ".grok/": "grok", ".config/opencode/": "opencode"}

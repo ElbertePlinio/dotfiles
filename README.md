@@ -64,7 +64,9 @@ chezmoi cd                           # open the source repository
 - **Defaults / environment** (Linux only): `mimeapps.list`, `user-dirs.dirs`, `user-dirs.locale`, `environment.d/`, `systemd/user/`, `omarchy/plugins/`
 - **Fonts / input**: `~/.config/fontconfig/`; `.XCompose` (Linux only)
 - **AI tooling**:
-  - Shared policy: `.chezmoitemplates/agents-shared*.md`
+  - Rules for every agent, bots included: `.chezmoitemplates/agents-common.md`
+  - Shared coding policy: `.chezmoitemplates/agents-shared*.md`
+  - Index of guides and skills to load on demand: `~/.agents/shared/INDEX.md`, generated
   - Global Claude adapter: `~/.claude/CLAUDE.md` (unrestricted `claude` shell wrapper)
   - Global Codex adapter: `~/.codex/AGENTS.md` (unrestricted `codex` shell wrapper)
   - Antigravity uses the shared policy. Legacy adapters stay available for explicit use.
