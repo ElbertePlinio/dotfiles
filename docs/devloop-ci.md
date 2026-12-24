@@ -105,8 +105,9 @@ are needed for full coverage.
 Track the two workflows in shadow mode. The result of each owner PR covers its
 merge with the current base, so it can stand in for a GitHub run that billing
 refused. The release process still reads GitHub Actions, so `disable` refuses
-this repository. Review the recipe when a workflow or `app/.fvmrc` changes. A
-result recorded while Boat was over its daily pace needs `devloop-ci retry`.
+this repository. Review the recipe when a workflow or `app/.fvmrc` changes. If
+Boat is off and over its daily pace, the next poll tries again. A run cut off
+halfway needs `devloop-ci retry`.
 
 ## Shared package updates
 

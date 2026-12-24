@@ -469,6 +469,10 @@ boat_lock = threading.Lock()
 boat_ready = None
 
 
+class Unavailable(ValueError):
+    """The worker is off. Not a result for the revision."""
+
+
 boat_lease = None
 
 
@@ -503,6 +507,14 @@ def lease_boat():
     except (OSError, ValueError, KeyError, TypeError, sp.SubprocessError):
         lease = None
     if not lease:
+        # A VM that Boat reports as stopped can answer SSH for minutes and then vanish.
+        try:
+            route = sp.run(["t3-workers", "route"], capture_output=True, text=True, timeout=60).stdout
+            state = next((w["boat"]["state"] for w in json.loads(route)["workers"] if w["name"] == "boat"), None)
+        except (OSError, ValueError, KeyError, TypeError, sp.SubprocessError):
+            state = None
+        if state in ("stopped", "stopping"):
+            raise Unavailable("Boat is off and could not start, will try again")
         print("No Boat lease. The worker guard can pause this run.", file=sys.stderr)
         return
     boat_lease = lease
@@ -515,7 +527,8 @@ def ensure_boat():
         return
     with boat_lock:
         if boat_ready is not None:
-            require(boat_ready, "Boat unavailable, check the worker and retry")
+            if not boat_ready:
+                raise Unavailable("Boat unavailable, check the worker and retry")
             return
         boat_ready = False
         lease_boat()
@@ -886,13 +899,15 @@ def attempt(record, pr, retry):
             # Only this revision ran with the images from a possible cold start.
             result.update(state="success", runner=fingerprint(record))
         except (ValueError, sp.SubprocessError, OSError) as error:
-            result.update(state="failure", runner=fingerprint(record),
-                          reason=str(error) if type(error) is ValueError else type(error).__name__)
+            result.update(state="failure", runner=fingerprint(record), unavailable=isinstance(error, Unavailable),
+                          reason=str(error) if type(error) in (ValueError, Unavailable) else type(error).__name__)
     else:
         result["reason"] = "unsupported PR source or base"
     if publish:
         report(record, sha, result["state"])
-    result["reported"] = True
+    # In shadow mode an absent worker leaves no verdict, so the next poll tries again.
+    absent = result.pop("unavailable", False)
+    result["reported"] = not (absent and record["mode"] == "shadow")
     return result
 
 

@@ -284,11 +284,12 @@ class Routing(unittest.TestCase):
         self.assertEqual(self.writes, [])
 
     def test_boat_lease_lives_until_exit_and_a_refusal_does_not_stop_the_run(self):
+        route = '{"workers": [{"name": "boat", "boat": {"state": "%s"}}]}'
         for code, text, held in ((0, '{"leaseId": "l-1"}', True), (75, '{"outcome": "blocked"}', False)):
-            run, register = Mock(return_value=Mock(returncode=code, stdout=text)), Mock()
+            run, register = Mock(side_effect=[Mock(returncode=code, stdout=text), Mock(stdout=route % "idle")]), Mock()
             with patch("subprocess.run", run), patch("atexit.register", register):
                 ci["lease_boat"]()
-            self.assertEqual(run.call_args.args[0][:3], ["t3-workers", "acquire", "boat"])
+            self.assertEqual(run.call_args_list[0].args[0][:3], ["t3-workers", "acquire", "boat"])
             self.assertEqual(register.called, held)
             self.assertEqual(module["boat_lease"], "l-1" if held else None)
             module["boat_lease"] = None
@@ -342,6 +343,20 @@ with f.ThreadPoolExecutor(1) as pool:
         tool = str(Path(__file__).parents[1] / "dot_local/bin/executable_devloop-ci")
         done = ci["sp"].run([ci["sys"].executable, "-c", code, tool], capture_output=True, text=True, timeout=10)
         self.assertEqual((done.returncode, done.stdout), (143, "released l-1\n"))
+
+    def test_a_stopped_boat_is_retried_in_shadow_mode_only(self):
+        route = Mock(stdout='{"workers": [{"name": "boat", "boat": {"state": "stopped"}}]}')
+        with patch("subprocess.run", side_effect=[Mock(returncode=75, stdout="{}"), route]):
+            with self.assertRaises(ci["Unavailable"]):
+                ci["lease_boat"]()
+        off = Mock(side_effect=ci["Unavailable"]("Boat is off"))
+        with patch.dict(module, verify=off):
+            for mode, runs in (("shadow", 2), ("local", 1)):
+                off.reset_mock()
+                record = dict(self.job, mode=mode, results={})
+                for _ in range(2):
+                    record["results"]["main"] = ci["attempt"](record, None, False)
+                self.assertEqual((off.call_count, record["results"]["main"]["state"]), (runs, "failure"))
 
     def test_pickdeck_gate_failure_blocks_and_tracks_its_own_image(self):
         for name in ("PICKDECK_APP", "PICKDECK_CHECK"):
