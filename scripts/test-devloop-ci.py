@@ -23,7 +23,7 @@ class Routing(unittest.TestCase):
         self.live = {"state": "active", "path": ".github/workflows/ci.yml"}
         self.writes = []
         self.pages = Mock(return_value=[])
-        env = patch.dict(module, STATE=self.root, has_rules=lambda _: False, fingerprint=lambda _: "worker", HOME=self.root, api=self.api, pages=self.pages,
+        env = patch.dict(module, STATE=self.root, lease_boat=Mock(), has_rules=lambda _: False, fingerprint=lambda _: "worker", HOME=self.root, api=self.api, pages=self.pages,
                          owned=lambda repo: {"id": 1}, describe=lambda *_: self.job.copy(),
                          call=lambda *args: "active" if "is-active" in args else "enabled",
                          filename=lambda *_: self.path)
@@ -282,6 +282,81 @@ class Routing(unittest.TestCase):
                 ci["enroll"]("pickforge/test", "starters.yml", True)
         self.assertEqual([c.args[3] for c in step.call_args_list], ["gtk", "gtk", "gtk", "flutter"])
         self.assertEqual(self.writes, [])
+
+    def test_boat_lease_lives_until_exit_and_a_refusal_does_not_stop_the_run(self):
+        for code, text, held in ((0, '{"leaseId": "l-1"}', True), (75, '{"outcome": "blocked"}', False)):
+            run, register = Mock(return_value=Mock(returncode=code, stdout=text)), Mock()
+            with patch("subprocess.run", run), patch("atexit.register", register):
+                ci["lease_boat"]()
+            self.assertEqual(run.call_args.args[0][:3], ["t3-workers", "acquire", "boat"])
+            self.assertEqual(register.called, held)
+            self.assertEqual(module["boat_lease"], "l-1" if held else None)
+            module["boat_lease"] = None
+
+    def test_mac_runs_the_app_and_only_an_unavailable_mac_falls_back(self):
+        blob, boat = ci["PICKDECK_APP"], Mock()
+        for code, outcome in ((0, "done"), (255, "boat"), (1, "failed")):
+            boat.reset_mock()
+            with patch.dict(module, mac_target=lambda: "user@mac", ensure_boat=boat, run_container=Mock(),
+                            platform_image=lambda profile: profile), \
+                    patch("subprocess.run", return_value=Mock(returncode=code)):
+                if outcome == "failed":
+                    with self.assertRaisesRegex(ValueError, "Mac failed"):
+                        ci["execute"](tempfile.TemporaryFile(), blob, self.sha)
+                else:
+                    ci["execute"](tempfile.TemporaryFile(), blob, self.sha)
+            self.assertEqual(boat.called, outcome == "boat")
+
+    def test_mac_must_be_the_enrolled_node(self):
+        (self.root / ".local/state/brontes-mac").mkdir(parents=True)
+        (self.root / ".local/state/brontes-mac/control.json").write_text('{"current": {"node": "n1", "user": "lume"}}')
+        for node, tags, ok in (("n1", ["tag:brontes-mac"], True), ("n2", ["tag:brontes-mac"], False), ("n1", [], False)):
+            peer = dict(ID=node, Online=True, Tags=tags, TailscaleIPs=["100.64.0.1"])
+            status = Mock(return_value=json.dumps(dict(Peer=dict(a=peer))))
+            with patch.dict(module, call=status):
+                if ok:
+                    self.assertEqual(ci["mac_target"](), "lume@100.64.0.1")
+                else:
+                    self.assertRaises(ValueError, ci["mac_target"])
+
+    def test_a_mac_timeout_fails_without_boat(self):
+        boat = Mock()
+        with patch.dict(module, mac_target=lambda: "user@mac", ensure_boat=boat), \
+                patch("subprocess.run", side_effect=ci["sp"].TimeoutExpired("ssh", 1)):
+            with self.assertRaises(ci["sp"].TimeoutExpired):
+                ci["execute"](tempfile.TemporaryFile(), ci["PICKDECK_APP"], self.sha)
+        boat.assert_not_called()
+
+    def test_a_stopped_poll_releases_the_lease_once(self):
+        code = """import runpy, sys, os, time, signal, threading, concurrent.futures as f
+g = runpy.run_path(sys.argv[1])["stop"].__globals__
+class Fake:
+    DEVNULL = None
+    run = staticmethod(lambda argv, **_: print("released", argv[4], flush=True))
+g["sp"], g["boat_lease"] = Fake, "l-1"
+signal.signal(signal.SIGTERM, g["stop"])
+threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGTERM)).start()
+with f.ThreadPoolExecutor(1) as pool:
+    pool.submit(time.sleep, 20).result()
+"""
+        tool = str(Path(__file__).parents[1] / "dot_local/bin/executable_devloop-ci")
+        done = ci["sp"].run([ci["sys"].executable, "-c", code, tool], capture_output=True, text=True, timeout=10)
+        self.assertEqual((done.returncode, done.stdout), (143, "released l-1\n"))
+
+    def test_pickdeck_gate_failure_blocks_and_tracks_its_own_image(self):
+        for name in ("PICKDECK_APP", "PICKDECK_CHECK"):
+            blob = ci[name]
+            self.assertIs(ci["MIXED"][blob], ci["PICKDECK_FILES"])
+            step = Mock(side_effect=ValueError("worker failed (1)"))
+            with patch.dict(module, ensure_boat=Mock(), run_mac=lambda _: False,
+                            platform_image=lambda profile: profile, run_container=step), self.assertRaisesRegex(ValueError, "worker failed"):
+                ci["execute"](None, blob, self.sha)
+            self.assertEqual(step.call_args.args[3], "pickdeck")
+            with patch.dict(module, remote=lambda: ["ssh", "worker"]):
+                ci["save"](ci["platform_file"]("pickdeck"), "sha256:" + "a"*64)
+                before = ci["fingerprint"](dict(blob=blob))
+                ci["save"](ci["platform_file"]("pickdeck"), "sha256:" + "b"*64)
+                self.assertNotEqual(before, ci["fingerprint"](dict(blob=blob)))
 
     def test_starter_cache_tracks_both_images_and_worker(self):
         a, b = ["sha256:" + letter*64 for letter in "ab"]

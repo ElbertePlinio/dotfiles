@@ -18,7 +18,15 @@ Apply the following to a main owner thread in T3. Keep the same parent responsib
        - Grade
 
 5. Before reporting completion, compare the current request with proof for the delivered revision. Verify final checks, QA, dependencies and any required merge SHA, issue closure and installation. Reuse valid evidence. Resolve gaps or report the blocker and keep the thread open. Respect narrower endpoints and read-only requests.
-6. Disarm and prepare the normal delivery report. Keep the thread open by default. Run the [catch-up](../../catch-up/SKILL.md) final check only when an explicit settle or catch-up request applies, or after a verified autonomous merge delivery (full-send, full-stop or kickoff), even after a PR wake. Follow its settlement rule once when eligible, then send the report.
+6. Leave the thread in a state that says what happens next. The owner reads Done as delivered, so a finished turn is not a resting state while work, a queue turn or a decision remains.
+   - Owner decision (UI, UX, motion, scope, a login or a real device check): persistent native question, so the thread shows it needs them. Finish everything else first and ask once.
+   - Background command, PR, child or another thread: a tracked wait that wakes this thread.
+   - A date, a queue turn or an outside event with no tracked wait: snooze with a date, and name what wakes it in the last message. Unsnooze when work resumes.
+   - Merged, installed when required and proven: settle through step 7.
+   - Done alone is only for an answer or a local result the owner still has to read.
+
+   Do not stop to ask for push, PR, merge or install when the request already covers delivery.
+7. Disarm and prepare the normal delivery report. Run the [catch-up](../../catch-up/SKILL.md) final check only when an explicit settle or catch-up request applies, or after a verified delivery that was authorized through merge (such as full-send, full-stop or kickoff), even after a PR wake. Follow its settlement rule once when eligible, then send the report.
 
 After an interruption, check current owner intent, default branch, PR, issue and overlapping deliveries before spending another attempt. Verify whether the original problem still exists. If another change solved it, prove the outcome and finish only the remaining obligations. Do not reopen work, close a competing PR, rewrite history or stop unrelated processes. Identify resources by the exact saved handle and verified owner. An ordinary status question is read-only. For explicit catch-up requests, follow the skill’s summary and settlement rules.
 

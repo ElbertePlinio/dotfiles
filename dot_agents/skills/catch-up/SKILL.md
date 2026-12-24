@@ -28,7 +28,7 @@ No T3, um pedido explícito de catch-up da conversa atual, por comando ou por ex
 
 ## Verificação final
 
-Mantenha a conversa aberta por padrão. Só peça settle automático em dois casos: pedido explícito do usuário, como `/catch-up` ou ordem para encerrar, ou fim de um fluxo autônomo até o merge (`full-send`, `full-stop` ou `kickoff`) com o PR já mergeado e verificado.
+Peça settle automático em dois casos: pedido explícito do usuário, como `/catch-up` ou ordem para encerrar, ou entrega autorizada até o merge, com o PR já mergeado e verificado e nada pendente. Nos demais, não encerre. Também não deixe trabalho pendente em Done: siga os estados de espera de [delivery.md](../kickoff/references/delivery.md).
 
 Nunca peça settle automático quando o usuário ainda precisa ler, assistir, testar ou opinar sobre a resposta. Isso bloqueia settle em pesquisas, benchmarks, comparações, análises, rascunhos, respostas com gráficos, vídeos ou prévias e edições locais sem PR mergeado.
 
