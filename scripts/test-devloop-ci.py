@@ -293,6 +293,32 @@ class Routing(unittest.TestCase):
             if held:
                 self.assertIn("l-1", register.call_args.args[1])
 
+    def test_mac_runs_the_app_and_only_an_unavailable_mac_falls_back(self):
+        blob, boat = ci["PICKDECK_APP"], Mock()
+        for code, outcome in ((0, "done"), (255, "boat"), (1, "failed")):
+            boat.reset_mock()
+            with patch.dict(module, mac_target=lambda: "user@mac", ensure_boat=boat, run_container=Mock(),
+                            platform_image=lambda profile: profile), \
+                    patch("subprocess.run", return_value=Mock(returncode=code)):
+                if outcome == "failed":
+                    with self.assertRaisesRegex(ValueError, "Mac failed"):
+                        ci["execute"](tempfile.TemporaryFile(), blob, self.sha)
+                else:
+                    ci["execute"](tempfile.TemporaryFile(), blob, self.sha)
+            self.assertEqual(boat.called, outcome == "boat")
+
+    def test_mac_must_be_the_enrolled_node(self):
+        (self.root / ".local/state/brontes-mac").mkdir(parents=True)
+        (self.root / ".local/state/brontes-mac/control.json").write_text('{"current": {"node": "n1", "user": "lume"}}')
+        for node, tags, ok in (("n1", ["tag:brontes-mac"], True), ("n2", ["tag:brontes-mac"], False), ("n1", [], False)):
+            peer = dict(ID=node, Online=True, Tags=tags, TailscaleIPs=["100.64.0.1"])
+            status = Mock(return_value=json.dumps(dict(Peer=dict(a=peer))))
+            with patch.dict(module, call=status):
+                if ok:
+                    self.assertEqual(ci["mac_target"](), "lume@100.64.0.1")
+                else:
+                    self.assertRaises(ValueError, ci["mac_target"])
+
     def test_a_stopped_controller_exits_through_atexit(self):
         with patch("signal.signal") as handler, patch.object(ci["sys"], "argv", ["devloop-ci", "gate", "a/b", self.sha]), \
                 patch.dict(module, gate=lambda *_: "github"):
@@ -305,8 +331,8 @@ class Routing(unittest.TestCase):
             blob = ci[name]
             self.assertIs(ci["MIXED"][blob], ci["PICKDECK_FILES"])
             step = Mock(side_effect=ValueError("worker failed (1)"))
-            with patch.dict(module, ensure_boat=Mock(), platform_image=lambda profile: profile,
-                            run_container=step), self.assertRaisesRegex(ValueError, "worker failed"):
+            with patch.dict(module, ensure_boat=Mock(), run_mac=lambda _: False,
+                            platform_image=lambda profile: profile, run_container=step), self.assertRaisesRegex(ValueError, "worker failed"):
                 ci["execute"](None, blob, self.sha)
             self.assertEqual(step.call_args.args[3], "pickdeck")
             with patch.dict(module, remote=lambda: ["ssh", "worker"]):

@@ -170,9 +170,30 @@ flutter test --concurrency=4"""),
     PICKDECK_CHECK: [
         ("check", "pickdeck", """git init -q
 git add -A
-tools/check.sh --ci"""),
+tools/check.sh --ci
+# The Mac skips these. Run them here so the two jobs cover the whole suite.
+cd app
+flutter pub get --enforce-lockfile
+grep -rlZ --include='*_test.dart' 'Platform.isLinux' test | xargs -0 flutter test --concurrency=4"""),
     ],
 }
+# app.yml runs on the Grok Bot Mac first. It is faster and spends no Boat hours.
+MAC_APP = """set -eo pipefail
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin CI=true FLUTTER_SUPPRESS_ANALYTICS=true
+sdk="$HOME/devloop-ci/flutter-3.50.2"
+mkdir -p "$HOME/devloop-ci"
+if [ ! -d "$sdk" ]; then
+  part=$(mktemp -d "$HOME/devloop-ci/part.XXXXXX")
+  git -c http.version=HTTP/1.1 clone -q --depth 1 --branch 3.50.2 https://github.com/flutter/flutter.git "$part/sdk" || exit 255
+  mv "$part/sdk" "$sdk"
+fi
+test "$(git -C "$sdk" rev-parse HEAD)" = 7ba05ddf9b7af365a5d690bd7c42718d74a17a75
+export PATH="$sdk/bin:$PATH"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cd "$work"
+tar -xzf -
+""" + PLATFORM[PICKDECK_APP][0][2]
 MIXED.update({blob: PICKDECK_FILES if blob in PICKDECK_FILES.values() else RUST_FILES for blob in PLATFORM})
 
 
@@ -518,7 +539,37 @@ def collect_coverage(argv, source, revision):
         require(valid, "missing or oversized coverage archive")
 
 
+def mac_target():
+    # brontes-mac verified this node. Match its ID, never the name alone.
+    current = json.loads((HOME / ".local/state/brontes-mac/control.json").read_text())["current"]
+    require(re.fullmatch("[a-z][a-z0-9_-]*", current["user"]), "invalid Mac user")
+    call("brontes-mac", "wake", timeout=300)
+    peers = json.loads(call("tailscale", "status", "--json"))["Peer"].values()
+    found = [peer for peer in peers if peer["ID"] == current["node"]]
+    require(len(found) == 1 and found[0]["Online"] and "tag:brontes-mac" in found[0].get("Tags", []), "Mac offline")
+    return current["user"] + "@" + found[0]["TailscaleIPs"][0]
+
+
+def run_mac(source):
+    """Return False when the Mac cannot take the job. A failed check still raises."""
+    try:
+        target = mac_target()
+        source.seek(0)
+        code = sp.run(["tailscale", "ssh", target, shlex.join(["/bin/bash", "-c", MAC_APP])], stdin=source,
+                      stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=1200).returncode
+    except (OSError, ValueError, KeyError, TypeError, sp.SubprocessError):
+        code = 255
+    # 255 is a lost connection or a failed SDK download.
+    if code == 255:
+        print("Mac unavailable, using Boat", file=sys.stderr)
+        return False
+    require(code == 0, f"Mac failed ({code})")
+    return True
+
+
 def execute(source, blob, revision):
+    if blob == PICKDECK_APP and run_mac(source):
+        return
     ensure_boat()
     if blob in PLATFORM:
         images = {}
