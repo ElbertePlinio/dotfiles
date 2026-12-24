@@ -23,7 +23,7 @@ class Routing(unittest.TestCase):
         self.live = {"state": "active", "path": ".github/workflows/ci.yml"}
         self.writes = []
         self.pages = Mock(return_value=[])
-        env = patch.dict(module, STATE=self.root, lease_boat=Mock(), has_rules=lambda _: False, fingerprint=lambda _: "worker", HOME=self.root, api=self.api, pages=self.pages,
+        env = patch.dict(module, STATE=self.root, lease_boat=Mock(), boat_can_run=lambda: True, has_rules=lambda _: False, fingerprint=lambda _: "worker", HOME=self.root, api=self.api, pages=self.pages,
                          owned=lambda repo: {"id": 1}, describe=lambda *_: self.job.copy(),
                          call=lambda *args: "active" if "is-active" in args else "enabled",
                          filename=lambda *_: self.path)
@@ -284,12 +284,11 @@ class Routing(unittest.TestCase):
         self.assertEqual(self.writes, [])
 
     def test_boat_lease_lives_until_exit_and_a_refusal_does_not_stop_the_run(self):
-        route = '{"workers": [{"name": "boat", "boat": {"state": "%s"}}]}'
         for code, text, held in ((0, '{"leaseId": "l-1"}', True), (75, '{"outcome": "blocked"}', False)):
-            run, register = Mock(side_effect=[Mock(returncode=code, stdout=text), Mock(stdout=route % "idle")]), Mock()
+            run, register = Mock(return_value=Mock(returncode=code, stdout=text)), Mock()
             with patch("subprocess.run", run), patch("atexit.register", register):
                 ci["lease_boat"]()
-            self.assertEqual(run.call_args_list[0].args[0][:3], ["t3-workers", "acquire", "boat"])
+            self.assertEqual(run.call_args.args[0][:3], ["t3-workers", "acquire", "boat"])
             self.assertEqual(register.called, held)
             self.assertEqual(module["boat_lease"], "l-1" if held else None)
             module["boat_lease"] = None
@@ -345,10 +344,19 @@ with f.ThreadPoolExecutor(1) as pool:
         self.assertEqual((done.returncode, done.stdout), (143, "released l-1\n"))
 
     def test_a_stopped_boat_is_retried_in_shadow_mode_only(self):
-        route = Mock(stdout='{"workers": [{"name": "boat", "boat": {"state": "stopped"}}]}')
-        with patch("subprocess.run", side_effect=[Mock(returncode=75, stdout="{}"), route]):
-            with self.assertRaises(ci["Unavailable"]):
-                ci["lease_boat"]()
+        for state, startable, runs in (("stopped", False, False), ("stopping", True, False), ("stopped", True, True),
+                                       ("idle", False, True)):
+            status = json.dumps({"workers": [{"name": "boat", "boat": {"state": state, "startable": startable}}]})
+            lease = Mock()
+            with patch.dict(module, boat_ready=None, boat_can_run=ci["boat_can_run"],
+                            remote=lambda: ["ssh", "t3-boat-vm"], lease_boat=lease,
+                            prepared_images=lambda: None, prepare=Mock(),
+                            call=lambda *argv, **_: status if argv[:2] == ("t3-workers", "status") else ""):
+                if runs:
+                    ci["ensure_boat"]()
+                else:
+                    self.assertRaises(ci["Unavailable"], ci["ensure_boat"])
+            self.assertEqual(lease.called, runs)
         off = Mock(side_effect=ci["Unavailable"]("Boat is off"))
         with patch.dict(module, verify=off):
             for mode, runs in (("shadow", 2), ("local", 1)):

@@ -493,6 +493,17 @@ def stop(*_):
         os._exit(143)
 
 
+def boat_can_run():
+    # A VM that Boat reports as stopped can answer SSH for minutes and then vanish.
+    # Ask before the lease: a refused lease writes a result file on every poll.
+    try:
+        workers = json.loads(call("t3-workers", "status", "--json"))["workers"]
+        boat = next(w["boat"] for w in workers if w["name"] == "boat")
+        return boat["state"] != "stopping" and (boat["state"] != "stopped" or boat["startable"])
+    except (OSError, ValueError, KeyError, TypeError, StopIteration, sp.SubprocessError):
+        return True
+
+
 def lease_boat():
     global boat_lease
     # Without a lease the worker guard sees an idle VM and pauses it during a job.
@@ -507,14 +518,6 @@ def lease_boat():
     except (OSError, ValueError, KeyError, TypeError, sp.SubprocessError):
         lease = None
     if not lease:
-        # A VM that Boat reports as stopped can answer SSH for minutes and then vanish.
-        try:
-            route = sp.run(["t3-workers", "route"], capture_output=True, text=True, timeout=60).stdout
-            state = next((w["boat"]["state"] for w in json.loads(route)["workers"] if w["name"] == "boat"), None)
-        except (OSError, ValueError, KeyError, TypeError, sp.SubprocessError):
-            state = None
-        if state in ("stopped", "stopping"):
-            raise Unavailable("Boat is off and could not start, will try again")
         print("No Boat lease. The worker guard can pause this run.", file=sys.stderr)
         return
     boat_lease = lease
@@ -531,6 +534,8 @@ def ensure_boat():
                 raise Unavailable("Boat unavailable, check the worker and retry")
             return
         boat_ready = False
+        if not boat_can_run():
+            raise Unavailable("Boat is off and cannot start now, will try again")
         lease_boat()
         # A resumed VM gets a new host key. Only t3-workers can verify it with Boat.
         probe = "docker info >/dev/null"
