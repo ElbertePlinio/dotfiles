@@ -23,7 +23,7 @@ class Routing(unittest.TestCase):
         self.live = {"state": "active", "path": ".github/workflows/ci.yml"}
         self.writes = []
         self.pages = Mock(return_value=[])
-        env = patch.dict(module, STATE=self.root, lease_boat=Mock(), has_rules=lambda _: False, fingerprint=lambda _: "worker", HOME=self.root, api=self.api, pages=self.pages,
+        env = patch.dict(module, STATE=self.root, lease_boat=Mock(), boat_can_run=lambda: True, has_rules=lambda _: False, fingerprint=lambda _: "worker", HOME=self.root, api=self.api, pages=self.pages,
                          owned=lambda repo: {"id": 1}, describe=lambda *_: self.job.copy(),
                          call=lambda *args: "active" if "is-active" in args else "enabled",
                          filename=lambda *_: self.path)
@@ -342,6 +342,29 @@ with f.ThreadPoolExecutor(1) as pool:
         tool = str(Path(__file__).parents[1] / "dot_local/bin/executable_devloop-ci")
         done = ci["sp"].run([ci["sys"].executable, "-c", code, tool], capture_output=True, text=True, timeout=10)
         self.assertEqual((done.returncode, done.stdout), (143, "released l-1\n"))
+
+    def test_a_stopped_boat_is_retried_in_shadow_mode_only(self):
+        for state, startable, runs in (("stopped", False, False), ("stopping", True, False), ("stopped", True, True),
+                                       ("idle", False, True)):
+            status = json.dumps({"workers": [{"name": "boat", "boat": {"state": state, "startable": startable}}]})
+            lease = Mock()
+            with patch.dict(module, boat_ready=None, boat_can_run=ci["boat_can_run"],
+                            remote=lambda: ["ssh", "t3-boat-vm"], lease_boat=lease,
+                            prepared_images=lambda: None, prepare=Mock(),
+                            call=lambda *argv, **_: status if argv[:2] == ("t3-workers", "status") else ""):
+                if runs:
+                    ci["ensure_boat"]()
+                else:
+                    self.assertRaises(ci["Unavailable"], ci["ensure_boat"])
+            self.assertEqual(lease.called, runs)
+        off = Mock(side_effect=ci["Unavailable"]("Boat is off"))
+        with patch.dict(module, verify=off):
+            for mode, runs in (("shadow", 2), ("local", 1)):
+                off.reset_mock()
+                record = dict(self.job, mode=mode, results={})
+                for _ in range(2):
+                    record["results"]["main"] = ci["attempt"](record, None, False)
+                self.assertEqual((off.call_count, record["results"]["main"]["state"]), (runs, "failure"))
 
     def test_pickdeck_gate_failure_blocks_and_tracks_its_own_image(self):
         for name in ("PICKDECK_APP", "PICKDECK_CHECK"):

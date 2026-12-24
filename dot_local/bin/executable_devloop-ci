@@ -469,6 +469,10 @@ boat_lock = threading.Lock()
 boat_ready = None
 
 
+class Unavailable(ValueError):
+    """The worker is off. Not a result for the revision."""
+
+
 boat_lease = None
 
 
@@ -487,6 +491,17 @@ def stop(*_):
         release_boat()
     finally:
         os._exit(143)
+
+
+def boat_can_run():
+    # A VM that Boat reports as stopped can answer SSH for minutes and then vanish.
+    # Ask before the lease: a refused lease writes a result file on every poll.
+    try:
+        workers = json.loads(call("t3-workers", "status", "--json"))["workers"]
+        boat = next(w["boat"] for w in workers if w["name"] == "boat")
+        return boat["state"] != "stopping" and (boat["state"] != "stopped" or boat["startable"])
+    except (OSError, ValueError, KeyError, TypeError, StopIteration, sp.SubprocessError):
+        return True
 
 
 def lease_boat():
@@ -515,9 +530,12 @@ def ensure_boat():
         return
     with boat_lock:
         if boat_ready is not None:
-            require(boat_ready, "Boat unavailable, check the worker and retry")
+            if not boat_ready:
+                raise Unavailable("Boat unavailable, check the worker and retry")
             return
         boat_ready = False
+        if not boat_can_run():
+            raise Unavailable("Boat is off and cannot start now, will try again")
         lease_boat()
         # A resumed VM gets a new host key. Only t3-workers can verify it with Boat.
         probe = "docker info >/dev/null"
@@ -886,13 +904,15 @@ def attempt(record, pr, retry):
             # Only this revision ran with the images from a possible cold start.
             result.update(state="success", runner=fingerprint(record))
         except (ValueError, sp.SubprocessError, OSError) as error:
-            result.update(state="failure", runner=fingerprint(record),
-                          reason=str(error) if type(error) is ValueError else type(error).__name__)
+            result.update(state="failure", runner=fingerprint(record), unavailable=isinstance(error, Unavailable),
+                          reason=str(error) if type(error) in (ValueError, Unavailable) else type(error).__name__)
     else:
         result["reason"] = "unsupported PR source or base"
     if publish:
         report(record, sha, result["state"])
-    result["reported"] = True
+    # In shadow mode an absent worker leaves no verdict, so the next poll tries again.
+    absent = result.pop("unavailable", False)
+    result["reported"] = not (absent and record["mode"] == "shadow")
     return result
 
 
@@ -1113,4 +1133,4 @@ if __name__ == "__main__":
     try:
         main()
     except (ValueError, OSError, KeyError, TypeError, sp.SubprocessError) as exc:
-        sys.exit(str(exc) if type(exc) is ValueError else type(exc).__name__)
+        sys.exit(str(exc) if type(exc) in (ValueError, Unavailable) else type(exc).__name__)
