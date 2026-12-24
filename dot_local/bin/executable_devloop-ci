@@ -9,6 +9,7 @@ import json
 import os
 import re
 import shlex
+import signal
 import subprocess as sp
 import sys
 import tempfile
@@ -329,7 +330,7 @@ ENV CI=true HOME=/tmp FLUTTER_SUPPRESS_ANALYTICS=true PUB_CACHE=/opt/pub
 ENV UV_PYTHON_INSTALL_DIR=/opt/python PATH=/opt/flutter/bin:$PATH
 """, """export DEBIAN_FRONTEND=noninteractive
 apt-get -o Acquire::Retries=2 update
-apt-get install -y --no-install-recommends ca-certificates curl git jq unzip xz-utils zip python3 openssl procps libsqlite3-0 libglu1-mesa fontconfig
+apt-get install -y --no-install-recommends ca-certificates curl git jq unzip xz-utils zip python3 openssl openssh-client procps libsqlite3-0 libglu1-mesa fontconfig
 git -c http.version=HTTP/1.1 clone -q --depth 1 --branch 3.50.2 https://github.com/flutter/flutter.git /opt/flutter
 test "$(git -C /opt/flutter rev-parse HEAD)" = 7ba05ddf9b7af365a5d690bd7c42718d74a17a75
 flutter config --no-analytics
@@ -443,7 +444,7 @@ def lease_boat():
     try:
         out = sp.run(["t3-workers", "acquire", "boat", "--purpose", "devloop-ci", "--work-id", work,
                       "--pid", str(os.getpid()), "--ttl", "10800", "--json"],
-                     capture_output=True, text=True, timeout=900)
+                     capture_output=True, text=True, timeout=420)
         lease = json.loads(out.stdout)["leaseId"] if out.returncode == 0 else None
     except (OSError, ValueError, KeyError, TypeError, sp.SubprocessError):
         lease = None
@@ -999,6 +1000,8 @@ def main():
     global read_cache
     if args.command in ("green", "gate", "poll"):
         read_cache = {}
+    # systemctl stop must still release the Boat lease. atexit does not run on SIGTERM.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     os.umask(0o077)
     STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
     require(not STATE.is_symlink() and STATE.stat().st_mode & 0o077 == 0, "unsafe CI state directory")

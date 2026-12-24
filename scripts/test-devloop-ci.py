@@ -293,6 +293,13 @@ class Routing(unittest.TestCase):
             if held:
                 self.assertIn("l-1", register.call_args.args[1])
 
+    def test_a_stopped_controller_exits_through_atexit(self):
+        with patch("signal.signal") as handler, patch.object(ci["sys"], "argv", ["devloop-ci", "gate", "a/b", self.sha]), \
+                patch.dict(module, gate=lambda *_: "github"):
+            ci["main"]()
+        with self.assertRaises(SystemExit):
+            handler.call_args.args[1]()
+
     def test_pickdeck_gate_failure_blocks_and_tracks_its_own_image(self):
         for name in ("PICKDECK_APP", "PICKDECK_CHECK"):
             blob = ci[name]
