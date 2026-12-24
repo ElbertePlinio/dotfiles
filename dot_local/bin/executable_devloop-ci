@@ -910,9 +910,10 @@ def attempt(record, pr, retry):
         result["reason"] = "unsupported PR source or base"
     if publish:
         report(record, sha, result["state"])
-    # In shadow mode an absent worker leaves no verdict, so the next poll tries again.
+    # An absent worker leaves no verdict, so the next poll tries again. A status already
+    # posted on a PR stays until a retry, so polls do not repeat it.
     absent = result.pop("unavailable", False)
-    result["reported"] = not (absent and record["mode"] == "shadow")
+    result["reported"] = not absent or publish
     return result
 
 

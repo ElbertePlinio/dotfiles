@@ -343,7 +343,7 @@ with f.ThreadPoolExecutor(1) as pool:
         done = ci["sp"].run([ci["sys"].executable, "-c", code, tool], capture_output=True, text=True, timeout=10)
         self.assertEqual((done.returncode, done.stdout), (143, "released l-1\n"))
 
-    def test_a_stopped_boat_is_retried_in_shadow_mode_only(self):
+    def test_a_stopped_boat_is_retried_without_repeating_a_pr_status(self):
         for state, startable, runs in (("stopped", False, False), ("stopping", True, False), ("stopped", True, True),
                                        ("idle", False, True)):
             status = json.dumps({"workers": [{"name": "boat", "boat": {"state": state, "startable": startable}}]})
@@ -359,12 +359,15 @@ with f.ThreadPoolExecutor(1) as pool:
             self.assertEqual(lease.called, runs)
         off = Mock(side_effect=ci["Unavailable"]("Boat is off"))
         with patch.dict(module, verify=off):
-            for mode, runs in (("shadow", 2), ("local", 1)):
+            pr = dict(number=2, user={"login": "ElbertePlinio"}, base={"ref": "main"},
+                      head={"sha": "c"*40, "repo": {"id": 1}})
+            for mode, target, runs in (("shadow", None, 2), ("shadow", pr, 2), ("local", None, 2), ("local", pr, 1)):
                 off.reset_mock()
-                record = dict(self.job, mode=mode, results={})
-                for _ in range(2):
-                    record["results"]["main"] = ci["attempt"](record, None, False)
-                self.assertEqual((off.call_count, record["results"]["main"]["state"]), (runs, "failure"))
+                record, key = dict(self.job, mode=mode, results={}), "2" if target else "main"
+                with patch.dict(module, report=Mock()):
+                    for _ in range(2):
+                        record["results"][key] = ci["attempt"](record, target, False)
+                self.assertEqual((off.call_count, record["results"][key]["state"]), (runs, "failure"))
 
     def test_pickdeck_gate_failure_blocks_and_tracks_its_own_image(self):
         for name in ("PICKDECK_APP", "PICKDECK_CHECK"):
