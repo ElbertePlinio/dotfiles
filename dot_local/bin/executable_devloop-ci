@@ -1116,6 +1116,8 @@ def main():
         return
     if args.command == "green":
         return green(args.repo, args.sha)
+    if args.command == "status":  # Records are replaced whole, so read them during a long poll.
+        return batch(args)
     with (STATE / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if args.command == "prepare":
