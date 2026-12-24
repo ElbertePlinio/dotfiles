@@ -23,7 +23,7 @@ class Routing(unittest.TestCase):
         self.live = {"state": "active", "path": ".github/workflows/ci.yml"}
         self.writes = []
         self.pages = Mock(return_value=[])
-        env = patch.dict(module, STATE=self.root, has_rules=lambda _: False, fingerprint=lambda _: "worker", HOME=self.root, api=self.api, pages=self.pages,
+        env = patch.dict(module, STATE=self.root, lease_boat=Mock(), has_rules=lambda _: False, fingerprint=lambda _: "worker", HOME=self.root, api=self.api, pages=self.pages,
                          owned=lambda repo: {"id": 1}, describe=lambda *_: self.job.copy(),
                          call=lambda *args: "active" if "is-active" in args else "enabled",
                          filename=lambda *_: self.path)
@@ -282,6 +282,31 @@ class Routing(unittest.TestCase):
                 ci["enroll"]("pickforge/test", "starters.yml", True)
         self.assertEqual([c.args[3] for c in step.call_args_list], ["gtk", "gtk", "gtk", "flutter"])
         self.assertEqual(self.writes, [])
+
+    def test_boat_lease_lives_until_exit_and_a_refusal_does_not_stop_the_run(self):
+        for code, text, held in ((0, '{"leaseId": "l-1"}', True), (75, '{"outcome": "blocked"}', False)):
+            run, register = Mock(return_value=Mock(returncode=code, stdout=text)), Mock()
+            with patch("subprocess.run", run), patch("atexit.register", register):
+                ci["lease_boat"]()
+            self.assertEqual(run.call_args.args[0][:3], ["t3-workers", "acquire", "boat"])
+            self.assertEqual(register.called, held)
+            if held:
+                self.assertIn("l-1", register.call_args.args[1])
+
+    def test_pickdeck_gate_failure_blocks_and_tracks_its_own_image(self):
+        for name in ("PICKDECK_APP", "PICKDECK_CHECK"):
+            blob = ci[name]
+            self.assertIs(ci["MIXED"][blob], ci["PICKDECK_FILES"])
+            step = Mock(side_effect=ValueError("worker failed (1)"))
+            with patch.dict(module, ensure_boat=Mock(), platform_image=lambda profile: profile,
+                            run_container=step), self.assertRaisesRegex(ValueError, "worker failed"):
+                ci["execute"](None, blob, self.sha)
+            self.assertEqual(step.call_args.args[3], "pickdeck")
+            with patch.dict(module, remote=lambda: ["ssh", "worker"]):
+                ci["save"](ci["platform_file"]("pickdeck"), "sha256:" + "a"*64)
+                before = ci["fingerprint"](dict(blob=blob))
+                ci["save"](ci["platform_file"]("pickdeck"), "sha256:" + "b"*64)
+                self.assertNotEqual(before, ci["fingerprint"](dict(blob=blob)))
 
     def test_starter_cache_tracks_both_images_and_worker(self):
         a, b = ["sha256:" + letter*64 for letter in "ab"]

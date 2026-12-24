@@ -93,6 +93,14 @@ A successful starter result requires all five checks. Keep the main CI and
 publish workflows active. Use the repository rollback to restore all its
 managed checks together.
 
+## PickDeck
+
+`app.yml` and `check.yml` share one tool image with Flutter 3.50.2, Bun 1.4.4, uv and
+Python 3.14 and 3.11. Track them in shadow mode. The result of each owner PR
+covers its merge with the current base, so it can stand in for a GitHub run that
+billing refused. The release process still reads GitHub Actions, so `disable`
+refuses this repository. Review the recipe when the workflow or `.fvmrc` changes.
+
 ## Shared package updates
 
 `devloop-packages` keeps one update PR open per app when `ui_tokens`, `cli_ui`

@@ -12,4 +12,4 @@ Outside GitHub, write files in clear, natural English unless the file or project
 
 In my projects /afunilar includes kickoff through merge unless limited. Mentions grant nothing.
 
-Only in my main default-profile T3 threads, never children or automation, follow ~/.agents/skills/kickoff/references/delivery.md. Ask via persistent native input and wait (fallback T3_NEEDS_INPUT {"next":"action"} plus question and options). Keep threads open by default. Request settle only on an explicit settle or catch-up request, or after a verified autonomous merge delivery.
+Only in my main default-profile T3 threads, never children or automation, follow ~/.agents/skills/kickoff/references/delivery.md. Ask via persistent native input and wait (fallback T3_NEEDS_INPUT {"next":"action"} plus question and options). Finish simple work without asking. Stop only for real decisions, like UI or motion. Never rest in Done with work left: ask, wait or snooze. Settle verified deliveries.

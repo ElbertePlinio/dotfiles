@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Test reviewed workflow revisions on a pinned SSH worker. Keep credentials local."""
 import argparse
+import atexit
 import concurrent.futures
 import fcntl
 import hashlib
@@ -79,6 +80,17 @@ FLUTTER = RUST_FILES["flutter-brand.yml"]
 STARTERS = RUST_FILES["starters.yml"]
 UBUNTU = "ubuntu@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09"
 
+UV = "ghcr.io/astral-sh/uv@sha256:b1e699368d24c57cda93c338a57a8c5a119009ba809305cc8e86986d4a006754"
+PICKDECK_BUN = "oven/bun@sha256:1d22548f177f4ff38e0c15baa3c2c46c6c2060ba2d1bc573bb4720b407548f1d"  # 1.4.4
+PICKDECK_FILES = {
+    "app.yml": "d8bb2a4c19a76ac4bbd19e3625194906943442e4",
+    "check.yml": "4cea6219a90960f9041878682ee3206fed625799",
+    "dependency-audit.yml": "99d4cccdf9ec270a2f9460f903781f81a22c5528",
+    "release-panteao.yml": "488c4cfd5a9ec2bfd8259798fcc60e2a4d0344dc",
+}
+PICKDECK_APP = PICKDECK_FILES["app.yml"]
+PICKDECK_CHECK = PICKDECK_FILES["check.yml"]
+
 BRAND = """bun install --frozen-lockfile
 bun run --cwd packages/brand build
 """
@@ -146,8 +158,21 @@ cargo build --locked"""),
          FLUTTER_GET + FLUTTER_TEST),
         ("web", "gtk", BRAND + scaffold("web") + WEB_INSTALL),
     ],
+    PICKDECK_APP: [
+        ("app", "pickdeck", """cd app
+test "$(jq -er .flutter .fvmrc)" = 3.50.2
+flutter pub get --enforce-lockfile
+flutter analyze
+flutter test --concurrency=4"""),
+    ],
+    # The gate lists tracked files, and the archive has no .git directory.
+    PICKDECK_CHECK: [
+        ("check", "pickdeck", """git init -q
+git add -A
+tools/check.sh --ci"""),
+    ],
 }
-MIXED.update(dict.fromkeys(PLATFORM, RUST_FILES))
+MIXED.update({blob: PICKDECK_FILES if blob in PICKDECK_FILES.values() else RUST_FILES for blob in PLATFORM})
 
 
 # Exact reviewed Git blobs. Never execute workflow YAML or interpolate repository input into SSH.
@@ -291,6 +316,31 @@ flutter precache --linux
 dart pub global activate fvm 4.1.2
 fvm --version
 node --version""")
+    if profile == "pickdeck":
+        return (f"""FROM {PICKDECK_BUN} AS bun
+FROM {NODE} AS node
+FROM {UV} AS uv
+FROM {UBUNTU}
+COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
+RUN ln -s bun /usr/local/bin/bunx
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
+COPY --from=uv /uv /uvx /usr/local/bin/
+ENV CI=true HOME=/tmp FLUTTER_SUPPRESS_ANALYTICS=true PUB_CACHE=/opt/pub
+ENV UV_PYTHON_INSTALL_DIR=/opt/python PATH=/opt/flutter/bin:$PATH
+""", """export DEBIAN_FRONTEND=noninteractive
+apt-get -o Acquire::Retries=2 update
+apt-get install -y --no-install-recommends ca-certificates curl git jq unzip xz-utils zip python3 openssl procps libsqlite3-0 libglu1-mesa fontconfig
+git -c http.version=HTTP/1.1 clone -q --depth 1 --branch 3.50.2 https://github.com/flutter/flutter.git /opt/flutter
+test "$(git -C /opt/flutter rev-parse HEAD)" = 7ba05ddf9b7af365a5d690bd7c42718d74a17a75
+flutter config --no-analytics
+flutter precache --linux
+uv python install 3.14 3.11
+mkdir -p /opt/pub
+chown -R 1000:1000 /opt/flutter /opt/pub /opt/python
+find /tmp -mindepth 1 -delete
+test "$(bun --version)" = 1.4.4
+uv --version
+node --version""")
     require(profile == "gtk", "unknown platform image")
     return (f"""FROM {BUN_COVERAGE} AS bun
 FROM {NODE} AS node
@@ -327,7 +377,7 @@ def platform_id(profile):
 
 
 # Keep unrelated work moving. Siblings share one provisioning attempt per poll.
-profile_locks = {key: threading.Lock() for key in ("gtk", "flutter")}
+profile_locks = {key: threading.Lock() for key in ("gtk", "flutter", "pickdeck")}
 failed_profiles = set()
 
 
@@ -385,6 +435,26 @@ boat_lock = threading.Lock()
 boat_ready = None
 
 
+def lease_boat():
+    # Without a lease the worker guard sees an idle VM and pauses it during a job.
+    # Boat can report a paused VM as stopped while SSH still answers, so wake it here.
+    # The guard drops the lease if this process dies.
+    work = f"devloop-ci-{os.getpid()}-{int(time.time())}"
+    try:
+        out = sp.run(["t3-workers", "acquire", "boat", "--purpose", "devloop-ci", "--work-id", work,
+                      "--pid", str(os.getpid()), "--ttl", "10800", "--json"],
+                     capture_output=True, text=True, timeout=900)
+        lease = json.loads(out.stdout)["leaseId"] if out.returncode == 0 else None
+    except (OSError, ValueError, KeyError, TypeError, sp.SubprocessError):
+        lease = None
+    if not lease:
+        print("No Boat lease. The worker guard can pause this run.", file=sys.stderr)
+        return
+    atexit.register(sp.run, ["t3-workers", "release", "boat", "--lease", lease, "--status", "success",
+                             "--summary", "devloop-ci finished, results are on this PC", "--collected", "--json"],
+                    stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=60)
+
+
 def ensure_boat():
     global boat_ready
     if remote()[-1] != "t3-boat-vm":
@@ -394,6 +464,7 @@ def ensure_boat():
             require(boat_ready, "Boat unavailable, check the worker and retry")
             return
         boat_ready = False
+        lease_boat()
         # A resumed VM gets a new host key. Only t3-workers can verify it with Boat.
         probe = "docker info >/dev/null"
         try:
