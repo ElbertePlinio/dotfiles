@@ -290,8 +290,8 @@ class Routing(unittest.TestCase):
                 ci["lease_boat"]()
             self.assertEqual(run.call_args.args[0][:3], ["t3-workers", "acquire", "boat"])
             self.assertEqual(register.called, held)
-            if held:
-                self.assertIn("l-1", register.call_args.args[1])
+            self.assertEqual(module["boat_lease"], "l-1" if held else None)
+            module["boat_lease"] = None
 
     def test_mac_runs_the_app_and_only_an_unavailable_mac_falls_back(self):
         blob, boat = ci["PICKDECK_APP"], Mock()
@@ -319,12 +319,29 @@ class Routing(unittest.TestCase):
                 else:
                     self.assertRaises(ValueError, ci["mac_target"])
 
-    def test_a_stopped_controller_exits_through_atexit(self):
-        with patch("signal.signal") as handler, patch.object(ci["sys"], "argv", ["devloop-ci", "gate", "a/b", self.sha]), \
-                patch.dict(module, gate=lambda *_: "github"):
-            ci["main"]()
-        with self.assertRaises(SystemExit):
-            handler.call_args.args[1]()
+    def test_a_mac_timeout_fails_without_boat(self):
+        boat = Mock()
+        with patch.dict(module, mac_target=lambda: "user@mac", ensure_boat=boat), \
+                patch("subprocess.run", side_effect=ci["sp"].TimeoutExpired("ssh", 1)):
+            with self.assertRaises(ci["sp"].TimeoutExpired):
+                ci["execute"](tempfile.TemporaryFile(), ci["PICKDECK_APP"], self.sha)
+        boat.assert_not_called()
+
+    def test_a_stopped_poll_releases_the_lease_once(self):
+        code = """import runpy, sys, os, time, signal, threading, concurrent.futures as f
+g = runpy.run_path(sys.argv[1])["stop"].__globals__
+class Fake:
+    DEVNULL = None
+    run = staticmethod(lambda argv, **_: print("released", argv[4], flush=True))
+g["sp"], g["boat_lease"] = Fake, "l-1"
+signal.signal(signal.SIGTERM, g["stop"])
+threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGTERM)).start()
+with f.ThreadPoolExecutor(1) as pool:
+    pool.submit(time.sleep, 20).result()
+"""
+        tool = str(Path(__file__).parents[1] / "dot_local/bin/executable_devloop-ci")
+        done = ci["sp"].run([ci["sys"].executable, "-c", code, tool], capture_output=True, text=True, timeout=10)
+        self.assertEqual((done.returncode, done.stdout), (143, "released l-1\n"))
 
     def test_pickdeck_gate_failure_blocks_and_tracks_its_own_image(self):
         for name in ("PICKDECK_APP", "PICKDECK_CHECK"):

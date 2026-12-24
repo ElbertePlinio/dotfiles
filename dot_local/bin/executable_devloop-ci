@@ -193,7 +193,19 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cd "$work"
 tar -xzf -
-""" + PLATFORM[PICKDECK_APP][0][2]
+# macOS has no timeout command. End the whole job group here, even if the PC is gone.
+set -m
+(
+""" + PLATFORM[PICKDECK_APP][0][2] + """
+) &
+job=$!
+(sleep 1080; kill -KILL -- "-$job") >/dev/null 2>&1 &
+guard=$!
+rc=0
+wait "$job" || rc=$?
+kill -KILL -- "-$guard" 2>/dev/null || true
+exit "$rc"
+"""
 MIXED.update({blob: PICKDECK_FILES if blob in PICKDECK_FILES.values() else RUST_FILES for blob in PLATFORM})
 
 
@@ -457,7 +469,28 @@ boat_lock = threading.Lock()
 boat_ready = None
 
 
+boat_lease = None
+
+
+def release_boat():
+    global boat_lease
+    lease, boat_lease = boat_lease, None
+    if lease:
+        sp.run(["t3-workers", "release", "boat", "--lease", lease, "--status", "success", "--summary",
+                "devloop-ci finished, results are on this PC", "--collected", "--json"],
+               stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=60)
+
+
+def stop(*_):
+    # The job pool waits for its workers, so exit here instead of unwinding.
+    try:
+        release_boat()
+    finally:
+        os._exit(143)
+
+
 def lease_boat():
+    global boat_lease
     # Without a lease the worker guard sees an idle VM and pauses it during a job.
     # Boat can report a paused VM as stopped while SSH still answers, so wake it here.
     # The guard drops the lease if this process dies.
@@ -472,9 +505,8 @@ def lease_boat():
     if not lease:
         print("No Boat lease. The worker guard can pause this run.", file=sys.stderr)
         return
-    atexit.register(sp.run, ["t3-workers", "release", "boat", "--lease", lease, "--status", "success",
-                             "--summary", "devloop-ci finished, results are on this PC", "--collected", "--json"],
-                    stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=60)
+    boat_lease = lease
+    atexit.register(release_boat)
 
 
 def ensure_boat():
@@ -552,13 +584,16 @@ def mac_target():
 
 def run_mac(source):
     """Return False when the Mac cannot take the job. A failed check still raises."""
+    code = 255
     try:
         target = mac_target()
+    except (OSError, ValueError, KeyError, TypeError, sp.SubprocessError):
+        target = None
+    if target:
         source.seek(0)
+        # A timeout is a failed check. Do not repeat a hung test on Boat.
         code = sp.run(["tailscale", "ssh", target, shlex.join(["/bin/bash", "-c", MAC_APP])], stdin=source,
                       stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=1200).returncode
-    except (OSError, ValueError, KeyError, TypeError, sp.SubprocessError):
-        code = 255
     # 255 is a lost connection or a failed SDK download.
     if code == 255:
         print("Mac unavailable, using Boat", file=sys.stderr)
@@ -1051,8 +1086,7 @@ def main():
     global read_cache
     if args.command in ("green", "gate", "poll"):
         read_cache = {}
-    # systemctl stop must still release the Boat lease. atexit does not run on SIGTERM.
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    signal.signal(signal.SIGTERM, stop)
     os.umask(0o077)
     STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
     require(not STATE.is_symlink() and STATE.stat().st_mode & 0o077 == 0, "unsafe CI state directory")
