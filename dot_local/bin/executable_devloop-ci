@@ -363,7 +363,7 @@ ENV CI=true HOME=/tmp FLUTTER_SUPPRESS_ANALYTICS=true PUB_CACHE=/opt/pub
 ENV UV_PYTHON_INSTALL_DIR=/opt/python PATH=/opt/flutter/bin:$PATH
 """, """export DEBIAN_FRONTEND=noninteractive
 apt-get -o Acquire::Retries=2 update
-apt-get install -y --no-install-recommends ca-certificates curl git jq unzip xz-utils zip python3 openssl openssh-client procps libsqlite3-0 libglu1-mesa fontconfig
+apt-get install -y --no-install-recommends ca-certificates curl git jq unzip xz-utils zip python3 openssl openssh-client rsync procps libsqlite3-0 libglu1-mesa fontconfig
 git -c http.version=HTTP/1.1 clone -q --depth 1 --branch 3.50.2 https://github.com/flutter/flutter.git /opt/flutter
 test "$(git -C /opt/flutter rev-parse HEAD)" = 7ba05ddf9b7af365a5d690bd7c42718d74a17a75
 flutter config --no-analytics
