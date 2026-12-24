@@ -1133,4 +1133,4 @@ if __name__ == "__main__":
     try:
         main()
     except (ValueError, OSError, KeyError, TypeError, sp.SubprocessError) as exc:
-        sys.exit(str(exc) if type(exc) is ValueError else type(exc).__name__)
+        sys.exit(str(exc) if type(exc) in (ValueError, Unavailable) else type(exc).__name__)
