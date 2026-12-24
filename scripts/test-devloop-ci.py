@@ -369,6 +369,18 @@ with f.ThreadPoolExecutor(1) as pool:
                         record["results"][key] = ci["attempt"](record, target, False)
                 self.assertEqual((off.call_count, record["results"][key]["state"]), (runs, "failure"))
 
+    def test_status_reads_while_a_poll_holds_the_lock(self):
+        import fcntl
+        self.root.chmod(0o700)
+        with (self.root / "lock").open("a") as lock, patch.dict(module, batch=(batch := Mock())), \
+                patch("signal.signal"):
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with patch.object(ci["sys"], "argv", ["devloop-ci", "status"]):
+                ci["main"]()
+            batch.assert_called_once()
+            with patch.object(ci["sys"], "argv", ["devloop-ci", "poll"]), self.assertRaises(BlockingIOError):
+                ci["main"]()
+
     def test_pickdeck_gate_failure_blocks_and_tracks_its_own_image(self):
         for name in ("PICKDECK_APP", "PICKDECK_CHECK"):
             blob = ci[name]
