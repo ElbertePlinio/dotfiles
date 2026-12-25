@@ -24,14 +24,22 @@ NOW = PERIOD_END_TS - 23 * 86400  # Fixed clock, 23 days before the plan ends.
 DAILY = int(500 * 3600 * 0.9 / 23)  # The pace for 500 included hours over 23 days.
 
 STUBS = {
-    "t3": 'cat "$STUB/links.json"',
+    "t3": 'if [ -e "$STUB/t3-step-file" ]; then '
+          'n=$(cat "$STUB/t3-step-file"); n=$((n+1)); echo "$n" >"$STUB/t3-step-file"; '
+          'if [ -e "$STUB/links-step-$n.json" ]; then cat "$STUB/links-step-$n.json"; exit 0; fi; fi; '
+          'cat "$STUB/links.json"',
     # With limits-late.json present, the third and later limits reads return it instead.
     "boat": 'case "$1" in info) cat "$STUB/boat-info.json";; limits) echo x >>"$STUB/limit-reads"; '
             'if [ -e "$STUB/limits-late.json" ] && [ "$(wc -l <"$STUB/limit-reads")" -ge 3 ]; '
             'then cat "$STUB/limits-late.json"; else cat "$STUB/boat-limits.json"; fi;; '
             'exec) cat "$STUB/boat-exec.json";; extend) echo "$*" >>"$STUB/extended"; '
             'if [ -e "$STUB/extend-fails" ]; then exit 1; fi;; '
-            'resume) touch "$STUB/resumed"; sed -i s/stopped/running/ "$STUB/boat-info.json"; '
+            'stop) echo "$*" >>"$STUB/stopped"; '
+            'if [ -e "$STUB/stop-fails" ]; then exit 1; fi; '
+            'sed -i s/running/stopped/ "$STUB/boat-info.json"; '
+            'sed -i s/reachable/unreachable/ "$STUB/links.json";; '
+            'resume) echo "$*" >>"$STUB/resume-calls"; touch "$STUB/resumed"; '
+            'sed -i s/stopped/running/ "$STUB/boat-info.json"; '
             '[ -e "$STUB/resume-keeps-link-down" ] || sed -i s/unreachable/reachable/ "$STUB/links.json";; esac',
     "ssh": 'if [ "$1" = -G ]; then printf "hostname vm.example\\nport 22\\n"; exit; fi; '
            'while [ "$1" = -o ]; do echo "$2" >>"$STUB/ssh-opts"; shift 2; done; host=$1; shift; '
@@ -86,21 +94,26 @@ class Workers(unittest.TestCase):
     def git(self, *args):
         subprocess.run(["git", "-C", str(self.project), *args], check=True)
 
-    def links(self, boat, mini):
+    def links(self, boat, mini, boat_urls=None):
         link = {"access": "full-access", "expiresAt": "2027-02-01T00:00:00Z"}
-        rows = [dict(link, environmentId=BOAT_ID, status=boat)]
+        boat_row = dict(link, environmentId=BOAT_ID, status=boat)
+        if boat_urls is not None:
+            boat_row["urls"] = boat_urls
+        rows = [boat_row]
         if mini:
             rows.append(dict(link, environmentId=MINI_ID, status=mini))
         (self.stub / "links.json").write_text(json.dumps(rows))
 
     def boat(self, state, **plan):
-        """Write Boat's info and limits. Plan keys: hours, next_start, extra, used, end, ttl, stops_in."""
-        p = {**dict(hours=500, next_start=0, extra=False, used=36_000, end=PERIOD_END, ttl=3600, stops_in=3000), **plan}
+        """Write Boat's info and limits. Plan keys: hours, next_start, extra, used, end, ttl, stops_in, hydrated_at."""
+        now_ts = plan.get("now_ts", NOW)
+        p = {**dict(hours=500, next_start=0, extra=False, used=36_000, end=PERIOD_END, ttl=3600, stops_in=3000,
+                    hydrated_at="2026-12-23T08:00:00Z"), **plan}
         hours, next_start, extra, used, end, ttl = (p[k] for k in ("hours", "next_start", "extra", "used", "end", "ttl"))
-        stops = datetime.fromtimestamp(NOW + p["stops_in"], timezone.utc).isoformat()
+        stops = datetime.fromtimestamp(now_ts + p["stops_in"], timezone.utc).isoformat()
         (self.stub / "boat-info.json").write_text(json.dumps(
             {"sandbox": {"state": state, "health": "ok", "vcpu": 8, "memoryGB": 16, "ttlSeconds": ttl,
-                         "billingMultiplier": 2, "archiveAfter": stops}}))
+                         "billingMultiplier": 2, "archiveAfter": stops, "hydratedAt": p["hydrated_at"]}}))
         (self.stub / "boat-limits.json").write_text(json.dumps(
             {"planIncluded": {"vmHoursRemaining": hours}, "wallet": {"balanceDollars": 0},
              "subscriptionRemainingSeconds": int(hours * 3600), "subscriptionCurrentPeriodEnd": end,
@@ -121,10 +134,15 @@ class Workers(unittest.TestCase):
         cfg.update(extra)
         return cfg
 
-    def cli(self, *args, config=None):
+    def cli(self, *args, config=None, now_ts=None, extra_env=None):
         (self.tmp / "config.json").write_text(json.dumps(config or self.config))
+        env = self.env()
+        if now_ts is not None:
+            env["T3_WORKERS_NOW"] = str(now_ts)
+        if extra_env:
+            env.update(extra_env)
         return subprocess.run([sys.executable, str(SCRIPT), *args], capture_output=True, text=True,
-                              env=self.env(), cwd=self.project)
+                              env=env, cwd=self.project)
 
     def env(self):
         bins = self.stub / "bin"
@@ -797,12 +815,291 @@ class Workers(unittest.TestCase):
         self.assertIn("HostKeyAlias=t3w-boat", self.read("ssh-opts"))
         self.assertIn("StrictHostKeyChecking=yes", self.read("ssh-opts"))
 
+    # On-demand lifecycle, concurrency, identity backoff, ceiling and safe auto-pause
+
+    def ondemand_cfg(self, **guard_extra):
+        cfg = self.cfg(auto=True, pin=True)
+        cfg["workers"][1]["projects"] = ["/p/one", "/p/two"]
+        cfg["workers"][1]["expectedUrl"] = "https://t3-boat-vm.example"
+        cfg["guard"] = {
+            "extendBelowSeconds": 900,
+            "maxSessionSeconds": 7200,
+            "warnBeforeCeilingSeconds": 1800,
+            "graceSeconds": 600,
+            "autoStop": True,
+            "leaseTtlSeconds": 900,
+            "readyBackoffInitialSeconds": 2,
+            "readyBackoffMaxSeconds": 15,
+            "readyMaxWaitSeconds": 60,
+            **guard_extra,
+        }
+        return cfg
+
+    def test_running_before_t3_ready_uses_bounded_backoff_and_verifies_identity(self):
+        cfg = self.ondemand_cfg(readyBackoffInitialSeconds=2, readyBackoffMaxSeconds=8, readyMaxWaitSeconds=30)
+        self.links(boat="unreachable", mini=None, boat_urls=["https://t3-boat-vm.example"])
+        (self.stub / "resume-keeps-link-down").touch()
+        # Step 1 & 2 (pre-check & first poll): unreachable; step 3 & 4: still unreachable; step 5: reachable!
+        (self.stub / "t3-step-file").write_text("0")
+        unreach = [{"environmentId": BOAT_ID, "status": "unreachable", "access": "full-access",
+                    "expiresAt": "2027-02-01T00:00:00Z", "urls": ["https://t3-boat-vm.example"]}]
+        reach = [{"environmentId": BOAT_ID, "status": "reachable", "access": "full-access",
+                  "expiresAt": "2027-02-01T00:00:00Z", "urls": ["https://t3-boat-vm.example"]}]
+        for step in (1, 2, 3, 4):
+            (self.stub / f"links-step-{step}.json").write_text(json.dumps(unreach))
+        (self.stub / "links-step-5.json").write_text(json.dumps(reach))
+        sleep_log = self.tmp / "sleeps.txt"
+        res = self.cli("acquire", "boat", "--purpose", "build", "--work-id", "w-backoff", "--json",
+                       config=cfg, extra_env={"T3_WORKERS_FAST_CLOCK": "1", "T3_WORKERS_LINK_WAIT": "30",
+                                              "T3_WORKERS_SLEEP_LOG": str(sleep_log)})
+        self.assertEqual(res.returncode, 0, res.stderr)
+        data = json.loads(res.stdout)
+        self.assertEqual(data["outcome"], "ready")
+        self.assertEqual(data["ownership"], "controller")
+        self.assertEqual(data["environmentId"], BOAT_ID)
+        sleeps = [float(x) for x in sleep_log.read_text().splitlines() if x.strip()]
+        self.assertEqual(sleeps, [2.0, 4.0, 8.0])
+
+    def test_running_without_t3_or_identity_mismatch_returns_blocked_not_success(self):
+        cfg = self.ondemand_cfg(readyBackoffInitialSeconds=2, readyBackoffMaxSeconds=8, readyMaxWaitSeconds=10)
+        self.links(boat="unreachable", mini=None, boat_urls=["https://t3-boat-vm.example"])
+        (self.stub / "resume-keeps-link-down").touch()
+        res = self.cli("acquire", "boat", "--purpose", "build", "--work-id", "w-timeout", "--json",
+                       config=cfg, extra_env={"T3_WORKERS_FAST_CLOCK": "1", "T3_WORKERS_LINK_WAIT": "10"})
+        self.assertNotEqual(res.returncode, 0)
+        data = json.loads(res.stdout)
+        self.assertEqual(data["outcome"], "blocked")
+        self.assertIn("T3", data["reason"])
+        # Identity mismatch (wrong URL even when reachable) must also return blocked!
+        self.boat(state="running")
+        self.links(boat="reachable", mini=None, boat_urls=["https://wrong-host.example"])
+        res2 = self.cli("acquire", "boat", "--purpose", "build", "--work-id", "w-wrong-url", "--json",
+                        config=cfg, extra_env={"T3_WORKERS_FAST_CLOCK": "1", "T3_WORKERS_LINK_WAIT": "10"})
+        self.assertNotEqual(res2.returncode, 0)
+        data2 = json.loads(res2.stdout)
+        self.assertEqual(data2["outcome"], "blocked")
+        self.assertIn("identity", data2["reason"].lower())
+        # Verify blocked results are persisted locally and never labeled success.
+        results = json.loads(self.cli("results", "--worker", "boat", "--json", config=cfg).stdout)
+        self.assertTrue(any(r["workId"] == "w-timeout" and r["outcome"] == "blocked" for r in results))
+        self.assertTrue(any(r["workId"] == "w-wrong-url" and r["outcome"] == "blocked" for r in results))
+
+    def test_concurrent_consumers_share_single_resume_and_deduplicate_work_id(self):
+        cfg = self.ondemand_cfg()
+        self.links(boat="unreachable", mini=None, boat_urls=["https://t3-boat-vm.example"])
+        env = self.env()
+        env["T3_WORKERS_FAST_CLOCK"] = "1"
+        (self.tmp / "config.json").write_text(json.dumps(cfg))
+        p1 = subprocess.Popen([sys.executable, str(SCRIPT), "acquire", "boat", "--purpose", "job1",
+                               "--work-id", "w-c1", "--pid", str(os.getpid()), "--json"],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, cwd=self.project)
+        p2 = subprocess.Popen([sys.executable, str(SCRIPT), "acquire", "boat", "--purpose", "job2",
+                               "--work-id", "w-c2", "--pid", str(os.getpid()), "--json"],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, cwd=self.project)
+        out1, err1 = p1.communicate(timeout=20)
+        out2, err2 = p2.communicate(timeout=20)
+        self.assertEqual(p1.returncode, 0, err1)
+        self.assertEqual(p2.returncode, 0, err2)
+        d1, d2 = json.loads(out1), json.loads(out2)
+        self.assertEqual((d1["outcome"], d2["outcome"]), ("ready", "ready"))
+        self.assertEqual(len(self.read("resume-calls").splitlines()), 1)
+        # Duplicate active work-id must be blocked without starting duplicate work.
+        dup = self.cli("acquire", "boat", "--purpose", "dup", "--work-id", "w-c1", "--pid", str(os.getpid()),
+                       "--json", config=cfg)
+        self.assertNotEqual(dup.returncode, 0)
+        self.assertEqual(json.loads(dup.stdout)["outcome"], "blocked")
+        # Release consumer 1 -> consumer 2 still holds a lease, so guard MUST NOT stop the VM.
+        ev1 = self.tmp / "ev1.log"
+        ev1.write_text("job1 ok\n")
+        rel1 = self.cli("release", "boat", "--lease", d1["leaseId"], "--status", "success",
+                        "--evidence", str(ev1), "--collected", "--json", config=cfg, now_ts=NOW + 10)
+        self.assertEqual(rel1.returncode, 0, rel1.stderr)
+        self.threads("completed")
+        self.cli("guard", config=cfg, now_ts=NOW + 1000)
+        self.assertEqual(self.read("stopped"), "")
+
+    def test_crashed_lease_reaped_blocks_premature_pause_and_prevents_duplication(self):
+        cfg = self.ondemand_cfg()
+        self.links(boat="unreachable", mini=None, boat_urls=["https://t3-boat-vm.example"])
+        acq = self.cli("acquire", "boat", "--purpose", "crash-job", "--work-id", "w-crash",
+                       "--pid", "999999999", "--json", config=cfg, now_ts=NOW)
+        self.assertEqual(acq.returncode, 0, acq.stderr)
+        self.threads("completed")
+        # Guard detects dead PID lease -> reaps it as interrupted/uncollected -> blocks auto-pause!
+        g1 = self.cli("guard", config=cfg, now_ts=NOW + 100)
+        self.assertIn("collection", g1.stderr.lower())
+        g2 = self.cli("guard", config=cfg, now_ts=NOW + 1000)
+        self.assertEqual(self.read("stopped"), "")
+        # Retrying same work-id without explicit override is blocked to prevent duplicate execution.
+        dup = self.cli("acquire", "boat", "--purpose", "crash-job", "--work-id", "w-crash",
+                       "--pid", str(os.getpid()), "--json", config=cfg, now_ts=NOW + 1010)
+        self.assertNotEqual(dup.returncode, 0)
+        self.assertEqual(json.loads(dup.stdout)["outcome"], "blocked")
+        results = json.loads(self.cli("results", "--worker", "boat", "--json", config=cfg).stdout)
+        self.assertTrue(any(r["workId"] == "w-crash" and r["outcome"] == "interrupted" and not r["collected"]
+                            for r in results))
+
+    def test_finite_ceiling_warns_early_and_refuses_extension_at_limit(self):
+        cfg = self.ondemand_cfg(maxSessionSeconds=7200, warnBeforeCeilingSeconds=1800, extendBelowSeconds=900)
+        self.links(boat="unreachable", mini=None, boat_urls=["https://t3-boat-vm.example"])
+        acq = self.cli("acquire", "boat", "--purpose", "long-job", "--pid", str(os.getpid()), "--json",
+                       config=cfg, now_ts=NOW)
+        self.assertEqual(acq.returncode, 0, acq.stderr)
+        lease_id = json.loads(acq.stdout)["leaseId"]
+        self.threads("running")
+        # At t=+3000s (stops in 600s, ceiling in 4200s): extends cleanly within ceiling!
+        self.boat(state="running", now_ts=NOW + 3000, stops_in=600)
+        self.cli("heartbeat", "boat", "--lease", lease_id, "--json", config=cfg, now_ts=NOW + 3000)
+        g1 = self.cli("guard", config=cfg, now_ts=NOW + 3000)
+        self.assertEqual(g1.returncode, 0, g1.stderr)
+        self.assertIn("--ttl 3600", self.read("extended"))
+        # At t=+5600s (1600s before 7200s ceiling -> inside 1800s warn window): emits pre-limit warning!
+        self.boat(state="running", now_ts=NOW + 5600, stops_in=1500)
+        self.cli("heartbeat", "boat", "--lease", lease_id, "--json", config=cfg, now_ts=NOW + 5600)
+        g2 = self.cli("guard", config=cfg, now_ts=NOW + 5600)
+        self.assertIn("ceiling", g2.stderr.lower())
+        # At t=+7200s (at ceiling, stops in 300s): REFUSES extension even though active!
+        (self.stub / "extended").unlink()
+        self.boat(state="running", now_ts=NOW + 7200, stops_in=300)
+        self.cli("heartbeat", "boat", "--lease", lease_id, "--json", config=cfg, now_ts=NOW + 7200)
+        g3 = self.cli("guard", config=cfg, now_ts=NOW + 7200)
+        self.assertEqual(self.read("extended"), "")
+        self.assertIn("ceiling", g3.stderr.lower())
+
+    def test_auto_pause_requires_controller_ownership_grace_global_idle_and_verified_collection(self):
+        cfg = self.ondemand_cfg(graceSeconds=600, autoStop=True)
+        self.links(boat="unreachable", mini=None, boat_urls=["https://t3-boat-vm.example"])
+        acq = self.cli("acquire", "boat", "--purpose", "build", "--work-id", "w-ok",
+                       "--pid", str(os.getpid()), "--json", config=cfg, now_ts=NOW)
+        self.assertEqual(acq.returncode, 0, acq.stderr)
+        lease_id = json.loads(acq.stdout)["leaseId"]
+        ev = self.tmp / "build.log"
+        ev.write_text("all tests passed\n")
+        rel = self.cli("release", "boat", "--lease", lease_id, "--status", "success",
+                       "--summary", "tests green", "--evidence", str(ev), "--collected", "--json",
+                       config=cfg, now_ts=NOW + 60)
+        self.assertEqual(rel.returncode, 0, rel.stderr)
+        # Active T3 thread keeps VM up.
+        self.threads("running")
+        self.boat(state="running", now_ts=NOW + 100, stops_in=3000)
+        self.cli("guard", config=cfg, now_ts=NOW + 100)
+        self.assertEqual(self.read("stopped"), "")
+        # Now globally idle: t=+200 starts grace timer (does not pause yet).
+        self.threads("completed")
+        self.boat(state="running", now_ts=NOW + 200, stops_in=2900)
+        self.cli("guard", config=cfg, now_ts=NOW + 200)
+        self.assertEqual(self.read("stopped"), "")
+        # t=+700 (500s < 600s grace): still does not pause.
+        self.boat(state="running", now_ts=NOW + 700, stops_in=2400)
+        self.cli("guard", config=cfg, now_ts=NOW + 700)
+        self.assertEqual(self.read("stopped"), "")
+        # t=+850 (650s >= 600s grace): pauses cleanly via boat stop!
+        self.boat(state="running", now_ts=NOW + 850, stops_in=2250)
+        self.cli("guard", config=cfg, now_ts=NOW + 850)
+        self.assertIn("bx_test", self.read("stopped"))
+        self.assertNotIn("--force", self.read("stopped"))
+        # Local results & evidence remain readable while VM is stopped & offline!
+        results = json.loads(self.cli("results", "--worker", "boat", "--json", config=cfg, now_ts=NOW + 900).stdout)
+        rec = next(r for r in results if r["workId"] == "w-ok")
+        self.assertEqual(rec["outcome"], "success")
+        self.assertTrue(rec["collected"])
+        self.assertTrue(Path(rec["evidencePath"]).is_file())
+        self.assertIn("all tests passed", Path(rec["evidencePath"]).read_text())
+
+    def test_collection_failure_blocks_auto_pause(self):
+        cfg = self.ondemand_cfg(graceSeconds=600, autoStop=True)
+        self.links(boat="unreachable", mini=None, boat_urls=["https://t3-boat-vm.example"])
+        acq = self.cli("acquire", "boat", "--purpose", "build", "--work-id", "w-colfail",
+                       "--pid", str(os.getpid()), "--json", config=cfg, now_ts=NOW)
+        lease_id = json.loads(acq.stdout)["leaseId"]
+        rel = self.cli("release", "boat", "--lease", lease_id, "--status", "success",
+                       "--collection-failed", "--collection-error", "rsync artifact fetch failed",
+                       "--json", config=cfg, now_ts=NOW + 60)
+        self.assertEqual(rel.returncode, 0, rel.stderr)
+        self.assertFalse(json.loads(rel.stdout)["collected"])
+        self.threads("completed")
+        self.boat(state="running", now_ts=NOW + 100, stops_in=3000)
+        self.cli("guard", config=cfg, now_ts=NOW + 100)
+        self.boat(state="running", now_ts=NOW + 900, stops_in=2200)
+        g = self.cli("guard", config=cfg, now_ts=NOW + 900)
+        self.assertEqual(self.read("stopped"), "")
+        self.assertIn("collection", g.stderr.lower())
+
+    def test_respects_manual_session_manual_stop_and_uncertain_state(self):
+        cfg = self.ondemand_cfg(graceSeconds=600, autoStop=True)
+        # 1. Manual session: VM was already running before controller arrived -> NEVER auto-stopped.
+        self.boat(state="running", now_ts=NOW, stops_in=3000)
+        self.links(boat="reachable", mini=None, boat_urls=["https://t3-boat-vm.example"])
+        acq = self.cli("acquire", "boat", "--purpose", "manual-use", "--pid", str(os.getpid()),
+                       "--json", config=cfg, now_ts=NOW)
+        self.assertEqual(acq.returncode, 0, acq.stderr)
+        d = json.loads(acq.stdout)
+        self.assertEqual(d["ownership"], "manual")
+        ev = self.tmp / "m.log"
+        ev.write_text("ok\n")
+        self.cli("release", "boat", "--lease", d["leaseId"], "--status", "success",
+                 "--evidence", str(ev), "--collected", "--json", config=cfg, now_ts=NOW + 30)
+        self.threads("completed")
+        self.cli("guard", config=cfg, now_ts=NOW + 100)
+        self.cli("guard", config=cfg, now_ts=NOW + 1200)
+        self.assertEqual(self.read("stopped"), "")
+        # 2. Manual stop: controller starts VM, then user stops it early -> controller respects it and refuses auto-wake!
+        self.boat(state="stopped", now_ts=NOW + 2000)
+        self.links(boat="unreachable", mini=None, boat_urls=["https://t3-boat-vm.example"])
+        acq2 = self.cli("acquire", "boat", "--purpose", "ctrl-job", "--pid", str(os.getpid()),
+                        "--json", config=cfg, now_ts=NOW + 2000)
+        self.assertEqual(acq2.returncode, 0, acq2.stderr)
+        self.assertEqual(json.loads(acq2.stdout)["ownership"], "controller")
+        # User stops VM manually at t=+2100 (well before expectedStopAt at +5600).
+        self.boat(state="stopped", now_ts=NOW + 2100)
+        self.links(boat="unreachable", mini=None, boat_urls=["https://t3-boat-vm.example"])
+        g_stop = self.cli("guard", config=cfg, now_ts=NOW + 2100)
+        self.assertIn("manual stop", g_stop.stderr.lower())
+        # Next automatic acquire must be blocked instead of fighting the user!
+        blocked = self.cli("acquire", "boat", "--purpose", "fight-user", "--pid", str(os.getpid()),
+                           "--json", config=cfg, now_ts=NOW + 2150)
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertEqual(json.loads(blocked.stdout)["outcome"], "blocked")
+        self.assertIn("manual stop", json.loads(blocked.stdout)["reason"].lower())
+        # Explicit --clear-manual-stop resumes cleanly when authorized.
+        resumed = self.cli("acquire", "boat", "--purpose", "authorized-again", "--clear-manual-stop",
+                           "--pid", str(os.getpid()), "--json", config=cfg, now_ts=NOW + 2200)
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        # 3. Uncertain state: threads unreadable -> NEVER pauses even past grace!
+        ev2 = self.tmp / "m2.log"
+        ev2.write_text("ok2\n")
+        self.cli("release", "boat", "--lease", json.loads(resumed.stdout)["leaseId"], "--status", "success",
+                 "--evidence", str(ev2), "--collected", "--json", config=cfg, now_ts=NOW + 2210)
+        (self.stub / "threads.out").write_text("not json\n")
+        self.boat(state="running", now_ts=NOW + 2300, stops_in=3000)
+        self.cli("guard", config=cfg, now_ts=NOW + 2300)
+        self.boat(state="running", now_ts=NOW + 3200, stops_in=2100)
+        self.cli("guard", config=cfg, now_ts=NOW + 3200)
+        self.assertEqual(self.read("stopped"), "")
+
+    def test_auto_stop_switch_can_be_disabled_reversibly(self):
+        cfg = self.ondemand_cfg(graceSeconds=60, autoStop=False)
+        self.links(boat="unreachable", mini=None, boat_urls=["https://t3-boat-vm.example"])
+        acq = self.cli("acquire", "boat", "--purpose", "build", "--pid", str(os.getpid()),
+                       "--json", config=cfg, now_ts=NOW)
+        ev = self.tmp / "ok.log"
+        ev.write_text("ok\n")
+        self.cli("release", "boat", "--lease", json.loads(acq.stdout)["leaseId"], "--status", "success",
+                 "--evidence", str(ev), "--collected", "--json", config=cfg, now_ts=NOW + 10)
+        self.threads("completed")
+        self.boat(state="running", now_ts=NOW + 20, stops_in=3000)
+        self.cli("guard", config=cfg, now_ts=NOW + 20)
+        self.boat(state="running", now_ts=NOW + 500, stops_in=2500)
+        self.cli("guard", config=cfg, now_ts=NOW + 500)
+        self.assertEqual(self.read("stopped"), "")
+
     def test_only_plain_boat_reads_and_resume(self):
         source = SCRIPT.read_text()
-        # The only Boat commands are reads and a plain resume, which keeps the sandbox auto-stop.
+        # Only safe Boat lifecycle commands are permitted; never delete, new, --no-auto-stop, or stop --force.
         self.assertEqual(set(re.findall(r'\[BOAT, "([a-z-]+)"', source)),
-                         {"info", "limits", "resume", "exec", "extend"})
+                         {"info", "limits", "resume", "exec", "extend", "stop"})
         self.assertNotIn("no-auto-stop", source)
+        self.assertNotIn('"--force"', source)
 
 
 def remote_template(name):

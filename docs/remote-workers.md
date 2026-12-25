@@ -69,19 +69,18 @@ A mismatch keeps SSH blocked. `t3-workers pin-host-key NAME` runs the same check
 
 ## What agents do on their own
 
-An agent may run `t3-workers start NAME` when heavy work needs a stopped Boat worker. The same plan and pace checks apply.
-It may then send a delegate there, or propose a move of its own thread with `t3_thread_handoff`.
-T3 asks the owner to confirm every thread move on a card. No agent can accept that card, so moves stay owner-confirmed.
-A delegate needs no card. Its result comes back to the parent thread on this PC.
+An agent may acquire a coordinated lease with `t3-workers acquire NAME --purpose PURPOSE --work-id ID --json` (or `t3-workers start NAME`) when heavy work needs a stopped Boat worker. The same plan, pace and authorization checks apply.
+After a resume, the controller never treats Boat `running` alone as ready: it waits with bounded exponential backoff until T3 answers and confirms the configured `environmentId` and `expectedUrl` (and pins the host key when `pinHostKey` is enabled).
+If readiness, identity, pace, or manual-stop rules refuse a wake, the command exits non-zero with `outcome: "blocked"` (never `success`) and stores a local record readable while the VM is offline.
+Concurrent consumers share one start lock so only one resume runs, duplicate `workId` requests are blocked instead of duplicating work, and dead or expired leases are reaped as `interrupted` without rerunning blind.
+Consumers extend long work with `t3-workers heartbeat NAME --lease ID` and finish with `t3-workers release NAME --lease ID --status success|blocked|failed|interrupted --evidence FILE --collected`, persisting minimal results and evidence under `~/.local/state/t3-workers/results/` (`t3-workers results` reads them offline).
 
-`t3-workers guard` runs every two minutes from its own `t3-workers-guard.timer`, so a long queue run never delays it. It reads each running Boat worker's stop time and its T3 threads.
+`t3-workers guard` runs every two minutes from its own `t3-workers-guard.timer`, so a long queue run never delays it. It reads each running Boat worker's stop time, local leases, queue jobs and T3 threads (re-pinning a verified host key if needed).
 The `projects` list on the worker names the project folders whose threads it reads.
-Jobs that run there or wait on it after a lost link count as work. When active threads or jobs remain and the stop is less than `guard.extendBelowSeconds` away, it extends the lifetime.
-The extension follows the same pace, reservation and billing checks as a start.
-An idle worker stops on time and saves the plan.
-An extension also needs `minIncludedHours` left. A failed or timed-out extension keeps its reservation.
-When the pace, the plan or the switch cannot keep busy work on, or the worker's state cannot be read, `guard` warns by desktop notification and in
-`~/.local/state/t3-workers/guard.log`. Agents then bring the work back before the stop with `t3-workers fetch` or a pushed branch.
+Active leases, threads, or jobs keep the worker alive with finite TTL extensions (`boat extend --ttl`, never `--no-auto-stop`) when less than `guard.extendBelowSeconds` remains, inside both the plan pace and the configurable session ceiling (`guard.maxSessionSeconds`).
+Before reaching `maxSessionSeconds` (within `guard.warnBeforeCeilingSeconds`), `guard` warns in `~/.local/state/t3-workers/guard.log` and by desktop notification, and refuses further extensions once the ceiling is reached.
+When `guard.autoStop` is true, `guard` pauses (`boat stop`, never `--force` or `delete`) only a VM that the controller itself started, and only after `guard.graceSeconds` of confirmed global idleness (zero leases, zero jobs, zero active T3 threads) and verified local collection.
+Manual sessions (already running before the controller arrived), manual stops (stopped early outside the controller — cleared only explicitly with `--clear-manual-stop`), unverified collection failures, and uncertain states (unreadable Boat info or threads) are respected and never auto-paused or fought.
 A stopped sandbox keeps its disk for 14 days. `t3-workers start NAME` brings it back to recover work or data.
 
 ## Bringing work back
@@ -136,7 +135,9 @@ Retire Boat by removing its row and the `ephemeral` block, then stop the sandbox
 ## Rollback
 
 Set `"allowStarts": false` to stop every Boat resume and every fresh sandbox at once.
+Set `"guard": {"autoStop": false}` to disable automatic pausing of idle controller-started VMs.
+Set `BOAT_DEV_CONTROLLER=0` in the shell or `~/.config/boat-dev.env` to bypass controller lease management in `boat-dev`.
 Run `systemctl --user disable --now t3-workers-queue.timer t3-workers-guard.timer` to stop the automatic runs.
 Delete `~/.config/t3-workers.json` to route nothing. Running jobs finish.
-Queued jobs and snapshots stay in `~/.local/state/t3-workers` until `queue run` or `queue remove`.
+Queued jobs, local results and snapshots stay in `~/.local/state/t3-workers` until removed.
 Remove the tool with `chezmoi forget ~/.local/bin/t3-workers` and delete the file.

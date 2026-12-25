@@ -1,0 +1,426 @@
+#!/usr/bin/env bash
+# boat-dev: offload heavy builds and tests to the hardened t3-boat-vm (default), an SSH Mini PC,
+# or explicit ephemeral Boat.dev sandboxes.
+#
+# Config file (optional): ~/.config/boat-dev.env
+#   BOAT_DEV_BACKEND=ssh           # ssh (default: t3-boat-vm or Mini PC) | boat (ephemeral VMs)
+#   BOAT_DEV_SSH_HOST=t3-boat-vm   # Switch to 'minipc' when your Mini PC arrives (~Jan 11)
+#   BOAT_DEV_SSH_ROOT=~/offload    # Remote workspace root
+#   BOAT_DEV_SNAPSHOT=dev-base     # Required Boat.dev named snapshot when backend=boat
+#   BOAT_DEV_TYPE=large            # VM size for backend=boat: large | default | small
+#
+# Usage:
+#   boat-dev init-snapshot [name]
+#   boat-dev run [--dir DIR] [--backend ssh|boat] [--type TYPE] [--snapshot NAME] [--allow-direct-egress] [--timeout SECS] -- <cmd...>
+#   boat-dev batch <jobs.tsv> [--backend ssh|boat] [--type TYPE] [--concurrency N] [--snapshot NAME] [--allow-direct-egress]
+#       jobs.tsv lines: <dir><TAB><command>
+#   boat-dev status
+set -euo pipefail
+
+# shellcheck source=/dev/null
+[ -f "${HOME}/.config/boat-dev.env" ] && source "${HOME}/.config/boat-dev.env"
+
+BACKEND="${BOAT_DEV_BACKEND:-ssh}"
+SSH_HOST="${BOAT_DEV_SSH_HOST:-t3-boat-vm}"
+SSH_ROOT="${BOAT_DEV_SSH_ROOT:-offload}"
+DEFAULT_SNAPSHOT="${BOAT_DEV_SNAPSHOT:-dev-base}"
+DEFAULT_TYPE="${BOAT_DEV_TYPE:-large}"
+FLUTTER_VERSIONS="${BOAT_DEV_FLUTTER_VERSIONS:-3.47.7 3.41.6 3.35.4 stable}"
+CONTROLLER_MODE="${BOAT_DEV_CONTROLLER:-auto}"
+CONTROLLER_WORKER="${BOAT_DEV_WORKER:-boat}"
+T3_WORKERS_BIN="${BOAT_DEV_T3_WORKERS:-t3-workers}"
+T3_WORKERS_CFG="${T3_WORKERS_CONFIG:-${HOME}/.config/t3-workers.json}"
+HEARTBEAT_INTERVAL="${BOAT_DEV_HEARTBEAT_SECS:-60}"
+
+die() { echo "boat-dev: $*" >&2; exit 2; }
+
+controller_enabled() {
+  case "${CONTROLLER_MODE,,}" in
+    0|off|false|no) return 1 ;;
+  esac
+  command -v "$T3_WORKERS_BIN" >/dev/null 2>&1 || return 1
+  [ -f "$T3_WORKERS_CFG" ] || return 1
+  jq -e --arg w "$CONTROLLER_WORKER" --arg h "$SSH_HOST" '
+    (.workers // []) | any(.name == $w and .sshHost == $h)
+  ' "$T3_WORKERS_CFG" >/dev/null 2>&1
+}
+
+boat_signed_in() {
+  command -v boat >/dev/null 2>&1 || return 1
+  local st
+  st=$(boat status --no-update 2>/dev/null || true)
+  [[ -n "$st" && "$st" != *"signed out"* && "$st" != *"| no plan |"* ]]
+}
+
+snapshot_exists() {
+  local name="$1"
+  boat snapshots --no-update --json 2>/dev/null | jq -e --arg n "$name" '
+    (.named // []) | any(.name == $n and .status == "ready")
+  ' >/dev/null 2>&1
+}
+
+cmd_init_snapshot() {
+  local snap="${1:-$DEFAULT_SNAPSHOT}"
+  boat_signed_in || die "not signed in to boat.dev; run 'boat login'"
+  echo "boat-dev: creating hardened large builder sandbox for snapshot '$snap'..." >&2
+
+  local id
+  id=$(boat new --no-update --type large --ttl 3600 --inbound boat-only --no-monitoring --no-env --name "init-${snap}-$$" --json \
+    | jq -r '.sandbox.id // .id // empty' | head -n 1)
+  [ -n "$id" ] && [ "$id" != "null" ] || die "failed to create builder sandbox"
+
+  CLEANUP_ID="$id"
+  trap '[ -n "${CLEANUP_ID:-}" ] && boat delete --no-update --yes "$CLEANUP_ID" >/dev/null 2>&1 || true' EXIT
+
+  echo "boat-dev: provisioning FVM, Flutter (${FLUTTER_VERSIONS}), and dev tools in $id..." >&2
+  boat exec --no-update "$id" --timeout 1800 -- bash -lc "
+    set -euo pipefail
+    export DEBIAN_FRONTEND=noninteractive
+    sudo apt-get update -qq
+    sudo apt-get install -y -qq rsync jq ripgrep shellcheck xz-utils zip unzip libglu1-mesa clang cmake ninja-build pkg-config libgtk-3-dev >/dev/null
+
+    if ! command -v fvm >/dev/null 2>&1; then
+      curl -fsSL https://fvm.app/install.sh | bash
+    fi
+
+    export PATH=\"\$HOME/fvm/bin:\$HOME/fvm/default/bin:\$HOME/.pub-cache/bin:\$HOME/.local/bin:/usr/local/bin:\$PATH\"
+
+    cat << 'PROFILE' | sudo tee /etc/profile.d/dev-base.sh >/dev/null
+export FVM_CACHE_PATH=\"\$HOME/fvm\"
+export PATH=\"\$HOME/fvm/bin:\$HOME/fvm/default/bin:\$HOME/.pub-cache/bin:\$HOME/.local/bin:/usr/local/bin:\$PATH\"
+PROFILE
+    grep -q 'dev-base.sh' \"\$HOME/.bashrc\" 2>/dev/null || echo 'source /etc/profile.d/dev-base.sh' >> \"\$HOME/.bashrc\"
+
+    for ver in ${FLUTTER_VERSIONS}; do
+      echo \"==> fvm install \$ver\"
+      fvm install \"\$ver\"
+      \"\$HOME/fvm/versions/\$ver/bin/flutter\" config --no-analytics --suppress-analytics >/dev/null 2>&1 || true
+      \"\$HOME/fvm/versions/\$ver/bin/flutter\" --version >/dev/null
+    done
+
+    first_ver=\"\$(echo '${FLUTTER_VERSIONS}' | awk '{print \$1}')\"
+    fvm global \"\$first_ver\" >/dev/null 2>&1 || true
+
+    if command -v uv >/dev/null 2>&1; then
+      uv tool install --quiet pytest || true
+    fi
+  " >&2
+
+  echo "boat-dev: saving named snapshot '$snap'..." >&2
+  boat snapshot --no-update "$id" "$snap" >&2
+  echo "Snapshot '$snap' ready."
+}
+
+run_ssh() {
+  local dir="$1" cmd="$2"
+  [ -n "$SSH_HOST" ] || die "BOAT_DEV_SSH_HOST is not set (configure ~/.config/boat-dev.env)"
+  local root_rel="${SSH_ROOT#\~/}"
+  root_rel="${root_rel#/}"
+
+  local ssh_extra=() lease_id="" ev_file="" hb_pid="" use_ctrl=0
+  local run_rc=0 released=0
+
+  if controller_enabled; then
+    use_ctrl=1
+    local work_id acq_json acq_rc known_hosts host_alias
+    work_id="${BOAT_DEV_WORK_ID:-boat-dev-$(date +%s)-$$-${RANDOM}}"
+    set +e
+    acq_json=$("$T3_WORKERS_BIN" acquire "$CONTROLLER_WORKER" --purpose "boat-dev" --work-id "$work_id" --pid "$$" --json)
+    acq_rc=$?
+    set -e
+    if [ "$acq_rc" -ne 0 ]; then
+      local reason
+      reason=$(printf '%s' "$acq_json" | jq -r '.reason // "blocked by local controller"' 2>/dev/null || echo "blocked by local controller")
+      echo "boat-dev: blocked ($reason)" >&2
+      return "$acq_rc"
+    fi
+    lease_id=$(printf '%s' "$acq_json" | jq -r '.leaseId // empty')
+    known_hosts=$(printf '%s' "$acq_json" | jq -r '.knownHosts // empty')
+    host_alias=$(printf '%s' "$acq_json" | jq -r '.hostKeyAlias // empty')
+    ssh_extra=(-o BatchMode=yes -o ConnectTimeout=10)
+    if [ -n "$known_hosts" ] && [ -n "$host_alias" ]; then
+      ssh_extra+=(-o "UserKnownHostsFile=${known_hosts}" -o StrictHostKeyChecking=yes -o "HostKeyAlias=${host_alias}")
+    fi
+    ev_file=$(mktemp "${TMPDIR:-/tmp}/boat-dev-ev.XXXXXX")
+    (
+      while true; do
+        sleep "$HEARTBEAT_INTERVAL"
+        "$T3_WORKERS_BIN" heartbeat "$CONTROLLER_WORKER" --lease "$lease_id" --json >/dev/null 2>&1 || break
+      done
+    ) &
+    hb_pid=$!
+  fi
+
+  release_controller() {
+    local rc="$1" st_name="success"
+    [ "$use_ctrl" -eq 1 ] && [ "$released" -eq 0 ] || return 0
+    released=1
+    if [ -n "$hb_pid" ]; then
+      kill "$hb_pid" >/dev/null 2>&1 || true
+      wait "$hb_pid" 2>/dev/null || true
+    fi
+    if [ "$rc" -eq 0 ]; then
+      st_name="success"
+    elif [ "$rc" -eq 130 ] || [ "$rc" -eq 143 ]; then
+      st_name="interrupted"
+    else
+      st_name="failed"
+    fi
+    if [ -n "$ev_file" ] && [ -f "$ev_file" ]; then
+      "$T3_WORKERS_BIN" release "$CONTROLLER_WORKER" --lease "$lease_id" \
+        --status "$st_name" --exit-code "$rc" --summary "boat-dev: ${dir} :: ${cmd:0:120}" \
+        --evidence "$ev_file" --collected --json >/dev/null 2>&1 || true
+      rm -f "$ev_file"
+    else
+      "$T3_WORKERS_BIN" release "$CONTROLLER_WORKER" --lease "$lease_id" \
+        --status "$st_name" --exit-code "$rc" --summary "boat-dev: ${dir} :: ${cmd:0:120}" \
+        --collection-failed --collection-error "local evidence file missing" --json >/dev/null 2>&1 || true
+    fi
+  }
+  trap 'release_controller 143' INT TERM
+
+  local ssh_cmd_str="ssh"
+  if [ "${#ssh_extra[@]}" -gt 0 ]; then
+    local opt
+    for opt in "${ssh_extra[@]}"; do
+      ssh_cmd_str+=" $(printf '%q' "$opt")"
+    done
+  fi
+
+  set +e
+  if [ "$dir" = "none" ]; then
+    if [ "$use_ctrl" -eq 1 ]; then
+      # shellcheck disable=SC2029
+      ssh "${ssh_extra[@]}" "$SSH_HOST" "bash -lc $(printf '%q' "$cmd")" 2>&1 | tee "$ev_file"
+      run_rc=${PIPESTATUS[0]}
+    else
+      # shellcheck disable=SC2029
+      ssh "$SSH_HOST" "bash -lc $(printf '%q' "$cmd")"
+      run_rc=$?
+    fi
+  else
+    local abs_dir base hash remote_rel
+    abs_dir=$(realpath "$dir")
+    base=$(basename "$abs_dir")
+    hash=$(printf '%s' "$abs_dir" | sha256sum | cut -c1-8)
+    remote_rel="${root_rel}/${base}-${hash}"
+
+    # shellcheck disable=SC2029
+    ssh "${ssh_extra[@]}" "$SSH_HOST" "mkdir -p -- $(printf '%q' "${remote_rel}")"
+    run_rc=$?
+
+    if [ "$run_rc" -eq 0 ]; then
+      local rsync_args=(
+        -az --delete
+        -e "$ssh_cmd_str"
+        --exclude='.git'
+        --exclude='node_modules'
+        --exclude='.dart_tool'
+        --exclude='build'
+        --exclude='.venv'
+        --exclude='__pycache__'
+        --exclude='.env'
+        --exclude='.env.*'
+        --exclude='.envrc'
+        --exclude='*.pem'
+        --exclude='*.key'
+        --exclude='*secret*'
+        --exclude='*credentials*'
+      )
+      [ -f "${abs_dir}/.gitignore" ] && rsync_args+=(--filter=':- .gitignore')
+
+      rsync "${rsync_args[@]}" "${abs_dir}/" "${SSH_HOST}:${remote_rel}/"
+      run_rc=$?
+    fi
+    if [ "$run_rc" -eq 0 ]; then
+      if [ "$use_ctrl" -eq 1 ]; then
+        # shellcheck disable=SC2029
+        ssh "${ssh_extra[@]}" "$SSH_HOST" "cd -- $(printf '%q' "${remote_rel}") && bash -lc $(printf '%q' "$cmd")" 2>&1 | tee "$ev_file"
+        run_rc=${PIPESTATUS[0]}
+      else
+        # shellcheck disable=SC2029
+        ssh "$SSH_HOST" "cd -- $(printf '%q' "${remote_rel}") && bash -lc $(printf '%q' "$cmd")"
+        run_rc=$?
+      fi
+    fi
+  fi
+  set -e
+  trap - INT TERM
+  release_controller "$run_rc"
+  return "$run_rc"
+}
+
+cmd_run() {
+  local vm_type="$DEFAULT_TYPE" dir="." snap="$DEFAULT_SNAPSHOT" backend="$BACKEND" timeout="" allow_direct=0
+  local env_args=()
+
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --type) vm_type="$2"; shift 2 ;;
+      --dir) dir="$2"; shift 2 ;;
+      --snapshot) snap="$2"; shift 2 ;;
+      --backend) backend="$2"; shift 2 ;;
+      --timeout) timeout="$2"; shift 2 ;;
+      --allow-direct-egress) allow_direct=1; shift ;;
+      -e|--env) env_args+=(-e "$2"); shift 2 ;;
+      --) shift; break ;;
+      -*) die "unknown option: $1" ;;
+      *) break ;;
+    esac
+  done
+
+  [ $# -gt 0 ] || die "missing command; usage: boat-dev run [options] -- <cmd...>"
+
+  local cmd_str=""
+  if [ $# -eq 1 ]; then
+    cmd_str="$1"
+  else
+    printf -v cmd_str '%q ' "$@"
+    cmd_str="${cmd_str% }"
+  fi
+
+  if [ "$backend" = "ssh" ]; then
+    run_ssh "$dir" "$cmd_str"
+    return
+  fi
+
+  [ "$backend" = "boat" ] || die "invalid backend '$backend' (use ssh or boat)"
+  [ "$allow_direct" -eq 1 ] || die "ephemeral Boat sandboxes do NOT use your Tailscale Exit Node (they egress via Boat IP). Use default '--backend ssh' (t3-boat-vm) or pass --allow-direct-egress for non-sensitive builds."
+  boat_signed_in || die "not signed in to boat.dev; run 'boat login'"
+  if [ -z "$snap" ] || ! snapshot_exists "$snap"; then
+    die "snapshot '$snap' not found or not ready; refusing to fall back to an uncached base VM"
+  fi
+
+  local id
+  id=$(boat new --no-update --from "$snap" --type "$vm_type" --ttl "${timeout:-3600}" --inbound boat-only --no-monitoring --no-env --no-snapshots --name "run-$(date +%Y%m%d-%H%M%S)-$$" --json "${env_args[@]}" \
+    | jq -r '.sandbox.id // .id // empty' | head -n 1)
+  [ -n "$id" ] && [ "$id" != "null" ] || die "failed to create hardened ephemeral sandbox"
+
+  CLEANUP_ID="$id"
+  trap '[ -n "${CLEANUP_ID:-}" ] && boat delete --no-update --yes "$CLEANUP_ID" >/dev/null 2>&1 || true' EXIT
+
+  local workdir="/home/user"
+  if [ -n "$dir" ] && [ "$dir" != "none" ]; then
+    local abs_dir base
+    abs_dir=$(realpath "$dir")
+    base=$(basename "$abs_dir")
+    # Push tracked/clean files via tar over boat exec stdin, excluding secrets and ignored build artifacts
+    boat exec --no-update "$id" -- mkdir -p "/home/user/${base}"
+    local tar_excludes=(
+      --exclude='.git'
+      --exclude='node_modules'
+      --exclude='.dart_tool'
+      --exclude='build'
+      --exclude='.venv'
+      --exclude='__pycache__'
+      --exclude='.env'
+      --exclude='.env.*'
+      --exclude='.envrc'
+      --exclude='*.pem'
+      --exclude='*.key'
+      --exclude='*secret*'
+      --exclude='*credentials*'
+    )
+    tar -cf - "${tar_excludes[@]}" -C "$abs_dir" . | boat exec --no-update "$id" -- tar -xf - -C "/home/user/${base}"
+    workdir="/home/user/${base}"
+  fi
+
+  local exec_args=(--no-update "$id" --cwd "$workdir")
+  [ -n "$timeout" ] && exec_args+=(--timeout "$timeout")
+  boat exec "${exec_args[@]}" -- bash -lc "source /etc/profile.d/dev-base.sh 2>/dev/null || true; ${cmd_str}"
+}
+
+cmd_batch() {
+  [ $# -ge 1 ] || die "usage: boat-dev batch <jobs.tsv> [--backend ssh|boat] [--type TYPE] [--concurrency N] [--snapshot NAME] [--allow-direct-egress]"
+  local jobs_file="$1" vm_type="$DEFAULT_TYPE" conc=4 snap="$DEFAULT_SNAPSHOT" backend="$BACKEND" allow_direct=0
+  shift
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --type) vm_type="$2"; shift 2 ;;
+      --concurrency) conc="$2"; shift 2 ;;
+      --snapshot) snap="$2"; shift 2 ;;
+      --backend) backend="$2"; shift 2 ;;
+      --allow-direct-egress) allow_direct=1; shift ;;
+      *) die "unknown option: $1" ;;
+    esac
+  done
+
+  local extra_flags=()
+  [ "$allow_direct" -eq 1 ] && extra_flags+=(--allow-direct-egress)
+
+  local running=0 failed=0 idx=0
+  while IFS=$'\t' read -r dir cmd || [ -n "${dir:-}" ]; do
+    [[ -z "${dir:-}" || "$dir" == \#* ]] && continue
+    while [ "$running" -ge "$conc" ]; do
+      wait -n || failed=$((failed + 1))
+      running=$((running - 1))
+    done
+    idx=$((idx + 1))
+    (
+      echo "[job $idx] $dir :: $cmd" >&2
+      boat-dev run --backend "$backend" --type "$vm_type" --snapshot "$snap" "${extra_flags[@]}" --dir "$dir" -- "$cmd"
+    ) &
+    running=$((running + 1))
+  done < "$jobs_file"
+
+  while [ "$running" -gt 0 ]; do
+    wait -n || failed=$((failed + 1))
+    running=$((running - 1))
+  done
+  [ "$failed" -eq 0 ] || die "$failed batch job(s) failed"
+}
+
+cmd_status() {
+  echo "Backend:    $BACKEND"
+  echo "SSH host:   $SSH_HOST (~/$SSH_ROOT)"
+  echo "Snapshot:   $DEFAULT_SNAPSHOT (type=$DEFAULT_TYPE)"
+  if controller_enabled; then
+    echo "Controller: $T3_WORKERS_BIN (worker=$CONTROLLER_WORKER, disable with BOAT_DEV_CONTROLLER=0)"
+  else
+    echo "Controller: disabled ($CONTROLLER_MODE)"
+  fi
+  echo "---"
+  if [ "$BACKEND" = "ssh" ]; then
+    if controller_enabled; then
+      "$T3_WORKERS_BIN" status 2>&1 || true
+      echo "--- Recent local results (offline-readable) ---"
+      "$T3_WORKERS_BIN" results --worker "$CONTROLLER_WORKER" --limit 5 2>&1 || true
+    else
+      ssh -o ConnectTimeout=5 "$SSH_HOST" "hostname; uptime; free -h | head -2" 2>&1 || true
+    fi
+  else
+    boat limits --no-update 2>&1 || true
+    boat snapshots --no-update --json 2>/dev/null | jq -r '.named[]? | "\(.name)\t\(.status)\t\(.type)"' || true
+  fi
+}
+
+case "${1:-}" in
+  init-snapshot) shift; cmd_init_snapshot "$@" ;;
+  run) shift; cmd_run "$@" ;;
+  batch) shift; cmd_batch "$@" ;;
+  status) shift; cmd_status "$@" ;;
+  agent) die "'boat-dev agent' (hosted boat prompt) was removed for security. Run agents through T3 Code on t3-boat-vm (Claude/Codex via CLIProxyAPI)." ;;
+  *)
+    cat << 'USAGE'
+boat-dev — Offload heavy builds and tests to t3-boat-vm / Mini PC (default) or ephemeral Boat VMs
+
+Commands:
+  boat-dev run [--dir DIR] [--backend ssh|boat] [--allow-direct-egress] -- <cmd...>
+      Default backend=ssh sends builds to t3-boat-vm (Exit Node + killswitch + zero secrets).
+      Ephemeral backend=boat enforces --inbound boat-only --no-monitoring --no-env --no-snapshots
+      and requires --allow-direct-egress (since ephemeral VMs do not join Tailscale).
+  boat-dev batch <jobs.tsv> [--backend ssh|boat] [--concurrency N]
+      Run N parallel jobs from jobs.tsv (<dir><TAB><command>).
+  boat-dev init-snapshot [name]
+      Build/refresh cached Boat.dev snapshot (default: dev-base) with hardened flags.
+  boat-dev status
+      Show active backend and target host health.
+
+Mini PC migration (~Jan 11):
+  Create ~/.config/boat-dev.env with:
+    BOAT_DEV_BACKEND=ssh
+    BOAT_DEV_SSH_HOST=minipc
+USAGE
+    exit 1
+    ;;
+esac
