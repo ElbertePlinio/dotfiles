@@ -33,6 +33,9 @@ export PATH="$PNPM_HOME:$PATH"
 export BUN_INSTALL="$HOME/.bun"
 export PATH="$BUN_INSTALL/bin:$PATH"
 export CHROME_EXECUTABLE=/usr/bin/google-chrome-stable
+# See ~/.config/environment.d/80-dev-tool-path.conf.
+export FVM_USE_GIT_CACHE=false
+export FVM_GIT_CACHE_PATH="$HOME/fvm/no-git-cache"
 
 # Standalone Android SDK + OpenJDK 21 (no Android Studio IDE / bundled JBR needed)
 if [[ -d /usr/lib/jvm/java-21-openjdk ]]; then

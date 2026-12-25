@@ -4,6 +4,10 @@ PATH=${HOME}/.local/share/mise/shims:${HOME}/.bun/bin:${HOME}/.grok/bin:${HOME}/
 BUN_INSTALL=${HOME}/.bun
 PNPM_HOME=${HOME}/.local/share/pnpm
 CHROME_EXECUTABLE=/usr/bin/google-chrome-stable
+# fvm runs git fsck on its Git cache in every command, even with the cache off.
+# The path must not exist. FVM_USE_GIT_CACHE=false stops installs from creating it.
+FVM_USE_GIT_CACHE=false
+FVM_GIT_CACHE_PATH=${HOME}/fvm/no-git-cache
 {{- if stat "/usr/lib/jvm/java-21-openjdk" }}
 JAVA_HOME=/usr/lib/jvm/java-21-openjdk
 {{- end }}
