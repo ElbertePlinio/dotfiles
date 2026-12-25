@@ -155,13 +155,13 @@ class Panel:
         self.guard()
         return self.tool("take_snapshot")["snapshot"]
 
-    def wait(self, label, seconds=12):
+    def wait(self, *labels, seconds=12, message="Painel inesperado. Confira o login e a conversa no PiP."):
         end = time.monotonic() + seconds
         while True:
             snapshot = self.snapshot()
-            if label in snapshot:
+            if all(label in snapshot for label in labels):
                 return snapshot
-            require(time.monotonic() < end, "Painel inesperado. Confira o login e a conversa no PiP.")
+            require(time.monotonic() < end, message)
             time.sleep(1)
 
     @staticmethod
@@ -252,6 +252,15 @@ def check_ci(cfg):
     print(f"Mac pronto para CI {event[0]}, tentativa {event[1]}.")
 
 
+def chat_ready(panel, env):
+    """Return a snapshot of the expected chat. The composer can render before the rest of the page."""
+    labels = ('region "Chat transcript"', "\n" + env + "\n")
+    snap = panel.composer()
+    if all(label in snap for label in labels):
+        return snap
+    return panel.wait(*labels, message="O ambiente do chat mudou.")
+
+
 def wake(cfg, recheck=None, event=None):
     target = cfg["current"]
     check_default(target)
@@ -266,14 +275,10 @@ def wake(cfg, recheck=None, event=None):
         require(time.time() < target["due"] or cfg.get("pending"), "Use brontes-mac cycle para iniciar a troca.")
         panel = Panel(cfg)
         panel.open(target["url"])
-        snap = panel.composer()
-        require('region "Chat transcript"' in snap and "\n" + cfg["env"] + "\n" in snap,
-                "O ambiente do chat mudou.")
+        snap = chat_ready(panel, cfg["env"])
         if recheck:
             recheck()  # No network calls between filling the composer and reserving the click.
-            snap = panel.composer()
-            require('region "Chat transcript"' in snap and "\n" + cfg["env"] + "\n" in snap,
-                    "O ambiente do chat mudou.")
+            snap = chat_ready(panel, cfg["env"])
         def mark():
             if event:
                 cfg["ci"]["handled"] = event

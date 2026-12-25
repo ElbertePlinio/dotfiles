@@ -126,6 +126,53 @@ class Rotation(unittest.TestCase):
             self.restart()
         self.panel.send.assert_called_once()
 
+    def wake_on(self, *pages, recheck=None):
+        """Wake through a real Panel whose snapshots come from pages. The last one repeats."""
+        self.old['due'], self.old['sent'] = 20000, 0
+        clock = iter(range(0, 100000, 5))
+        self.testtime.monotonic.side_effect = lambda: next(clock)
+        panel = object.__new__(mac['Panel'])
+        left = list(pages)
+        panel.open = Mock()
+        panel.snapshot = Mock(side_effect=lambda: left.pop(0) if len(left) > 1 else left[0])
+        panel.send = Mock(side_effect=lambda snap, prompt, before: before())
+        with patch.dict(run, Panel=Mock(return_value=panel)), self.assertRaises(STOP) as stop:
+            run['wake'](self.cfg, recheck)
+        return panel, str(stop.exception)
+
+    def test_wake_waits_for_a_page_that_is_still_loading(self):
+        shell = 'button "Automations"\ntextbox "Prompt"\n'
+        chat = shell + 'region "Chat transcript"\n'
+        full = chat + 'pickforge-mac\n'
+        for recheck in (None, Mock()):
+            first = [] if recheck is None else [full, full]  # Only the second check meets a cold page.
+            panel, _ = self.wake_on(*first, shell, shell, chat, full, recheck=recheck)
+            panel.send.assert_called_once()
+            self.assertEqual(panel.send.call_args.args[0], full)
+
+    def test_wake_needs_the_whole_chat_in_one_snapshot_before_one_deadline(self):
+        shell = 'button "Automations"\ntextbox "Prompt"\n'
+        chat = shell + 'region "Chat transcript"\n'
+        full = chat + 'pickforge-mac\n'
+        panel, _ = self.wake_on(shell, shell, chat, shell + 'pickforge-mac\n', full)  # The transcript flickers.
+        panel.send.assert_called_once()
+        self.assertEqual(panel.send.call_args.args[0], full)
+        panel, message = self.wake_on(shell, shell, shell, shell, chat)  # The label never comes.
+        panel.send.assert_not_called()
+        self.assertEqual(message, 'O ambiente do chat mudou.')
+        self.assertEqual(panel.snapshot.call_count, 5)  # Two for the composer and one 12 s wait.
+
+    def test_wake_never_prompts_a_different_environment(self):
+        shell = 'button "Automations"\ntextbox "Prompt"\n'
+        full = shell + 'region "Chat transcript"\npickforge-mac\n'
+        others = (shell, shell + 'pickforge-mac\n', full.replace('pickforge-mac', 'other-mac'),
+                  full.replace('pickforge-mac', 'pickforge-mac-2'))
+        for other in others:
+            for first, recheck in (([], None), ([full, full], Mock())):
+                with self.subTest(other=other, recheck=bool(recheck)):
+                    panel, message = self.wake_on(*first, other, recheck=recheck)
+                    panel.send.assert_not_called()
+                    self.assertEqual(message, 'O ambiente do chat mudou.')
 
     def test_current_main_failure_once_even_after_lost_receipt(self):
         self.old['due'] = 20000
