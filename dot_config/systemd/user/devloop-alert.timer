@@ -1,0 +1,10 @@
+[Unit]
+Description=Check default branches for new CI failures
+
+[Timer]
+OnBootSec=3min
+OnUnitInactiveSec=3min
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target

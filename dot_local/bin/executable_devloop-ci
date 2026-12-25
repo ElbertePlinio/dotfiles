@@ -914,6 +914,8 @@ def attempt(record, pr, retry):
     # posted on a PR stays until a retry, so polls do not repeat it.
     absent = result.pop("unavailable", False)
     result["reported"] = not absent or publish
+    if not result["reported"]:
+        result["state"] = "waiting"
     return result
 
 
@@ -931,7 +933,7 @@ def run_targets(path, record, retry=False):
     results = record["results"]
     results["main"] = attempt(record, None, retry)
     save(path, record)
-    failed = results["main"]["state"] != "success"
+    failed = results["main"]["state"] not in ("success", "waiting")
     active = {"main"}
     for pr in pulls(record):
         key = str(pr["number"])
@@ -941,7 +943,7 @@ def run_targets(path, record, retry=False):
         except (ValueError, sp.SubprocessError, OSError):
             results[key] = dict(sha=pr["head"]["sha"], state="error", reason="status unavailable")
         save(path, record)
-        if results[key]["state"] != "success":
+        if results[key]["state"] not in ("success", "waiting"):
             print(record["repo"], "PR", key, results[key]["state"], file=sys.stderr)
             failed = True
     if record["blob"] == COVERAGE:

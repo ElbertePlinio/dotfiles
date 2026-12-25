@@ -93,6 +93,26 @@ A successful starter result requires all five checks. Keep the main CI and
 publish workflows active. Use the repository rollback to restore all its
 managed checks together.
 
+## Alerts for a broken default branch
+
+`devloop-alert` runs every three minutes and starts a T3 thread when a default
+branch breaks. It reads the verdicts above and the latest GitHub push run of each
+workflow. A check that waits for Boat shows `waiting` in `devloop-ci status` and
+sends nothing. GitHub jobs that never started, for example over billing, send
+nothing either. Each failure is sent once, and again when a rerun fails.
+
+The message carries only the repository, workflow, revision and run number. The
+thread reads the logs itself and only reports. It uses the local `t3` command, so
+it needs no public address and works when a VPN blocks T3 Connect. Without
+`~/.config/devloop/alert.json` nothing runs. `project` is a T3 project folder.
+
+```json
+{"project": "/home/USER/.t3/scratch", "repos": ["OWNER/REPO"]}
+```
+
+Preview with `devloop-alert --dry-run`. Turn it on with
+`systemctl --user enable --now devloop-alert.timer`, and off with `disable --now`.
+
 ## PickDeck
 
 `app.yml` runs on the enrolled Brontes Mac, the macOS VM in Grok Bot. The
