@@ -396,6 +396,15 @@ with f.ThreadPoolExecutor(1) as pool:
             self.assertRaisesRegex(ValueError, "conflict", ci["verify"], self.job)
             lease.assert_not_called()
 
+    def test_the_pickdeck_check_goes_first(self):
+        ci["save"](self.root / "a.json", self.job)
+        ci["save"](self.root / "z.json", dict(self.job, blob=ci["PICKDECK_CHECK"]))
+        (self.root / "b.json").write_text("broken")
+        seen = []
+        with patch.dict(module, boat_waits=[], process=lambda path, _: seen.append(path.name) or 0):
+            ci["batch"](Mock(command="retry"))
+        self.assertEqual((seen[0], sorted(seen)), ("z.json", ["a.json", "b.json", "z.json"]))
+
     def test_status_reads_while_a_poll_holds_the_lock(self):
         import fcntl
         self.root.chmod(0o700)

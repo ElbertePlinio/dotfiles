@@ -1071,9 +1071,17 @@ def process(path, args):
         return 1
 
 
+def after_check(path):
+    # Start the PickDeck backend and desktop tests before audits spend the Boat time.
+    try:
+        return json.loads(path.read_text())["blob"] != PICKDECK_CHECK
+    except (OSError, ValueError, KeyError, TypeError):
+        return True  # process() reports the broken record.
+
+
 def batch(args):
     with concurrent.futures.ThreadPoolExecutor(max_workers=2 if args.command == "poll" else 1) as pool:
-        failed = sum(pool.map(lambda path: process(path, args), sorted(STATE.glob("*.json"))))
+        failed = sum(pool.map(lambda path: process(path, args), sorted(STATE.glob("*.json"), key=after_check)))
     if boat_waits:
         print(f"Boat is unavailable, {len(boat_waits)} check(s) wait for a later poll")
     require(not failed, f"{failed} workflow(s) need attention")
