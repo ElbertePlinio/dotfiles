@@ -1264,7 +1264,7 @@ class Workers(unittest.TestCase):
         self.assertFalse(st_manual["boat"]["startable"])
         (self.stub / "stop-fails").unlink()
 
-        # 3. Real delayed stopping (boat stop exits non-zero while sandbox enters 'stopping' with matching hydration):
+        # 3. Non-zero stop while sandbox enters 'stopping' (no positive acknowledgment) fails closed even with same hydration!
         acq_s = self.cli("acquire", "boat", "--purpose", "delayed-stop", "--work-id", "w-delayed-stop",
                          "--clear-manual-stop", "--pid", str(os.getpid()), "--json", config=cfg, now_ts=NOW + 400)
         self.assertEqual(acq_s.returncode, 0, acq_s.stderr)
@@ -1276,21 +1276,24 @@ class Workers(unittest.TestCase):
         self.boat(state="running", now_ts=NOW + 500, stops_in=2920)
         g_stopping = self.cli("guard", config=cfg, now_ts=NOW + 500)
         (self.stub / "stop-stopping").unlink()
-        self.assertIn("stopping", g_stopping.stdout.lower())
+        self.assertIn("blocking automatic wake", g_stopping.stderr.lower())
         lc_s = json.loads((self.tmp / "state/lifecycle/boat.json").read_text())
         self.assertEqual(lc_s["ownership"], "none")
-        self.assertIsNotNone(lc_s.get("lastControllerStopAt"))
+        self.assertTrue(lc_s["manualStopBlocked"])
+        self.assertIsNone(lc_s.get("lastControllerStopAt"))
         self.assertIsNone(lc_s.get("pendingStopAt"))
-        # Once the delayed stop finishes -> NOT misclassified as manual stop.
-        self.boat(state="stopped", now_ts=NOW + 540)
+        self.assertIsNone(lc_s.get("pendingStopHydratedAt"))
+        # Even with matching hydration on stopped state, auto-wake stays blocked until explicit override!
+        self.boat(state="stopped", now_ts=NOW + 540, hydrated_at="2026-12-23T08:00:00Z")
         self.links(boat="unreachable", mini=None, boat_urls=["https://t3-boat-vm.example"])
         st_delayed = json.loads(self.cli("status", "--json", config=cfg, now_ts=NOW + 540).stdout)["workers"][1]
-        self.assertFalse(st_delayed["lifecycle"]["manualStopBlocked"])
-        self.assertTrue(st_delayed["boat"]["startable"])
+        self.assertTrue(st_delayed["lifecycle"]["manualStopBlocked"])
+        self.assertFalse(st_delayed["boat"]["startable"])
+        self.assertNotEqual(self.cli("start", "boat", config=cfg, now_ts=NOW + 540).returncode, 0)
 
-        # 4. Ambiguous post-stop state (post-check unreadable): pending intent matches ONLY exact hydration, fails closed otherwise!
+        # 4. Ambiguous post-stop state (non-zero stop + unreadable post-check): blocks status/start/acquire/queue even for same hydration & near expiry!
         acq_u = self.cli("acquire", "boat", "--purpose", "uncertain-stop", "--work-id", "w-unc-stop",
-                         "--pid", str(os.getpid()), "--json", config=cfg, now_ts=NOW + 600)
+                         "--clear-manual-stop", "--pid", str(os.getpid()), "--json", config=cfg, now_ts=NOW + 600)
         self.assertEqual(acq_u.returncode, 0, acq_u.stderr)
         self.cli("release", "boat", "--lease", json.loads(acq_u.stdout)["leaseId"], "--status", "success",
                  "--evidence", str(ev), "--collected", "--json", config=cfg, now_ts=NOW + 610)
@@ -1302,26 +1305,86 @@ class Workers(unittest.TestCase):
         (self.stub / "stop-uncertain").unlink()
         self.assertIn("uncertain", g_unc.stderr.lower())
         lc_u = json.loads((self.tmp / "state/lifecycle/boat.json").read_text())
-        self.assertIsNotNone(lc_u.get("pendingStopAt"))
-        self.assertEqual(lc_u.get("pendingStopHydratedAt"), "2026-12-23T08:00:00Z")
-        # Unreadable boat info must NOT allow acquire.
+        self.assertTrue(lc_u["manualStopBlocked"])
+        self.assertIsNone(lc_u.get("lastControllerStopAt"))
+        self.assertIsNone(lc_u.get("pendingStopAt"))
+        self.assertIsNone(lc_u.get("pendingStopHydratedAt"))
+        # Unreadable boat info must NOT allow acquire and status reports blocked.
         unc = self.cli("acquire", "boat", "--purpose", "unc", "--pid", str(os.getpid()),
                        "--json", config=cfg, now_ts=NOW + 710)
         self.assertNotEqual(unc.returncode, 0)
         self.assertIn("uncertain", json.loads(unc.stdout)["reason"].lower())
-        # Missing or mismatched hydration on stopped state MUST fail closed (treated as manual stop)!
-        for bad_hyd in (None, "2026-12-24T09:00:00Z"):
-            self.boat(state="stopped", now_ts=NOW + 720, hydrated_at=bad_hyd)
+        # Stopped state (missing, mismatched, OR matching hydration) MUST stay blocked across status/start/acquire/queue!
+        self.add("true", key="blocked-auto")
+        self.game(True)
+        for hyd, ts_check in ((None, NOW + 720), ("2026-12-24T09:00:00Z", NOW + 720),
+                              ("2026-12-23T08:00:00Z", NOW + 740), ("2026-12-23T08:00:00Z", NOW + 4200)):
+            self.boat(state="stopped", now_ts=ts_check, hydrated_at=hyd)
             self.links(boat="unreachable", mini=None, boat_urls=["https://t3-boat-vm.example"])
-            st_bad = json.loads(self.cli("status", "--json", config=cfg, now_ts=NOW + 720).stdout)["workers"][1]
-            self.assertTrue(st_bad["lifecycle"]["manualStopBlocked"], bad_hyd)
-            self.assertFalse(st_bad["boat"]["startable"], bad_hyd)
-        # Matching pending hydration on stopped state IS explained by the controller stop!
+            (self.stub / "resumed").unlink(missing_ok=True)
+            st_chk = json.loads(self.cli("status", "--json", config=cfg, now_ts=ts_check).stdout)["workers"][1]
+            self.assertTrue(st_chk["lifecycle"]["manualStopBlocked"], (hyd, ts_check))
+            self.assertFalse(st_chk["boat"]["startable"], (hyd, ts_check))
+            self.assertNotEqual(self.cli("start", "boat", config=cfg, now_ts=ts_check).returncode, 0, (hyd, ts_check))
+            acq_blk = self.cli("acquire", "boat", "--purpose", "no-override", "--pid", str(os.getpid()),
+                               "--json", config=cfg, now_ts=ts_check)
+            self.assertNotEqual(acq_blk.returncode, 0, (hyd, ts_check))
+            self.assertEqual(json.loads(acq_blk.stdout)["outcome"], "blocked", (hyd, ts_check))
+            q_blk = self.cli("queue", "run", config=cfg, now_ts=ts_check)
+            self.assertEqual(q_blk.returncode, 75, (hyd, ts_check))
+            self.assertFalse((self.stub / "resumed").exists(), (hyd, ts_check))
+
+        # 5. Interrupted / legacy pendingStopAt state on disk blocks auto-wake even for same hydration and near expiry until explicit clear!
+        lc_path = self.tmp / "state/lifecycle/boat.json"
+        lc_path.write_text(json.dumps({
+            "worker": "boat",
+            "sandboxId": "bx_test",
+            "environmentId": BOAT_ID,
+            "ownership": "controller",
+            "startedAt": NOW + 600,
+            "expectedStopAt": NOW + 760,  # Near expiry at NOW + 740 (within 60s window).
+            "hydratedAt": "2026-12-23T08:00:00Z",
+            "manualStopBlocked": False,
+            "lastControllerStopAt": None,
+            "pendingStopAt": NOW + 700,
+            "pendingStopHydratedAt": "2026-12-23T08:00:00Z",
+            "leases": {},
+            "completedWorkIds": {},
+            "collection": {"required": False, "verified": True, "failedRuns": []},
+        }))
         self.boat(state="stopped", now_ts=NOW + 740, hydrated_at="2026-12-23T08:00:00Z")
         self.links(boat="unreachable", mini=None, boat_urls=["https://t3-boat-vm.example"])
-        st_match = json.loads(self.cli("status", "--json", config=cfg, now_ts=NOW + 740).stdout)["workers"][1]
-        self.assertFalse(st_match["lifecycle"]["manualStopBlocked"])
-        self.assertTrue(st_match["boat"]["startable"])
+        (self.stub / "resumed").unlink(missing_ok=True)
+        st_leg = json.loads(self.cli("status", "--json", config=cfg, now_ts=NOW + 740).stdout)["workers"][1]
+        self.assertTrue(st_leg["lifecycle"]["manualStopBlocked"])
+        self.assertFalse(st_leg["boat"]["startable"])
+        self.assertEqual(self.cli("queue", "run", config=cfg, now_ts=NOW + 740).returncode, 75)
+        self.assertNotEqual(self.cli("start", "boat", config=cfg, now_ts=NOW + 740).returncode, 0)
+        acq_leg = self.cli("acquire", "boat", "--purpose", "legacy-no-override", "--pid", str(os.getpid()),
+                           "--json", config=cfg, now_ts=NOW + 740)
+        self.assertNotEqual(acq_leg.returncode, 0)
+        self.assertEqual(json.loads(acq_leg.stdout)["outcome"], "blocked")
+        self.assertFalse((self.stub / "resumed").exists())
+        self.game(False)
+        self.cli("queue", "remove", "blocked-auto")
+
+        # 6. Explicit --clear-manual-stop overrides the block, and a subsequent confirmed clean stop allows auto-wake!
+        acq_clr = self.cli("acquire", "boat", "--purpose", "explicit-clear", "--work-id", "w-exp-clear",
+                           "--clear-manual-stop", "--pid", str(os.getpid()), "--json", config=cfg, now_ts=NOW + 800)
+        self.assertEqual(acq_clr.returncode, 0, acq_clr.stderr)
+        self.cli("release", "boat", "--lease", json.loads(acq_clr.stdout)["leaseId"], "--status", "success",
+                 "--evidence", str(ev), "--collected", "--json", config=cfg, now_ts=NOW + 810)
+        self.boat(state="running", now_ts=NOW + 820, stops_in=3000)
+        self.cli("guard", config=cfg, now_ts=NOW + 820)
+        self.boat(state="running", now_ts=NOW + 900, stops_in=2920)
+        g_clean = self.cli("guard", config=cfg, now_ts=NOW + 900)
+        self.assertIn("paused idle controller-started worker", g_clean.stdout.lower())
+        st_clean = json.loads(self.cli("status", "--json", config=cfg, now_ts=NOW + 920).stdout)["workers"][1]
+        self.assertFalse(st_clean["lifecycle"]["manualStopBlocked"])
+        self.assertTrue(st_clean["boat"]["startable"])
+        start_clean = self.cli("start", "boat", config=cfg, now_ts=NOW + 930)
+        self.assertEqual(start_clean.returncode, 0, start_clean.stderr)
+        self.assertEqual(json.loads(start_clean.stdout)["state"], "started")
 
     def test_guard_coordinates_initial_read_under_start_lock(self):
         cfg = self.ondemand_cfg(graceSeconds=60, autoStop=True)

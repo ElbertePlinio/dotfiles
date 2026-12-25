@@ -68,7 +68,6 @@ BOAT_RUNNING = {"provisioned", "ready", "idle", "running"}
 MIN_RATE = {"small": 1, "default": 1, "large": 2, "xlarge": 4}
 MAX_ATTEMPTS = 3
 EX_TEMPFAIL = 75
-PENDING_STOP_WINDOW = 600
 # T3 thread states that mean an agent still works on a worker.
 ACTIVE_THREADS = {"running", "starting", "preparing", "queued"}
 # Never copied to a worker, even when Git tracks them. Matched without regard to case.
@@ -609,17 +608,11 @@ def controller_stop_explains(st, box=None):
     if started is None:
         return False
     last_stop = st.get("lastControllerStopAt")
-    if last_stop is not None and last_stop >= started:
-        return True
-    pending = st.get("pendingStopAt")
-    if pending is not None and pending >= started and (now() - pending) <= PENDING_STOP_WINDOW:
-        pending_hyd = st.get("pendingStopHydratedAt")
-        current_hyd = (box or {}).get("hydratedAt")
-        # Match pending hydration for ambiguous post-stop states; fail closed on uncertainty.
-        if pending_hyd and current_hyd and pending_hyd == current_hyd:
-            return True
-        return False
-    return False
+    return last_stop is not None and last_stop >= started
+
+
+def has_pending_stop(st):
+    return isinstance(st, dict) and (st.get("pendingStopAt") is not None or bool(st.get("pendingStopHydratedAt")))
 
 
 def detect_manual_stop(st, box):
@@ -628,6 +621,8 @@ def detect_manual_stop(st, box):
     if st.get("manualStopBlocked"):
         return True
     state = (box or {}).get("state")
+    if state not in BOAT_RUNNING and has_pending_stop(st):
+        return True
     if state in ("stopped", "stopping") and st.get("ownership") == "controller":
         if controller_stop_explains(st, box):
             return False
@@ -1161,19 +1156,10 @@ def boat_info_raw(sandbox_id):
 
 
 def sync_manual_stop_in_state(st, box):
-    """Detect an unexpected early stop on a controller-owned session and mark manualStopBlocked."""
+    """Detect an unexpected early or unconfirmed stop on a controller session and mark manualStopBlocked."""
     state = (box or {}).get("state")
-    if state in ("stopped", "stopping") and st.get("ownership") == "controller":
-        if controller_stop_explains(st, box):
-            if st.get("pendingStopAt") is not None:
-                st["lastControllerStopAt"] = now()
-                st["pendingStopAt"] = None
-                st["pendingStopHydratedAt"] = None
-            st["ownership"] = "none"
-            st["idleSince"] = None
-            return False
-        exp = st.get("expectedStopAt")
-        if exp is None or now() < exp - 60:
+    if state in ("stopped", "stopping"):
+        if has_pending_stop(st):
             st["manualStopBlocked"] = True
             st["manualStopDetectedAt"] = now()
             st["ownership"] = "none"
@@ -1181,10 +1167,24 @@ def sync_manual_stop_in_state(st, box):
             st["pendingStopHydratedAt"] = None
             st["idleSince"] = None
             return True
-        st["ownership"] = "none"
-        st["pendingStopAt"] = None
-        st["pendingStopHydratedAt"] = None
-        st["idleSince"] = None
+        if st.get("ownership") == "controller":
+            if controller_stop_explains(st, box):
+                st["ownership"] = "none"
+                st["idleSince"] = None
+                return False
+            exp = st.get("expectedStopAt")
+            if exp is None or now() < exp - 60:
+                st["manualStopBlocked"] = True
+                st["manualStopDetectedAt"] = now()
+                st["ownership"] = "none"
+                st["pendingStopAt"] = None
+                st["pendingStopHydratedAt"] = None
+                st["idleSince"] = None
+                return True
+            st["ownership"] = "none"
+            st["pendingStopAt"] = None
+            st["pendingStopHydratedAt"] = None
+            st["idleSince"] = None
     return False
 
 
@@ -1210,8 +1210,10 @@ def _resume_boat_locked(name, pace=None, clear_manual_stop=False):
                 st["ownership"] = "manual"
                 if st.get("manualObservedAt") is None:
                     st["manualObservedAt"] = now()
-            st["pendingStopAt"] = None
-            st["pendingStopHydratedAt"] = None
+            if clear_manual_stop:
+                st["manualStopBlocked"] = False
+                st["pendingStopAt"] = None
+                st["pendingStopHydratedAt"] = None
         st_snap = dict(st)
 
     row_ref = {"name": name, "environmentId": worker.get("environmentId"), "sandboxId": sandbox_id}
@@ -1544,8 +1546,6 @@ def claim_wave(wave, cfg):
                         with lifecycle_lock(worker["name"], cfg_worker) as st:
                             st["lastActiveAt"] = now()
                             st["idleSince"] = None
-                            st["pendingStopAt"] = None
-                            st["pendingStopHydratedAt"] = None
                     claimed.append((job, (kind, worker)))
             continue
         job.update(state="running", attempts=job["attempts"] + 1, startedAt=time.time(), target=kind,
@@ -1848,7 +1848,7 @@ def _pause_worker_locked(name):
         if fresh_threads != 0:
             st["idleSince"] = None
             return False
-        # Persist stop intent before invoking boat stop so ambiguous post-stop states can match this hydration.
+        # Persist stop intent before invoking boat stop so an interrupted stop fails closed.
         st["pendingStopAt"] = now()
         st["pendingStopHydratedAt"] = fresh_box.get("hydratedAt")
 
@@ -1859,6 +1859,7 @@ def _pause_worker_locked(name):
             st["lastControllerStopAt"] = now()
             st["pendingStopAt"] = None
             st["pendingStopHydratedAt"] = None
+            st["manualStopBlocked"] = False
             st["idleSince"] = None
             record_result(name, outcome="success",
                           reason="paused after grace, global idleness and verified collection",
@@ -1868,28 +1869,6 @@ def _pause_worker_locked(name):
             return True
         post = boat_info_raw(provider.get("sandbox", ""))
         post_state = post.get("state")
-        if post_state in ("stopped", "stopping"):
-            pending_hyd = st.get("pendingStopHydratedAt")
-            if pending_hyd and post.get("hydratedAt") == pending_hyd:
-                st["ownership"] = "none"
-                st["lastControllerStopAt"] = now()
-                st["pendingStopAt"] = None
-                st["pendingStopHydratedAt"] = None
-                st["idleSince"] = None
-                record_result(name, outcome="success",
-                              reason=f"sandbox entered {post_state} after controller pause (cli exit {res.returncode})",
-                              purpose="auto-pause", worker=w,
-                              evidence_text=f"controller pause observed {post_state} for {name} (cli exit {res.returncode})\n",
-                              collected=True)
-                print(f"t3-workers: controller pause for {name} observed sandbox {post_state} (cli exit {res.returncode})")
-                return True
-            st["pendingStopAt"] = None
-            st["pendingStopHydratedAt"] = None
-            st["idleSince"] = None
-            sync_manual_stop_in_state(st, post)
-            alert(f"pause of {name} ended in {post_state} with unverified hydration; failing closed",
-                  f"stopfail-{name}")
-            return False
         if post_state in BOAT_RUNNING:
             # Definitive refusal while still running: clear intent so a subsequent manual stop is respected.
             st["pendingStopAt"] = None
@@ -1902,12 +1881,20 @@ def _pause_worker_locked(name):
             alert(f"failed to pause idle controller-owned worker {name}: {(res.stderr or res.stdout).strip()[:160]}",
                   f"stopfail-{name}")
             return False
-        # Ambiguous post-stop state: retain pending intent only when hydration is recorded, fail closed otherwise.
-        if not st.get("pendingStopHydratedAt"):
-            st["pendingStopAt"] = None
+        # Non-zero stop without a confirmed running VM: fail closed and block auto-wake until explicitly cleared.
+        st["manualStopBlocked"] = True
+        st["manualStopDetectedAt"] = now()
+        st["ownership"] = "none"
+        st["pendingStopAt"] = None
+        st["pendingStopHydratedAt"] = None
         st["idleSince"] = None
-        alert(f"failed to pause idle controller-owned worker {name} (post-stop state uncertain): "
-              f"{(res.stderr or res.stdout).strip()[:160]}", f"stopfail-{name}")
+        if post_state in ("stopped", "stopping"):
+            alert(f"pause of {name} failed (cli exit {res.returncode}) while sandbox is {post_state}; "
+                  f"blocking automatic wake until --clear-manual-stop", f"stopfail-{name}")
+        else:
+            alert(f"failed to pause idle controller-owned worker {name} (post-stop state uncertain); "
+                  f"blocking automatic wake until --clear-manual-stop: {(res.stderr or res.stdout).strip()[:160]}",
+                  f"stopfail-{name}")
         return False
 
 
@@ -1944,8 +1931,6 @@ def guard_worker(cfg, w, g, _unused_jobs=None):
         ready_to_pause = False
         with lifecycle_lock(name, w) as st:
             reap_dead_leases(st, w)
-            st["pendingStopAt"] = None
-            st["pendingStopHydratedAt"] = None
             if st.get("ownership") != "controller":
                 st["ownership"] = "manual"
                 if st.get("manualObservedAt") is None:
@@ -1956,8 +1941,6 @@ def guard_worker(cfg, w, g, _unused_jobs=None):
                     # A newer hydration not recorded by controller means a manual start occurred.
                     st["ownership"] = "manual"
                     st["idleSince"] = None
-                    st["pendingStopAt"] = None
-                    st["pendingStopHydratedAt"] = None
                     st["manualObservedAt"] = now()
                 elif hyd == "uncertain":
                     st["idleSince"] = None
@@ -1989,8 +1972,6 @@ def guard_worker(cfg, w, g, _unused_jobs=None):
             if busy:
                 st["idleSince"] = None
                 st["lastActiveAt"] = now()
-                st["pendingStopAt"] = None
-                st["pendingStopHydratedAt"] = None
                 if left > g["extendBelowSeconds"]:
                     return
                 if ceiling_left is not None and ceiling_left <= 60:
@@ -2242,8 +2223,10 @@ def acquire_command(args):
                         st["ownership"] = "manual"
                         if st.get("manualObservedAt") is None:
                             st["manualObservedAt"] = now()
-                    st["pendingStopAt"] = None
-                    st["pendingStopHydratedAt"] = None
+                    if args.clear_manual_stop:
+                        st["manualStopBlocked"] = False
+                        st["pendingStopAt"] = None
+                        st["pendingStopHydratedAt"] = None
             else:
                 return emit_blocked(args.name, f"uncertain or transitional sandbox state: {box['state']}",
                                     args.work_id, args.purpose, worker, as_json=args.json)
@@ -2317,8 +2300,6 @@ def heartbeat_command(args):
         lease["expiresAt"] = ts + ttl
         st["lastActiveAt"] = ts
         st["idleSince"] = None
-        st["pendingStopAt"] = None
-        st["pendingStopHydratedAt"] = None
     print(json.dumps({"outcome": "ok", "worker": args.name, "leaseId": args.lease, "expiresAt": ts + ttl}))
     return 0
 
