@@ -16,6 +16,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 SOURCE = HERE.parents[1]
 SECONDS = 240
+RUNNING = set()
 Call = collections.namedtuple("Call", "message name input seen")
 
 
@@ -63,6 +64,18 @@ def stop(process):
         os.killpg(process.pid, signal.SIGKILL)
 
 
+@contextlib.contextmanager
+def stop_on_interrupt(pool):
+    """Ctrl+C reaches only this thread, so end the runs that the pool still waits for."""
+    try:
+        yield
+    except KeyboardInterrupt:
+        pool.shutdown(wait=False, cancel_futures=True)
+        for process in list(RUNNING):
+            stop(process)
+        raise
+
+
 def attempt(case, rules, model):
     with tempfile.TemporaryDirectory(prefix="agent-eval-", dir="/tmp") as tmp:
         box = Path(tmp).resolve()
@@ -84,6 +97,7 @@ def attempt(case, rules, model):
              "--no-session-persistence", "--max-turns", "20"],
             cwd=work, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             start_new_session=True)
+        RUNNING.add(process)
         try:
             trace, errors = process.communicate(timeout=SECONDS)
         except subprocess.TimeoutExpired:
@@ -91,6 +105,7 @@ def attempt(case, rules, model):
             trace, _ = process.communicate()
             return "error", f"stopped after {SECONDS} seconds", trace
         finally:
+            RUNNING.discard(process)
             stop(process)
     if process.returncode:
         return "error", (errors or trace)[-300:], trace
@@ -115,7 +130,7 @@ def main():
     if args.traces:
         args.traces.mkdir(parents=True, exist_ok=True)
 
-    with ThreadPoolExecutor(2) as pool:
+    with ThreadPoolExecutor(2) as pool, stop_on_interrupt(pool):
         for name in args.cases or names:
             case = load(HERE / "cases" / f"{name}.py")
             results = list(pool.map(lambda _: attempt(case, rules, args.model), range(args.runs)))
