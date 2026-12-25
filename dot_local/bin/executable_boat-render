@@ -1,0 +1,286 @@
+#!/usr/bin/env bash
+# boat-render: render HyperFrames projects locally (GPU + low priority) or on boat.dev
+# Supports single renders, load-aware auto offloading, and parallel fan-out via snapshots.
+#
+# Usage:
+#   boat-render init-snapshot [snapshot-name]   # Build/update cached snapshot (default: hf-render-base)
+#   boat-render render <project-dir> <out.mp4> [--mode auto|local|boat] [--snapshot NAME] [--boat-id ID] [-- <hyperframes args>]
+#   boat-render batch <jobs.tsv> [--snapshot NAME] [--concurrency N]
+#       jobs.tsv lines: <project-dir><TAB><out.mp4>[<TAB><extra hyperframes args>]
+set -euo pipefail
+
+DEFAULT_SNAPSHOT="${BOAT_RENDER_SNAPSHOT:-hf-render-base}"
+DEFAULT_BOAT_ID="${BOAT_RENDER_ID:-${CANAIS_BOAT_ID:-}}"
+DEFAULT_TYPE="${BOAT_RENDER_TYPE:-large}"
+LOCAL_SLOTS="${BOAT_RENDER_LOCAL_SLOTS:-2}"
+
+die() { echo "boat-render: $*" >&2; exit 2; }
+
+boat_signed_in() {
+  command -v boat >/dev/null 2>&1 || return 1
+  local st
+  st=$(boat status --no-update 2>/dev/null || true)
+  [[ -n "$st" && "$st" != *"signed out"* && "$st" != *"| no plan |"* ]]
+}
+
+pc_is_busy() {
+  local run=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+  # 1. Game mode active (excluding installers)
+  if [ -e "$run/modo-jogo" ]; then
+    return 0
+  fi
+  # 2. DaVinci Resolve or Android emulator running
+  if pgrep -x resolve >/dev/null 2>&1; then
+    return 0
+  fi
+  if pgrep -f "qemu-system-x86_64" >/dev/null 2>&1; then
+    return 0
+  fi
+  # 3. High 1-min load average (> 8 on 16-thread CPU)
+  local load1
+  load1=$(awk '{printf "%d", $1}' /proc/loadavg 2>/dev/null || echo 0)
+  if [ "${load1:-0}" -ge 8 ]; then
+    return 0
+  fi
+  # 4. GPU busy > 70%
+  local gbusy
+  gbusy=$(cat /sys/class/drm/card*/device/gpu_busy_percent 2>/dev/null | head -1 || echo 0)
+  if [ "${gbusy:-0}" -ge 70 ]; then
+    return 0
+  fi
+  return 1
+}
+
+hf_version() {
+  local dir="$1"
+  (cd "$dir" && { npx --no-install hyperframes --version 2>/dev/null || npx -y hyperframes --version; } | tail -1)
+}
+
+snapshot_exists() {
+  local name="$1"
+  boat snapshots --no-update --json 2>/dev/null | jq -e --arg n "$name" '
+    ((.named // []) + (if type == "array" then . else (.snapshots // []) end))
+    | any(.name == $n or .id == $n)
+  ' >/dev/null 2>&1
+}
+
+render_local() {
+  local projeto="$1" saida="$2"
+  shift 2
+  local travas="$HOME/.cache/boat-render/slots"
+  mkdir -p "$travas" "$(dirname "$saida")"
+  local avisou="" fd i
+  while :; do
+    for i in $(seq 1 "$LOCAL_SLOTS"); do
+      exec {fd}>"$travas/slot-$i"
+      flock -n "$fd" && break 2
+      exec {fd}>&-
+    done
+    [ -n "$avisou" ] || { echo "boat-render: waiting for local GPU render slot ($LOCAL_SLOTS max)" >&2; avisou=1; }
+    sleep 5
+  done
+  export TMPDIR="${TMPDIR:-$HOME/.cache/hf-tmp}"
+  mkdir -p "$TMPDIR"
+  cd "$projeto"
+  exec nice -n 12 ionice -c3 npx hyperframes render --output "$saida" --gpu "$@"
+}
+
+render_boat_ephemeral() {
+  local projeto="$1" saida="$2" snap="$3"
+  shift 3
+  local versao nome tmp pacote id extra
+  versao=$(hf_version "$projeto")
+  nome="render-$(date +%Y%m%d-%H%M%S)-$$"
+  tmp="${HOME}/.cache/boat-render-tmp"
+  mkdir -p "$tmp" "$(dirname "$saida")"
+  pacote="$tmp/$nome.tar"
+
+  echo "boat-render: creating ephemeral sandbox from snapshot '$snap' (type=$DEFAULT_TYPE)" >&2
+  id=$(boat new --no-update --from "$snap" --type "$DEFAULT_TYPE" --no-snapshots --ttl 7200 --name "$nome" --json \
+    | jq -r '.sandbox.id // .id // empty' | head -n 1)
+  [ -n "$id" ] && [ "$id" != "null" ] || die "failed to create sandbox from snapshot $snap"
+
+  CLEANUP_PACOTE="$pacote"
+  CLEANUP_SANDBOX_ID="$id"
+  cleanup_ephemeral() {
+    rm -f "${CLEANUP_PACOTE:-}"
+    [ -n "${CLEANUP_SANDBOX_ID:-}" ] && boat delete --no-update --yes "$CLEANUP_SANDBOX_ID" >/dev/null 2>&1 || true
+  }
+  trap cleanup_ephemeral EXIT
+
+  tar -chf "$pacote" --exclude=.hyperframes -C "$projeto" .
+  boat scp --no-update "$pacote" "$id:/home/user/$nome.tar" >&2
+  boat exec --no-update "$id" -- bash -c "mkdir -p ~/$nome && tar -xf ~/$nome.tar -C ~/$nome" >&2
+
+  extra=(--no-low-memory-mode)
+  local default_w=3
+  [ "$DEFAULT_TYPE" = "large" ] && default_w=6
+  [[ " $* " == *" --workers "* || " $* " == *" -w "* ]] || extra+=(--workers "$default_w")
+  [[ " $* " == *"low-memory-mode"* ]] && extra=()
+
+  boat exec --no-update "$id" --timeout 0 --cwd "$nome" -- \
+    npx -y "hyperframes@$versao" render --output "/home/user/$nome/saida.mp4" "${extra[@]}" "$@" >&2
+  boat scp --no-update "$id:/home/user/$nome/saida.mp4" "$saida" >&2
+  echo "$saida"
+}
+
+render_boat_reused() {
+  local projeto="$1" saida="$2" id="$3"
+  shift 3
+  local versao estado nome tmp pacote extra
+  versao=$(hf_version "$projeto")
+  estado=$(boat info --no-update "$id" --json | jq -r '.sandbox.state // .state')
+  case "$estado" in
+    stopped) echo "boat-render: resuming sandbox $id" >&2; boat resume --no-update --ttl 7200 "$id" >&2 ;;
+    stopping|starting|resuming) die "sandbox $id is '$estado'; retry shortly" ;;
+    *) boat extend --no-update "$id" --hours 2 >&2 ;;
+  esac
+
+  nome="render-$(date +%Y%m%d-%H%M%S)-$$"
+  tmp="${HOME}/.cache/boat-render-tmp"
+  mkdir -p "$tmp" "$(dirname "$saida")"
+  pacote="$tmp/$nome.tar"
+  CLEANUP_PACOTE="$pacote"
+  CLEANUP_SANDBOX_ID="$id"
+  CLEANUP_NOME="$nome"
+  cleanup_reused() {
+    rm -f "${CLEANUP_PACOTE:-}"
+    [ -n "${CLEANUP_SANDBOX_ID:-}" ] && boat exec --no-update "$CLEANUP_SANDBOX_ID" -- rm -rf "/home/user/${CLEANUP_NOME}" "/home/user/${CLEANUP_NOME}.tar" >/dev/null 2>&1 || true
+  }
+  trap cleanup_reused EXIT
+
+  tar -chf "$pacote" --exclude=.hyperframes -C "$projeto" .
+  boat scp --no-update "$pacote" "$id:/home/user/$nome.tar" >&2
+  boat exec --no-update "$id" -- bash -c "mkdir -p ~/$nome && tar -xf ~/$nome.tar -C ~/$nome" >&2
+
+  extra=(--no-low-memory-mode)
+  local default_w=3
+  [ "$DEFAULT_TYPE" = "large" ] && default_w=6
+  [[ " $* " == *" --workers "* || " $* " == *" -w "* ]] || extra+=(--workers "$default_w")
+  [[ " $* " == *"low-memory-mode"* ]] && extra=()
+
+  boat exec --no-update "$id" --timeout 0 --cwd "$nome" -- \
+    npx -y "hyperframes@$versao" render --output "/home/user/$nome/saida.mp4" "${extra[@]}" "$@" >&2
+  boat scp --no-update "$id:/home/user/$nome/saida.mp4" "$saida" >&2
+  echo "$saida"
+}
+
+cmd_init_snapshot() {
+  local snap="${1:-$DEFAULT_SNAPSHOT}"
+  boat_signed_in || die "not signed in to boat.dev; run 'boat login --google'"
+  local versao id
+  versao=$(npx --no-install hyperframes --version 2>/dev/null | tail -1 || npx -y hyperframes --version | tail -1)
+  echo "boat-render: provisioning base sandbox for snapshot '$snap' (hyperframes@$versao)" >&2
+  id=$(boat new --no-update --type "$DEFAULT_TYPE" --ttl 3600 --name "init-$snap-$$" --json | jq -r '.sandbox.id // .id // empty' | head -n 1)
+  [ -n "$id" ] && [ "$id" != "null" ] || die "failed to create base sandbox"
+  CLEANUP_SANDBOX_ID="$id"
+  trap '[ -n "${CLEANUP_SANDBOX_ID:-}" ] && boat delete --no-update --yes "$CLEANUP_SANDBOX_ID" >/dev/null 2>&1 || true' EXIT
+
+  boat exec --no-update "$id" --timeout 0 -- bash -lc "
+    set -euo pipefail
+    command -v ffmpeg >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
+    npx -y hyperframes@$versao --version
+    npx -y hyperframes@$versao doctor || true
+  " >&2
+
+  echo "boat-render: saving snapshot '$snap' from $id" >&2
+  boat snapshot --no-update "$id" "$snap" >&2
+  echo "Snapshot '$snap' ready."
+}
+
+cmd_render() {
+  [ $# -ge 2 ] || die "usage: boat-render render <project-dir> <out.mp4> [--mode auto|local|boat] [--snapshot NAME] [--boat-id ID] [-- <hf args>]"
+  local projeto saida mode="auto" snap="$DEFAULT_SNAPSHOT" boat_id="$DEFAULT_BOAT_ID"
+  projeto=$(realpath "$1")
+  saida=$(realpath -m "$2")
+  shift 2
+
+  local hf_args=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --mode) mode="$2"; shift 2 ;;
+      --snapshot) snap="$2"; shift 2 ;;
+      --boat-id) boat_id="$2"; shift 2 ;;
+      --) shift; hf_args+=("$@"); break ;;
+      *) hf_args+=("$1"); shift ;;
+    esac
+  done
+
+  if [ "$mode" = "auto" ]; then
+    if pc_is_busy && boat_signed_in; then
+      mode="boat"
+      echo "boat-render: PC busy -> offloading to boat.dev" >&2
+    else
+      mode="local"
+    fi
+  fi
+
+  if [ "$mode" = "local" ]; then
+    render_local "$projeto" "$saida" "${hf_args[@]}"
+  elif [ "$mode" = "boat" ]; then
+    boat_signed_in || die "boat.dev is signed out; run 'boat login --google'"
+    if [ -n "$snap" ] && snapshot_exists "$snap"; then
+      render_boat_ephemeral "$projeto" "$saida" "$snap" "${hf_args[@]}"
+    elif [ -n "$boat_id" ]; then
+      render_boat_reused "$projeto" "$saida" "$boat_id" "${hf_args[@]}"
+    else
+      die "no snapshot '$snap' and no --boat-id configured; run 'boat-render init-snapshot'"
+    fi
+  else
+    die "invalid mode '$mode' (use auto, local, or boat)"
+  fi
+}
+
+cmd_batch() {
+  [ $# -ge 1 ] || die "usage: boat-render batch <jobs.tsv> [--snapshot NAME] [--concurrency N]"
+  local jobs_file="$1" snap="$DEFAULT_SNAPSHOT" conc=4
+  shift
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --snapshot) snap="$2"; shift 2 ;;
+      --concurrency) conc="$2"; shift 2 ;;
+      *) die "unknown option: $1" ;;
+    esac
+  done
+  boat_signed_in || die "boat.dev is signed out; run 'boat login --google'"
+  snapshot_exists "$snap" || die "snapshot '$snap' not found; run 'boat-render init-snapshot $snap' first"
+
+  local pids=() running=0 failed=0
+  while IFS=$'\t' read -r proj out extra || [ -n "${proj:-}" ]; do
+    [[ -z "${proj:-}" || "$proj" == \#* ]] && continue
+    while [ "$running" -ge "$conc" ]; do
+      wait -n || failed=$((failed + 1))
+      running=$((running - 1))
+    done
+    # shellcheck disable=SC2086
+    boat-render render "$proj" "$out" --mode boat --snapshot "$snap" -- ${extra:-} &
+    pids+=($!)
+    running=$((running + 1))
+  done < "$jobs_file"
+
+  for pid in "${pids[@]}"; do
+    wait "$pid" || failed=$((failed + 1))
+  done
+  [ "$failed" -eq 0 ] || die "$failed batch render(s) failed"
+}
+
+case "${1:-}" in
+  init-snapshot) shift; cmd_init_snapshot "$@" ;;
+  render) shift; cmd_render "$@" ;;
+  batch) shift; cmd_batch "$@" ;;
+  *)
+    cat << 'USAGE'
+boat-render — GPU-first local & parallel boat.dev HyperFrames renderer
+
+Commands:
+  boat-render init-snapshot [name]
+      Create a cached boat.dev snapshot with HyperFrames + Chromium + ffmpeg.
+  boat-render render <project-dir> <out.mp4> [--mode auto|local|boat] [--snapshot NAME] [--boat-id ID] [-- <hf args>]
+      Auto-offloads to boat.dev when PC is busy (Resolve, emulator, game mode, load >= 8, GPU >= 70%).
+      When local, uses --gpu with nice -n 12 ionice -c3 and slot locking.
+  boat-render batch <jobs.tsv> [--snapshot NAME] [--concurrency N]
+      Fan out N parallel ephemeral sandboxes from snapshot (one per video/scene).
+USAGE
+    exit 1
+    ;;
+esac
