@@ -7,10 +7,13 @@
 input="$(cat)"
 [[ "$input" == *sleep* ]] || exit 0
 
-reason="$(jq -r '
+# The limit keeps a pathological command from stalling the tool call.
+reason="$(timeout 1 jq -r '
   .tool_input | select(.run_in_background != true) | .command // ""
   # Heredoc bodies are file content, not commands of this call.
-  | gsub("<<-?\\s*[\"\u0027]?(?<d>\\w+)[\"\u0027]?(?<rest>[^\n]*)\n(?:[^\n]*\n)*?\\s*\\k<d>(?=\\s*(?:\n|$))"; .rest)
+  | gsub("<<-?\\s*[\"\u0027]?(?<d>[\\w.-]+)[\"\u0027]?(?<rest>[^\n]*)\n(?:[^\n]*\n)*?\\s*\\k<d>(?=\\s*(?:\n|$))"; .rest)
+  # A trailing & sends the whole list to the background.
+  | select(test("(?:^|[^&])&\\s*$") | not)
   | . as $command
   | [capture("^(?:\\s*#[^\n]*\n)*\\s*sleep\\s+(?<n>[0-9]+)(?:\\.[0-9]+)?(?<unit>[smhd]?)(?=\\s*(?:$|\n|;|\\||&&))")
       | (.n | tonumber) * {"": 1, s: 1, m: 60, h: 3600, d: 86400}[.unit]] as $sleep
@@ -20,7 +23,7 @@ reason="$(jq -r '
       reduce ([scan("(?:^|[\\s;&])(\\w+)=([^\\s;&]*/tasks(?:/[^\\s;&]*)?)(?=[\\s;&]|$)")] | .[]) as [$name, $value]
         ($command; gsub("\\$(?:\($name)\\b|\\{\($name)\\})"; $value))
       | if any(scan("(?:^|[\n;&|({\"\u0027]|\\b(?:do|then|else)\\s)\\s*(?:while|until|for)\\s(?:.|\n)*?[\\s;]done\\b");
-          test("\\bsleep\\s") and test("/tasks/[^\\s;&|]*\\.output"))
+          test("[\\s;]do\\s") and test("\\bsleep\\s") and test("/tasks/[^\\s;&|]*\\.output"))
         then "this loop polls the output of a background task."
         else empty end
     end

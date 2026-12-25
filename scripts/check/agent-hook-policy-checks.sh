@@ -88,6 +88,9 @@ check_foreground_wait_guard() {
     '0|true|sleep 300' \
     "0|true|until grep -q done $out; do sleep 5; done" \
     '0|false|sleep 29; ls' \
+    '0|false|sleep 30 && curl -s localhost:3000 &' \
+    "0|false|echo \"for the logs\"; sleep 2; cat $out; echo \"all done\"" \
+    $'0|false|cat > wait.sh <<\'END-FILE\'\nsleep 60\nwhile true; do cat /tmp/x/tasks/b1.output; sleep 5; done\nEND-FILE\nbash -n wait.sh' \
     '0|false|bun run dev & sleep 45; curl -s localhost:3000' \
     "0|false|for i in 1 2 3; do curl -sf localhost:3000 && break; sleep 2; done; cat $out" \
     "0|false|cat $out; sleep 5; tail -1 $out" \

@@ -89,7 +89,8 @@
           },
           {
             "type": "command",
-            "command": "$HOME/.claude/hooks/foreground-wait-guard.sh"
+            "command": "$HOME/.claude/hooks/foreground-wait-guard.sh",
+            "timeout": 5
           }
         ]
       }{{ if $tools.aiMemory }},
