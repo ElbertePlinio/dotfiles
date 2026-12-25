@@ -125,7 +125,7 @@ test never falls back. The Mac skips the tests that need Linux, so `check.yml`
 runs those files in its Boat container after `tools/check.sh --ci`. Both results
 are needed for full coverage.
 
-Each poll starts `check.yml` before every other workflow, so it gets Boat first.
+Each poll queues `check.yml` before every other workflow, so it usually gets Boat first.
 
 Track the two workflows in shadow mode. The result of each owner PR covers its
 merge with the current base, so it can stand in for a GitHub run that billing
