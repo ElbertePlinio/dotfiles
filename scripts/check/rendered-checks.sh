@@ -138,6 +138,12 @@ else
   err "CI alert tests failed"
   cat "$TMP/devloop-alert.log" >&2
 fi
+if python3 -IB "$ROOT/scripts/test-devloop-ci.py" >"$TMP/devloop-ci.log" 2>&1; then
+  pass "the CI controller never reports a pass that did not run"
+else
+  err "CI controller tests failed"
+  cat "$TMP/devloop-ci.log" >&2
+fi
 check_retired_target_removals
 check_active_retired_references
 check_retired_reference_scanner_regressions
