@@ -71,7 +71,7 @@ A mismatch keeps SSH blocked. `t3-workers pin-host-key NAME` runs the same check
 
 `boat-render` starts a sandbox only when the pace holds its whole lifetime plus one CI start.
 It fails closed when `t3-workers status --json` cannot say so. Then `auto` mode renders locally, except during a game,
-and `--mode boat` exits 75.
+and `--mode boat` exits 75. During a game, `auto` also exits 75 when Boat is signed out.
 The default is one `default` machine for one hour. `--type large` costs twice as much. `--ttl SECS` allows a longer render.
 Each sandbox has a row in `~/.local/state/boat-render/sandboxes.json` until its delete is confirmed.
 The next run deletes recorded sandboxes that outlived their time. It never touches one that is not in that file.

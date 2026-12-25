@@ -11,10 +11,11 @@ from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[1] / "dot_local/bin/executable_boat-render"
 TTL, CI_START = 3600, 7200
+STOPS = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
 STUBS = {
     "boat": '''echo "$*" >>"$STUB/boat-calls"
 case "$1" in
-  status) echo "signed in | plan |";;
+  status) if [ -e "$STUB/signed-out" ]; then echo "signed out"; else echo "signed in | plan |"; fi;;
   snapshots) echo '{"named": [{"name": "hf-render-base"}]}';;
   info) cat "$STUB/info.json";;
   new) if [ -e "$STUB/slow-new" ]; then touch "$STUB/creating"; sleep 1; fi
@@ -25,6 +26,7 @@ case "$1" in
 esac''',
     "t3-workers": 'echo "$*" >>"$STUB/t3-calls"; [ ! -e "$STUB/t3-fails" ] || exit 1; cat "$STUB/status.json"',
     "npx": 'if [[ "$*" == *--version* ]]; then echo 1.2.3; else echo "$*" >>"$STUB/local-renders"; fi',
+    "boat-render": "exit 1",  # Another installed copy. Nothing here may call it.
     "pgrep": "exit 0",  # Resolve is running, so auto mode wants Boat.
     "sleep": 'case "$1" in 60|1) exec /usr/bin/sleep "$1";; esac',
 }
@@ -40,8 +42,6 @@ class BoatRender(unittest.TestCase):
         for name, body in STUBS.items():
             (self.bin / name).write_text(f"#!/usr/bin/env bash\n{body}\n")
             (self.bin / name).chmod(0o755)
-        shutil.copy(SCRIPT, self.bin / "boat-render")
-        (self.bin / "boat-render").chmod(0o755)
         self.state = self.tmp / ".local/state/boat-render/sandboxes.json"
         self.budget(TTL + CI_START)
 
@@ -54,13 +54,27 @@ class BoatRender(unittest.TestCase):
     def flag(self, name):
         (self.tmp / name).touch()
 
-    def popen(self, *args, **env):
+    def popen(self, *args, ignore=(), before="", **env):
+        """Start the script with default signals, whatever this process ignores, except those in ignore."""
+        def signals():
+            for sig in STOPS:
+                signal.signal(sig, signal.SIG_IGN if sig in ignore else signal.SIG_DFL)
+
         clean = {k: v for k, v in os.environ.items() if not k.startswith(("BOAT_", "CANAIS_", "XDG_"))}
-        return subprocess.Popen(
-            ["bash", str(self.bin / "boat-render"), *args], text=True, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, start_new_session=True,
+        proc = subprocess.Popen(
+            ["bash", "-c", before + '\nexec bash "$@"', "bash", str(SCRIPT), *args], text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, preexec_fn=signals,
             env=dict(clean, HOME=str(self.tmp), STUB=str(self.tmp), XDG_RUNTIME_DIR=str(self.run_dir),
                      PATH=f"{self.bin}:{os.environ['PATH']}", **env))
+        self.addCleanup(self.kill, proc)
+        return proc
+
+    @staticmethod
+    def kill(proc):
+        """End a process that a failed or timed out test left behind, with its children."""
+        if proc.returncode is None:  # Not reaped yet, so the group id is still its own.
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.communicate(timeout=30)
 
     def finish(self, proc):
         out, err = proc.communicate(timeout=30)
@@ -72,7 +86,7 @@ class BoatRender(unittest.TestCase):
     def calls(self, verb):
         path = self.tmp / "boat-calls"
         lines = path.read_text().splitlines() if path.exists() else []
-        return [line for line in lines if line.split()[0] == verb]
+        return [line for line in lines if line.split()[:1] == [verb]]
 
     def rows(self):
         return json.loads(self.state.read_text()) if self.state.exists() else []
@@ -144,6 +158,16 @@ class BoatRender(unittest.TestCase):
         self.assertEqual(len((self.tmp / "local-renders").read_text().splitlines()), 1)
         self.assertEqual(self.calls("new"), [])
 
+    def test_auto_signed_out_renders_locally_except_during_a_game(self):
+        self.flag("signed-out")
+        self.assertEqual(self.render().returncode, 0)
+        (self.run_dir / "modo-jogo").touch()
+        res = self.render()
+        self.assertEqual(res.returncode, 75)
+        self.assertIn("--mode local", res.stderr)
+        self.assertEqual(len((self.tmp / "local-renders").read_text().splitlines()), 1)
+        self.assertEqual(self.render("--mode", "local").returncode, 0)
+
     def test_batch_counts_the_renders_already_running(self):
         self.budget(2 * TTL + CI_START)
         self.flag("hang")
@@ -176,6 +200,24 @@ class BoatRender(unittest.TestCase):
                 self.assertEqual(self.rows(), [])
                 self.assertEqual(list((self.tmp / ".cache/boat-render-tmp").iterdir()), [])
 
+    def test_ignored_hangup_keeps_the_render_and_still_deletes(self):
+        self.flag("slow-new")
+        args = ("render", str(self.project), str(self.tmp / "out.mp4"), "--mode", "boat")
+        proc = self.popen(*args, ignore=[signal.SIGHUP])  # As nohup does.
+        self.wait_for("creating")
+        os.killpg(proc.pid, signal.SIGHUP)
+        res = self.finish(proc)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(len(self.calls("delete")), 1)
+        self.flag("hang")
+        (self.tmp / "rendering").unlink()
+        proc = self.popen(*args, ignore=[signal.SIGHUP])
+        self.wait_for("rendering")
+        proc.send_signal(signal.SIGTERM)
+        self.assertEqual(self.finish(proc).returncode, 143)
+        self.assertEqual(len(self.calls("delete")), 2)
+        self.assertEqual(self.rows(), [])
+
     def test_signal_while_creating_still_deletes_the_sandbox(self):
         self.flag("slow-new")
         for count, sig in enumerate((signal.SIGINT, signal.SIGTERM, signal.SIGHUP), 1):
@@ -193,6 +235,20 @@ class BoatRender(unittest.TestCase):
         self.assertNotEqual(self.render("--mode", "boat").returncode, 0)
         self.assertEqual(self.rows(), [])
         self.assertEqual(self.calls("delete"), [])
+
+    def test_init_snapshot_leaves_the_record_of_an_earlier_run_alone(self):
+        # An earlier run had the same PID, and its delete failed.
+        stale = '''name=init-hf-render-base-$$; mkdir -p "$HOME"/.cache/boat-render-tmp "$HOME"/.local/state/boat-render
+            echo '{"id": "bx_stale"}' >"$HOME/.cache/boat-render-tmp/$name.json"
+            printf '[{"name": "%s", "id": "bx_stale", "rate": 1, "until": 9999999999}]' "$name" \\
+              >"$HOME/.local/state/boat-render/sandboxes.json"'''
+        for headroom, code in ((0, 75), (10 ** 12, 0)):
+            with self.subTest(headroom):
+                self.budget(headroom)
+                res = self.finish(self.popen("init-snapshot", before=stale))
+                self.assertEqual(res.returncode, code, res.stderr)
+                self.assertFalse([c for c in self.calls("delete") if "bx_stale" in c])
+                self.assertEqual([r["id"] for r in self.rows()], ["bx_stale"])
 
     def test_failed_delete_is_reported_held_and_retried(self):
         self.flag("fail-delete")
@@ -224,6 +280,18 @@ class BoatRender(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(self.calls("delete"), [])
         self.assertEqual([(r["name"], r["id"]) for r in self.rows()], [("reused-bx_mine", None)])
+
+    def test_reused_sandbox_price_is_read_from_both_info_shapes(self):
+        for wrap in (lambda box: {"sandbox": box}, lambda box: box):
+            for price in (1, 4):
+                with self.subTest(price=price, info=wrap({})):
+                    (self.tmp / "info.json").write_text(
+                        json.dumps(wrap({"state": "stopped", "billingMultiplier": price})))
+                    for spare, code in ((-1, 75), (0, 0)):
+                        self.state.unlink(missing_ok=True)
+                        self.budget(price * TTL + CI_START + spare)
+                        res = self.render("--mode", "boat", "--snapshot", "", "--boat-id", "bx_mine")
+                        self.assertEqual(res.returncode, code, res.stderr)
 
 
 if __name__ == "__main__":

@@ -11,6 +11,7 @@
 # A sandbox starts only when the daily pace from t3-workers holds its whole lifetime plus one CI start.
 # Exit code 75 means there is no room now. TYPE is default, or large at twice the cost.
 # The sandbox stops after --ttl seconds (BOAT_RENDER_TTL, default 3600). Raise it for a longer render.
+# INT, TERM and HUP delete the sandbox. Under nohup a hangup is ignored: the render finishes, then deletes it.
 # shellcheck disable=SC2016  # Single quotes hold jq variables.
 set -euo pipefail
 
@@ -44,10 +45,11 @@ boat_signed_in() {
   [[ -n "$st" && "$st" != *"signed out"* && "$st" != *"| no plan |"* ]]
 }
 
+game_mode() { [ -e "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/modo-jogo" ]; }
+
 pc_is_busy() {
-  local run=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
   # 1. Game mode active (excluding installers)
-  if [ -e "$run/modo-jogo" ]; then
+  if game_mode; then
     return 0
   fi
   # 2. DaVinci Resolve or Android emulator running
@@ -178,6 +180,8 @@ arm_cleanup() {
   trap 'exit 143' TERM
 }
 
+disarm_cleanup() { trap - EXIT HUP INT TERM; }
+
 # Bash runs a trap only after a foreground command ends, so long steps run in the background.
 run() {
   local rc=0
@@ -273,9 +277,9 @@ cmd_init_snapshot() {
   local versao
   versao=$(npx --no-install hyperframes --version 2>/dev/null | tail -1 || npx -y hyperframes --version | tail -1)
   echo "boat-render: provisioning base sandbox for snapshot '$snap' (hyperframes@$versao)" >&2
-  VM_NAME="init-$snap-$$"
+  VM_NAME="init-$(date +%Y%m%d-%H%M%S)-$$"  # A PID alone can match the record of an earlier run.
   arm_cleanup
-  reserve "$VM_NAME" "$RATE" || exit "$EX_TEMPFAIL"
+  reserve "$VM_NAME" "$RATE" || { disarm_cleanup; exit "$EX_TEMPFAIL"; }
   new_vm
 
   run boat exec --no-update "$VM_ID" --timeout 0 -- bash -lc "
@@ -318,6 +322,9 @@ cmd_render() {
     if pc_is_busy && boat_signed_in; then
       mode="boat"
       echo "boat-render: PC busy -> offloading to boat.dev" >&2
+    elif game_mode; then
+      echo "boat-render: a game is running and boat.dev is signed out; retry later, or use --mode local" >&2
+      exit "$EX_TEMPFAIL"
     else
       mode="local"
     fi
@@ -338,7 +345,7 @@ cmd_render() {
         stopping|starting|resuming) die "sandbox $boat_id is not ready; retry shortly" ;;
       esac
       row="reused-$boat_id"
-      rate=$(jq '[(.sandbox.billingMultiplier // 2), 1] | max' <<<"$info")
+      rate=$(jq '[(.sandbox.billingMultiplier // .billingMultiplier // 2), 1] | max' <<<"$info")
     else
       die "no snapshot '$snap' and no --boat-id configured; run 'boat-render init-snapshot'"
     fi
@@ -346,8 +353,8 @@ cmd_render() {
 
     arm_cleanup
     if ! reserve "$row" "$rate"; then
-      trap - EXIT HUP INT TERM
-      if [ -n "$auto" ] && [ ! -e "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/modo-jogo" ]; then
+      disarm_cleanup
+      if [ -n "$auto" ] && ! game_mode; then
         echo "boat-render: rendering locally instead" >&2
         render_local "$projeto" "$saida" "${hf_args[@]}"
       fi
@@ -402,7 +409,7 @@ cmd_batch() {
       running=$((running - 1))
     done
     # shellcheck disable=SC2086
-    boat-render render "$proj" "$out" --mode boat --type "$DEFAULT_TYPE" --ttl "$TTL" --snapshot "$snap" -- ${extra:-} &
+    "$BASH" "$0" render "$proj" "$out" --mode boat --type "$DEFAULT_TYPE" --ttl "$TTL" --snapshot "$snap" -- ${extra:-} &
     pids+=($!)
     running=$((running + 1))
   done < "$jobs_file"
