@@ -349,7 +349,7 @@ with f.ThreadPoolExecutor(1) as pool:
         done = ci["sp"].run([ci["sys"].executable, "-c", code, tool], capture_output=True, text=True, timeout=10)
         self.assertEqual((done.returncode, done.stdout), (143, "released l-1\n"))
 
-    def test_a_stopped_boat_leaves_one_pending_status_until_a_later_poll_finishes(self):
+    def test_boat_takes_a_lease_only_when_it_can_run(self):
         for state, startable, runs in (("stopped", False, False), ("stopping", True, False), ("stopped", True, True),
                                        ("idle", False, True)):
             status = json.dumps({"workers": [{"name": "boat", "boat": {"state": state, "startable": startable}}]})
@@ -363,6 +363,8 @@ with f.ThreadPoolExecutor(1) as pool:
                 else:
                     self.assertRaises(ci["Unavailable"], ci["ensure_boat"])
             self.assertEqual(lease.called, runs)
+
+    def test_a_stopped_boat_leaves_one_pending_status_until_a_later_poll_finishes(self):
         off = Mock(side_effect=ci["Unavailable"]("Boat is off"))
         with patch.dict(module, verify=off):
             pr = dict(number=2, user={"login": "ElbertePlinio"}, base={"ref": "main"},
