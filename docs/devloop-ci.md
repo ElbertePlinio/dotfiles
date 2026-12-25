@@ -94,6 +94,10 @@ untrusted content. The controller never unpacks it.
 The archive must be smaller than 32 MiB. A failed coverage check still fails CI.
 
 Run `devloop-ci retry OWNER/REPO` for a failed check after fixing a worker.
+The status names the command that failed. The end of the job's output stays on this PC in
+`~/.local/state/devloop-ci/logs/`, at most 200 lines for each of the newest 40 failed jobs. The files are
+private, because a log can show source. Treat them as untrusted text. A lost connection and a
+coverage job leave no log.
 Failures stay recorded until you retry or change the revision. A PR check that
 waits for Boat stays `pending` on GitHub and a later poll finishes it. If Boat
 stops during a job or an image build, the job waits and runs once more. A second stop is a failure. Pending

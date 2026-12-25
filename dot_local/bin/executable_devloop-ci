@@ -22,6 +22,7 @@ from urllib.parse import quote
 
 HOME = Path.home()
 STATE = HOME / ".local/state/devloop-ci"
+LOG_BYTES, LOG_LINES, LOG_FILES = 100_000, 200, 40
 NODE = "node@sha256:9e8b1147e80ab337b0f2f41bfac690fea276ca07260da6131096cee403152d63"
 BUN = "oven/bun@sha256:e10577f0db68676a7024391c6e5cb4b879ebd17188ab750cf10024a6d700e5c4"
 WEB = "oven/bun@sha256:1d22548f177f4ff38e0c15baa3c2c46c6c2060ba2d1bc573bb4720b407548f1d"
@@ -185,6 +186,10 @@ grep -rlZ --include='*_test.dart' 'Platform.isLinux' test | xargs -0 flutter tes
     ],
 }
 # app.yml runs on the Grok Bot Mac first. It is faster and spends no Boat hours.
+# Names the command that stopped the job, for the log and the reason.
+STEP_TRAP = """set -E
+trap 'echo "devloop step: $BASH_COMMAND" | head -n 1' ERR
+"""
 MAC_APP = """set -eo pipefail
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin CI=true FLUTTER_SUPPRESS_ANALYTICS=true
 sdk="$HOME/devloop-ci/flutter-3.50.2"
@@ -203,7 +208,7 @@ tar -xzf -
 # macOS has no timeout command. End the whole job group here, even if the PC is gone.
 set -m
 (
-""" + PLATFORM[PICKDECK_APP][0][2] + """
+""" + STEP_TRAP + PLATFORM[PICKDECK_APP][0][2] + """
 ) &
 job=$!
 (sleep 1080; kill -KILL -- "-$job") >/dev/null 2>&1 &
@@ -376,6 +381,7 @@ dart pub global activate fvm 4.1.2
 fvm --version
 node --version""")
     if profile == "pickdeck":
+        # clang, lld and llvm: flutter test compiles the native code of pdfium_dart.
         return (f"""FROM {PICKDECK_BUN} AS bun
 FROM {NODE} AS node
 FROM {UV} AS uv
@@ -388,7 +394,7 @@ ENV CI=true HOME=/tmp FLUTTER_SUPPRESS_ANALYTICS=true PUB_CACHE=/opt/pub
 ENV UV_PYTHON_INSTALL_DIR=/opt/python PATH=/opt/flutter/bin:$PATH
 """, """export DEBIAN_FRONTEND=noninteractive
 apt-get -o Acquire::Retries=2 update
-apt-get install -y --no-install-recommends ca-certificates curl git jq unzip xz-utils zip python3 openssl openssh-client rsync procps libsqlite3-0 libglu1-mesa fontconfig
+apt-get install -y --no-install-recommends ca-certificates curl git jq unzip xz-utils zip python3 openssl openssh-client rsync procps libsqlite3-0 libglu1-mesa fontconfig clang lld llvm libc6-dev
 git -c http.version=HTTP/1.1 clone -q --depth 1 --branch 3.50.2 https://github.com/flutter/flutter.git /opt/flutter
 test "$(git -C /opt/flutter rev-parse HEAD)" = 7ba05ddf9b7af365a5d690bd7c42718d74a17a75
 flutter config --no-analytics
@@ -678,11 +684,41 @@ RUN node --version && bun --version
     return result
 
 
-def worker_passed(code, what="worker"):
+def worker_passed(code, what="worker", step=""):
     if code:
-        error = ValueError(f"{what} failed ({code})")
+        error = ValueError(f"{what} failed ({code})" + (f" at: {step}" if step else ""))
         error.code = code
         raise error
+
+
+def run_logged(prefix, cmd, source, timeout, name, what="worker"):
+    """Run a job. Of a failed one, keep the end of the output on this PC and name the step in the error."""
+    # The worker cuts the output, so a loud job cannot fill this disk.
+    script = shlex.join(cmd) + f" 2>&1 | tail -c {LOG_BYTES}"
+    with tempfile.TemporaryFile(dir="/var/tmp") as output:
+        code = sp.run([*prefix, shlex.join(["bash", "-o", "pipefail", "-c", script])], stdin=source, stdout=output,
+                      stderr=sp.STDOUT, timeout=timeout).returncode
+        if code and code != 255:
+            output.seek(0)
+            worker_passed(code, what, save_log(output.read(LOG_BYTES), name))
+    worker_passed(code, what)
+
+
+def save_log(raw, name):
+    """Write the last lines to a private file. The log is untrusted text and can hold private source: never print it."""
+    text = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", raw.decode(errors="replace")).replace("\r", "\n")
+    lines = ["".join(c for c in line if c.isprintable() or c == "\t") for line in text.split("\n")]
+    logs = STATE / "logs"
+    logs.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = logs / f"{name}.log"
+    path.unlink(missing_ok=True)
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as file:
+        file.write("\n".join(lines[-LOG_LINES:]) + "\n")
+    for old in sorted(logs.glob("*.log"), key=lambda p: p.stat().st_mtime_ns, reverse=True)[LOG_FILES:]:
+        old.unlink(missing_ok=True)
+    print("log", path, flush=True)
+    step = next((line for line in lines if line.startswith("devloop step: ")), "")
+    return step.removeprefix("devloop step: ")[:120]
 
 
 def collect_coverage(argv, source, revision):
@@ -720,9 +756,9 @@ def one_line(error):
     return "".join(c for c in text if c.isprintable())[:200]
 
 
-def run_mac(source):
+def run_mac(source, revision):
     """Return False when the Mac cannot take the job. A failed check still raises."""
-    code, reason = 255, "connection lost or SDK download failed (255)"
+    reason = "connection lost or SDK download failed (255)"
     try:
         target = mac_target()
     except (OSError, ValueError, KeyError, TypeError, sp.SubprocessError) as error:
@@ -730,14 +766,15 @@ def run_mac(source):
     if target:
         source.seek(0)
         # A timeout is a failed check. Do not repeat a hung test on Boat.
-        code = sp.run(["tailscale", "ssh", target, shlex.join(["/bin/bash", "-c", MAC_APP])], stdin=source,
-                      stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=1200).returncode
-    # 255 is a lost connection or a failed SDK download.
-    if code == 255:
-        print("Mac unavailable, using Boat:", reason, file=sys.stderr)
-        return False
-    require(code == 0, f"Mac failed ({code})")
-    return True
+        try:
+            run_logged(["tailscale", "ssh", target], ["/bin/bash", "-c", MAC_APP], source, 1200,
+                       f"mac-{revision[:12]}", "Mac")
+            return True
+        except ValueError as error:
+            if getattr(error, "code", None) != 255:
+                raise
+    print("Mac unavailable, using Boat:", reason, file=sys.stderr)
+    return False
 
 
 @contextlib.contextmanager
@@ -758,7 +795,7 @@ def boat_step():
 
 
 def execute(source, blob, revision):
-    if blob == PICKDECK_APP and run_mac(source):
+    if blob == PICKDECK_APP and run_mac(source, revision):
         return
     with boat_step():
         ensure_boat()
@@ -791,7 +828,7 @@ def run_container(source, blob, revision, image, steps):
 cd "$(mktemp -d)"
 mkdir src && cd src
 tar -xzf -
-""" + steps
+""" + (steps if blob == COVERAGE else STEP_TRAP + steps)
     cmd = ["docker", "run", "--rm", "-i", "--init", "--network=devloop-ci", "--user", "1000:1000",
            "--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit=512",
            *limits(JOB_SIZE), "-e", "HOME=/tmp", "-e", "CI=true",
@@ -800,10 +837,7 @@ tar -xzf -
     if blob == COVERAGE:
         return collect_coverage([*remote(), shlex.join(cmd)], source, revision)
     # The worker receives the archive on stdin, never a GitHub token or .git directory.
-    # Discard job logs, which can include private source, terminal codes and credentials.
-    result = sp.run([*remote(), shlex.join(cmd)], stdin=source, stdout=sp.DEVNULL,
-                    stderr=sp.DEVNULL, timeout=1320)
-    worker_passed(result.returncode)
+    run_logged(remote(), cmd, source, 1320, f"{blob[:12]}-{revision[:12]}")
 
 
 def checkout(directory, info, pull):
