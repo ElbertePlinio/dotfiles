@@ -36,6 +36,8 @@ STUBS = {
             'exec) cat "$STUB/boat-exec.json";; extend) echo "$*" >>"$STUB/extended"; '
             'if [ -e "$STUB/extend-fails" ]; then exit 1; fi;; '
             'stop) echo "$*" >>"$STUB/stopped"; '
+            'if [ -e "$STUB/stop-stopping" ]; then sed -i s/running/stopping/ "$STUB/boat-info.json"; exit 1; fi; '
+            'if [ -e "$STUB/stop-uncertain" ]; then printf "{}" >"$STUB/boat-info.json"; exit 1; fi; '
             'if [ -e "$STUB/stop-fails" ]; then exit 1; fi; '
             'sed -i s/running/stopped/ "$STUB/boat-info.json"; '
             'sed -i s/reachable/unreachable/ "$STUB/links.json";; '
@@ -964,7 +966,8 @@ class Workers(unittest.TestCase):
                             for r in results))
 
     def test_finite_ceiling_warns_early_and_refuses_extension_at_limit(self):
-        cfg = self.ondemand_cfg(maxSessionSeconds=7200, warnBeforeCeilingSeconds=1800, extendBelowSeconds=900)
+        cfg = self.ondemand_cfg(maxSessionSeconds=7200, warnBeforeCeilingSeconds=1800,
+                                extendBelowSeconds=900, leaseTtlSeconds=3600)
         self.links(boat="unreachable", mini=None, boat_urls=["https://t3-boat-vm.example"])
         acq = self.cli("acquire", "boat", "--purpose", "long-job", "--pid", str(os.getpid()), "--json",
                        config=cfg, now_ts=NOW)
@@ -973,25 +976,29 @@ class Workers(unittest.TestCase):
         self.threads("running")
         # At t=+3000s (stops in 600s, ceiling in 4200s): extends cleanly within ceiling!
         self.boat(state="running", now_ts=NOW + 3000, stops_in=600)
-        self.cli("heartbeat", "boat", "--lease", lease_id, "--json", config=cfg, now_ts=NOW + 3000)
+        hb1 = self.cli("heartbeat", "boat", "--lease", lease_id, "--json", config=cfg, now_ts=NOW + 3000)
+        self.assertEqual(hb1.returncode, 0, hb1.stderr)
         g1 = self.cli("guard", config=cfg, now_ts=NOW + 3000)
         self.assertEqual(g1.returncode, 0, g1.stderr)
         self.assertIn("--ttl 3600", self.read("extended"))
         # At t=+5600s (1600s before 7200s ceiling -> inside 1800s warn window): emits pre-limit warning!
         self.boat(state="running", now_ts=NOW + 5600, stops_in=1500)
-        self.cli("heartbeat", "boat", "--lease", lease_id, "--json", config=cfg, now_ts=NOW + 5600)
+        hb2 = self.cli("heartbeat", "boat", "--lease", lease_id, "--json", config=cfg, now_ts=NOW + 5600)
+        self.assertEqual(hb2.returncode, 0, hb2.stderr)
         g2 = self.cli("guard", config=cfg, now_ts=NOW + 5600)
         self.assertIn("ceiling", g2.stderr.lower())
         # At t=+6700s (ceiling_left=500s, stops_in=800s): extending to 500s would SHORTEN remaining 800s -> skip!
         (self.stub / "extended").unlink()
         self.boat(state="running", now_ts=NOW + 6700, stops_in=800)
-        self.cli("heartbeat", "boat", "--lease", lease_id, "--json", config=cfg, now_ts=NOW + 6700)
+        hb3 = self.cli("heartbeat", "boat", "--lease", lease_id, "--json", config=cfg, now_ts=NOW + 6700)
+        self.assertEqual(hb3.returncode, 0, hb3.stderr)
         g_short = self.cli("guard", config=cfg, now_ts=NOW + 6700)
         self.assertEqual(self.read("extended"), "")
         self.assertIn("ceiling", g_short.stderr.lower())
         # At t=+7200s (at ceiling, stops in 300s): REFUSES extension even though active!
         self.boat(state="running", now_ts=NOW + 7200, stops_in=300)
-        self.cli("heartbeat", "boat", "--lease", lease_id, "--json", config=cfg, now_ts=NOW + 7200)
+        hb4 = self.cli("heartbeat", "boat", "--lease", lease_id, "--json", config=cfg, now_ts=NOW + 7200)
+        self.assertEqual(hb4.returncode, 0, hb4.stderr)
         g3 = self.cli("guard", config=cfg, now_ts=NOW + 7200)
         self.assertEqual(self.read("extended"), "")
         self.assertIn("ceiling", g3.stderr.lower())
@@ -1239,7 +1246,7 @@ class Workers(unittest.TestCase):
         self.assertEqual(self.read("stopped"), "")
         job.update(state="done")
         job_path.write_text(json.dumps(job))
-        # 2. Failed/slow stop: pendingStopAt is persisted before boat stop!
+        # 2. Definitive stop refusal while still running clears pendingStopAt so a later manual stop is respected!
         self.boat(state="running", now_ts=NOW + 200, stops_in=2800)
         self.cli("guard", config=cfg, now_ts=NOW + 200)  # Starts grace again.
         (self.stub / "stop-fails").touch()
@@ -1247,25 +1254,240 @@ class Workers(unittest.TestCase):
         g_fail = self.cli("guard", config=cfg, now_ts=NOW + 300)
         self.assertIn("failed to pause", g_fail.stderr.lower())
         lc = json.loads((self.tmp / "state/lifecycle/boat.json").read_text())
-        self.assertIsNotNone(lc.get("pendingStopAt"))
-        # Uncertain state (unreadable boat info) must NOT be treated as permission to wake.
-        (self.stub / "boat-info.json").write_text("{}")
-        unc = self.cli("acquire", "boat", "--purpose", "unc", "--pid", str(os.getpid()),
-                       "--json", config=cfg, now_ts=NOW + 310)
-        self.assertNotEqual(unc.returncode, 0)
-        self.assertIn("uncertain", json.loads(unc.stdout)["reason"].lower())
-        # When the slow stop completes shortly after, it is NOT misclassified as a manual stop!
+        self.assertIsNone(lc.get("pendingStopAt"))
+        self.assertIsNone(lc.get("pendingStopHydratedAt"))
+        # A subsequent manual stop within 600s MUST be detected as manual and block automatic restart!
         self.boat(state="stopped", now_ts=NOW + 350)
         self.links(boat="unreachable", mini=None, boat_urls=["https://t3-boat-vm.example"])
-        st_after = json.loads(self.cli("status", "--json", config=cfg, now_ts=NOW + 350).stdout)["workers"][1]
-        self.assertFalse(st_after["lifecycle"]["manualStopBlocked"])
-        self.assertTrue(st_after["boat"]["startable"])
+        st_manual = json.loads(self.cli("status", "--json", config=cfg, now_ts=NOW + 350).stdout)["workers"][1]
+        self.assertTrue(st_manual["lifecycle"]["manualStopBlocked"])
+        self.assertFalse(st_manual["boat"]["startable"])
+        (self.stub / "stop-fails").unlink()
+
+        # 3. Real delayed stopping (boat stop exits non-zero while sandbox enters 'stopping' with matching hydration):
+        acq_s = self.cli("acquire", "boat", "--purpose", "delayed-stop", "--work-id", "w-delayed-stop",
+                         "--clear-manual-stop", "--pid", str(os.getpid()), "--json", config=cfg, now_ts=NOW + 400)
+        self.assertEqual(acq_s.returncode, 0, acq_s.stderr)
+        self.cli("release", "boat", "--lease", json.loads(acq_s.stdout)["leaseId"], "--status", "success",
+                 "--evidence", str(ev), "--collected", "--json", config=cfg, now_ts=NOW + 410)
+        self.boat(state="running", now_ts=NOW + 420, stops_in=3000)
+        self.cli("guard", config=cfg, now_ts=NOW + 420)  # Starts grace.
+        (self.stub / "stop-stopping").touch()
+        self.boat(state="running", now_ts=NOW + 500, stops_in=2920)
+        g_stopping = self.cli("guard", config=cfg, now_ts=NOW + 500)
+        (self.stub / "stop-stopping").unlink()
+        self.assertIn("stopping", g_stopping.stdout.lower())
+        lc_s = json.loads((self.tmp / "state/lifecycle/boat.json").read_text())
+        self.assertEqual(lc_s["ownership"], "none")
+        self.assertIsNotNone(lc_s.get("lastControllerStopAt"))
+        self.assertIsNone(lc_s.get("pendingStopAt"))
+        # Once the delayed stop finishes -> NOT misclassified as manual stop.
+        self.boat(state="stopped", now_ts=NOW + 540)
+        self.links(boat="unreachable", mini=None, boat_urls=["https://t3-boat-vm.example"])
+        st_delayed = json.loads(self.cli("status", "--json", config=cfg, now_ts=NOW + 540).stdout)["workers"][1]
+        self.assertFalse(st_delayed["lifecycle"]["manualStopBlocked"])
+        self.assertTrue(st_delayed["boat"]["startable"])
+
+        # 4. Ambiguous post-stop state (post-check unreadable): pending intent matches ONLY exact hydration, fails closed otherwise!
+        acq_u = self.cli("acquire", "boat", "--purpose", "uncertain-stop", "--work-id", "w-unc-stop",
+                         "--pid", str(os.getpid()), "--json", config=cfg, now_ts=NOW + 600)
+        self.assertEqual(acq_u.returncode, 0, acq_u.stderr)
+        self.cli("release", "boat", "--lease", json.loads(acq_u.stdout)["leaseId"], "--status", "success",
+                 "--evidence", str(ev), "--collected", "--json", config=cfg, now_ts=NOW + 610)
+        self.boat(state="running", now_ts=NOW + 620, stops_in=3000)
+        self.cli("guard", config=cfg, now_ts=NOW + 620)
+        (self.stub / "stop-uncertain").touch()
+        self.boat(state="running", now_ts=NOW + 700, stops_in=2920)
+        g_unc = self.cli("guard", config=cfg, now_ts=NOW + 700)
+        (self.stub / "stop-uncertain").unlink()
+        self.assertIn("uncertain", g_unc.stderr.lower())
+        lc_u = json.loads((self.tmp / "state/lifecycle/boat.json").read_text())
+        self.assertIsNotNone(lc_u.get("pendingStopAt"))
+        self.assertEqual(lc_u.get("pendingStopHydratedAt"), "2026-12-23T08:00:00Z")
+        # Unreadable boat info must NOT allow acquire.
+        unc = self.cli("acquire", "boat", "--purpose", "unc", "--pid", str(os.getpid()),
+                       "--json", config=cfg, now_ts=NOW + 710)
+        self.assertNotEqual(unc.returncode, 0)
+        self.assertIn("uncertain", json.loads(unc.stdout)["reason"].lower())
+        # Missing or mismatched hydration on stopped state MUST fail closed (treated as manual stop)!
+        for bad_hyd in (None, "2026-12-24T09:00:00Z"):
+            self.boat(state="stopped", now_ts=NOW + 720, hydrated_at=bad_hyd)
+            self.links(boat="unreachable", mini=None, boat_urls=["https://t3-boat-vm.example"])
+            st_bad = json.loads(self.cli("status", "--json", config=cfg, now_ts=NOW + 720).stdout)["workers"][1]
+            self.assertTrue(st_bad["lifecycle"]["manualStopBlocked"], bad_hyd)
+            self.assertFalse(st_bad["boat"]["startable"], bad_hyd)
+        # Matching pending hydration on stopped state IS explained by the controller stop!
+        self.boat(state="stopped", now_ts=NOW + 740, hydrated_at="2026-12-23T08:00:00Z")
+        self.links(boat="unreachable", mini=None, boat_urls=["https://t3-boat-vm.example"])
+        st_match = json.loads(self.cli("status", "--json", config=cfg, now_ts=NOW + 740).stdout)["workers"][1]
+        self.assertFalse(st_match["lifecycle"]["manualStopBlocked"])
+        self.assertTrue(st_match["boat"]["startable"])
+
+    def test_guard_coordinates_initial_read_under_start_lock(self):
+        cfg = self.ondemand_cfg(graceSeconds=60, autoStop=True)
+        self.links(boat="unreachable", mini=None, boat_urls=["https://t3-boat-vm.example"])
+        self.boat(state="stopped", now_ts=NOW)
+        (self.tmp / "config.json").write_text(json.dumps(cfg))
+        lc_dir = self.tmp / "state/lifecycle"
+        lc_dir.mkdir(parents=True, exist_ok=True)
+        # Hold boat.start.lock while boat-info is still 'stopped'; start guard -> it must block until lock is released.
+        lock_file = lc_dir / "boat.start.lock"
+        holder = subprocess.Popen(
+            ["flock", str(lock_file), "sleep", "5"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            time.sleep(0.2)
+            env = self.env()
+            env["T3_WORKERS_NOW"] = str(NOW + 100)
+            guard_proc = subprocess.Popen(
+                [sys.executable, str(SCRIPT), "guard"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, cwd=self.project,
+            )
+            time.sleep(0.3)
+            # Guard must still be waiting on start_lock (not finished with stale 'stopped').
+            self.assertIsNone(guard_proc.poll())
+            # While holding start_lock, simulate a concurrent resume completing!
+            self.boat(state="running", now_ts=NOW + 100, stops_in=3600, hydrated_at="2026-12-25T10:00:00Z")
+            self.links(boat="reachable", mini=None, boat_urls=["https://t3-boat-vm.example"])
+            self.threads("running")
+            (lc_dir / "boat.json").write_text(json.dumps({
+                "worker": "boat",
+                "ownership": "controller",
+                "startedAt": NOW + 100,
+                "expectedStopAt": NOW + 3700,
+                "hydratedAt": "2026-12-25T10:00:00Z",
+                "manualStopBlocked": False,
+                "leases": {},
+                "completedWorkIds": {},
+                "collection": {"required": False, "verified": True, "failedRuns": []},
+            }))
+        finally:
+            holder.terminate()
+            holder.wait(timeout=5)
+        _, g_err = guard_proc.communicate(timeout=15)
+        self.assertEqual(guard_proc.returncode, 0, g_err)
+        lc_after = json.loads((lc_dir / "boat.json").read_text())
+        self.assertEqual(lc_after["ownership"], "controller")
+        self.assertFalse(lc_after["manualStopBlocked"])
+
+    def test_expired_lease_reaped_before_heartbeat_and_release(self):
+        cfg = self.ondemand_cfg(graceSeconds=60, autoStop=True, leaseTtlSeconds=300)
+        self.links(boat="unreachable", mini=None, boat_urls=["https://t3-boat-vm.example"])
+        # 1. Expired lease must NOT be resurrected by heartbeat!
+        acq1 = self.cli("acquire", "boat", "--purpose", "exp-hb", "--work-id", "w-exp-hb",
+                        "--ttl", "300", "--pid", str(os.getpid()), "--json", config=cfg, now_ts=NOW)
+        self.assertEqual(acq1.returncode, 0, acq1.stderr)
+        lid1 = json.loads(acq1.stdout)["leaseId"]
+        hb_late = self.cli("heartbeat", "boat", "--lease", lid1, "--ttl", "300", "--json",
+                           config=cfg, now_ts=NOW + 350)
+        self.assertEqual(hb_late.returncode, 75)
+        self.assertEqual(json.loads(hb_late.stdout)["outcome"], "blocked")
+        lc1 = json.loads((self.tmp / "state/lifecycle/boat.json").read_text())
+        self.assertNotIn(lid1, lc1["leases"])
+        self.assertTrue(lc1["collection"]["failedRuns"])
+        # 2. Expired lease must NOT be accepted by release!
+        acq2 = self.cli("acquire", "boat", "--purpose", "exp-rel", "--work-id", "w-exp-rel",
+                        "--ttl", "300", "--pid", str(os.getpid()), "--json", config=cfg, now_ts=NOW + 400)
+        self.assertEqual(acq2.returncode, 0, acq2.stderr)
+        lid2 = json.loads(acq2.stdout)["leaseId"]
+        rel_late = self.cli("release", "boat", "--lease", lid2, "--status", "success",
+                            "--summary", "late success", "--collected", "--json",
+                            config=cfg, now_ts=NOW + 750)
+        self.assertEqual(rel_late.returncode, 75)
+        self.assertEqual(json.loads(rel_late.stdout)["outcome"], "blocked")
+        lc2 = json.loads((self.tmp / "state/lifecycle/boat.json").read_text())
+        self.assertNotIn(lid2, lc2["leases"])
+        results = json.loads(self.cli("results", "--worker", "boat", "--limit", "10", "--json", config=cfg).stdout)
+        by_wid = {r["workId"]: r for r in results if r.get("workId")}
+        self.assertEqual(by_wid["w-exp-hb"]["outcome"], "interrupted")
+        self.assertFalse(by_wid["w-exp-hb"]["collected"])
+        self.assertEqual(by_wid["w-exp-rel"]["outcome"], "interrupted")
+        self.assertFalse(by_wid["w-exp-rel"]["collected"])
+
+    def test_tracked_token_source_files_allowed_and_omissions_notified(self):
+        safe_tracked = [
+            "board/token.py",
+            "tokens.css",
+            "auth/token.go",
+            "app/routes/[token]/page.tsx",
+            "src/tokens/colors.ts",
+        ]
+        blocked_tracked = [
+            ("API_TOKEN.txt", "TOP_SECRET_DO_NOT_LOG_9911\n"),
+            ("auth/token.json", "{\"access_token\":\"SECRET_JSON_9922\"}\n"),
+            (".tokens/helper.py", "x = 1\n"),
+            ("secrets/token.py", "x = 2\n"),
+            ("app/routes/[token]/.env", "KEY=SECRET_ENV_9933\n"),
+        ]
+        for rel in safe_tracked:
+            p = self.project / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("// safe source\n")
+        for rel, body in blocked_tracked:
+            p = self.project / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(body)
+        self.git("add", *safe_tracked, *(rel for rel, _ in blocked_tracked))
+        # Untracked *token* source file must STILL remain excluded.
+        untracked = self.project / "scratch/token.py"
+        untracked.parent.mkdir(parents=True, exist_ok=True)
+        untracked.write_text("TOKEN = 'untracked'\n")
+
+        af = self.cli("allowed-files", str(self.project))
+        self.assertEqual(af.returncode, 0, af.stderr)
+        listed = af.stdout.splitlines()
+        for rel in safe_tracked:
+            self.assertIn(rel, listed)
+        for rel, _ in blocked_tracked:
+            self.assertNotIn(rel, listed)
+            self.assertIn(rel, af.stderr)
+        self.assertNotIn("scratch/token.py", listed)
+        self.assertIn("omitted 5 tracked file(s)", af.stderr)
+        for secret_val in ("TOP_SECRET_DO_NOT_LOG_9911", "SECRET_JSON_9922", "SECRET_ENV_9933"):
+            self.assertNotIn(secret_val, af.stderr)
+
+        # Queued snapshot keeps tracked safe token source files and passes trusted_snapshot_files validation.
+        qres = self.cli("queue", "add", "--dir", str(self.project), "--key", "tok-snap", "--", "true")
+        self.assertEqual(qres.returncode, 0, qres.stderr)
+        self.assertIn("omitted 5 tracked file(s)", qres.stderr)
+        snap_dir = self.snap("tok-snap")
+        snap_af = self.cli("allowed-files", str(snap_dir))
+        self.assertEqual(snap_af.returncode, 0, snap_af.stderr)
+        snap_listed = snap_af.stdout.splitlines()
+        for rel in safe_tracked:
+            self.assertIn(rel, snap_listed)
+        for rel, _ in blocked_tracked:
+            self.assertNotIn(rel, snap_listed)
+
+        # boat-dev forwards the tracked omission notice and syncs the safe tracked token source files.
+        cfg = self.ondemand_cfg(graceSeconds=600, autoStop=True)
+        self.links(boat="reachable", mini=None, boat_urls=["https://t3-boat-vm.example"])
+        self.boat(state="running", now_ts=NOW, stops_in=3000)
+        bd = self._write_boat_dev_stubs()
+        env = self._boat_dev_env(cfg, bd)
+        synced_out = self.tmp / "tok-synced.txt"
+        res_bd = subprocess.run(
+            ["bash", str(BOAT_DEV_SCRIPT), "run", "--backend", "ssh", "--dir", str(self.project),
+             "--", f"find . -type f | sort > {shlex.quote(str(synced_out))}"],
+            capture_output=True, text=True, env=env, cwd=self.project,
+        )
+        self.assertEqual(res_bd.returncode, 0, res_bd.stderr)
+        self.assertIn("omitted 5 tracked file(s)", res_bd.stderr)
+        self.assertNotIn("TOP_SECRET_DO_NOT_LOG_9911", res_bd.stderr)
+        synced = {line.removeprefix("./") for line in synced_out.read_text().splitlines()}
+        for rel in safe_tracked:
+            self.assertIn(rel, synced)
+        for rel, _ in blocked_tracked:
+            self.assertNotIn(rel, synced)
+        self.assertNotIn("scratch/token.py", synced)
 
     def _boat_dev_env(self, cfg, bin_dir, extra_env=None):
         (self.tmp / "config.json").write_text(json.dumps(cfg))
         env = self.env()
         env.update({
             "HOME": str(self.tmp / "home"),
+            "TMPDIR": str(self.tmp),
             "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
             "BOAT_DEV_BACKEND": "ssh",
             "BOAT_DEV_SSH_HOST": "boat-worker",
@@ -1505,11 +1727,11 @@ class Workers(unittest.TestCase):
         for wid in ("w-ssh255", "w-rsync", "w-tee", "w-sigterm"):
             self.assertEqual(by_wid[wid]["outcome"], "interrupted", wid)
             self.assertFalse(by_wid[wid]["collected"], wid)
-        # 6. Release failure preserves local evidence file instead of deleting it!
+        # 6. Release failure preserves local evidence file instead of deleting it and never prints raw output!
         fail_rel = self.tmp / "fail-release-t3w"
         fail_rel.write_text(
             f"#!/usr/bin/env bash\n"
-            f"if [ \"$1\" = release ]; then echo 'simulated release failure' >&2; exit 1; fi\n"
+            f"if [ \"$1\" = release ]; then echo 'RAW_RELEASE_ERR_SECRET_111' >&2; echo 'RAW_OUT_SECRET_222'; exit 1; fi\n"
             f"exec {shlex.quote(sys.executable)} {shlex.quote(str(SCRIPT))} \"$@\"\n"
         )
         fail_rel.chmod(0o755)
@@ -1520,12 +1742,82 @@ class Workers(unittest.TestCase):
             cwd=self.project,
         )
         self.assertNotEqual(res_relfail.returncode, 0)
+        self.assertNotIn("RAW_RELEASE_ERR_SECRET_111", res_relfail.stderr)
+        self.assertNotIn("RAW_OUT_SECRET_222", res_relfail.stderr)
         m = re.search(r"preserved evidence at (\S+?)(?::|$)", res_relfail.stderr)
         self.assertIsNotNone(m, res_relfail.stderr)
         preserved = Path(m.group(1))
         self.assertTrue(preserved.is_file(), f"expected preserved file at {preserved}")
+        self.assertEqual(preserved.stat().st_mode & 0o777, 0o600)
         self.assertIn("keep-my-evidence", preserved.read_text())
         preserved.unlink(missing_ok=True)
+
+        # 7. Release returning 0 with collected:false OR malformed JSON must preserve private temp evidence, fail if cmd succeeded, and never print outputTail!
+        for mode, payload, secret_tok, work_id in (
+            ("unverified",
+             '{"runId":"r1","collected":false,"collectionError":"collection I/O failed: disk full","outputTail":"TAIL_SECRET_333"}',
+             "TAIL_SECRET_333", "w-colfalse"),
+            ("malformed",
+             "NOT_JSON_OUTPUT_SECRET_444",
+             "NOT_JSON_OUTPUT_SECRET_444", "w-malformed"),
+        ):
+            stub_rel = self.tmp / f"rel-{mode}-t3w"
+            stub_rel.write_text(
+                f"#!/usr/bin/env bash\n"
+                f"if [ \"$1\" = release ]; then printf '%s\\n' {shlex.quote(payload)}; exit 0; fi\n"
+                f"exec {shlex.quote(sys.executable)} {shlex.quote(str(SCRIPT))} \"$@\"\n"
+            )
+            stub_rel.chmod(0o755)
+            res_u = subprocess.run(
+                ["bash", str(BOAT_DEV_SCRIPT), "run", "--backend", "ssh", "--dir", "none", "--", f"echo ev-{mode}"],
+                capture_output=True, text=True,
+                env=dict(env, BOAT_DEV_T3_WORKERS=str(stub_rel), BOAT_DEV_WORK_ID=work_id),
+                cwd=self.project,
+            )
+            self.assertEqual(res_u.returncode, 1, f"{mode}: {res_u.stderr}")
+            self.assertNotIn(secret_tok, res_u.stderr)
+            mu = re.search(r"preserved evidence at (\S+?)(?::|$)", res_u.stderr)
+            self.assertIsNotNone(mu, f"{mode}: {res_u.stderr}")
+            ev_p = Path(mu.group(1))
+            self.assertTrue(ev_p.is_file(), f"{mode}: expected preserved file at {ev_p}")
+            self.assertEqual(ev_p.stat().st_mode & 0o777, 0o600)
+            self.assertIn(f"ev-{mode}", ev_p.read_text())
+            ev_p.unlink(missing_ok=True)
+
+    def test_boat_dev_keeps_isolated_remote_outputs_and_reports_path(self):
+        cfg = self.ondemand_cfg(graceSeconds=600, autoStop=True)
+        self.links(boat="reachable", mini=None, boat_urls=["https://t3-boat-vm.example"])
+        self.boat(state="running", now_ts=NOW, stops_in=3000)
+        bd = self._write_boat_dev_stubs()
+        env = self._boat_dev_env(cfg, bd)
+        # 1. Build output (e.g. APK) stays intact in the isolated remote directory and path is reported!
+        res_ok = subprocess.run(
+            ["bash", str(BOAT_DEV_SCRIPT), "run", "--backend", "ssh", "--dir", str(self.project),
+             "--", "mkdir -p build/outputs && echo apk-payload > build/outputs/app-release.apk"],
+            capture_output=True, text=True, env=dict(env, BOAT_DEV_WORK_ID="w-apk"), cwd=self.project,
+        )
+        self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+        m_ok = re.search(r"boat-dev: remote workspace: boat-worker:~/(\S+)", res_ok.stderr)
+        self.assertIsNotNone(m_ok, res_ok.stderr)
+        remote_rel = m_ok.group(1)
+        apk_path = self.stub / "remote" / remote_rel / "build/outputs/app-release.apk"
+        self.assertTrue(apk_path.is_file(), f"expected APK preserved at {apk_path}")
+        self.assertEqual(apk_path.read_text(), "apk-payload\n")
+        # Offline results summary also records the remote path.
+        results = json.loads(self.cli("results", "--worker", "boat", "--limit", "5", "--json", config=cfg).stdout)
+        rec_apk = next(r for r in results if r.get("workId") == "w-apk")
+        self.assertIn(f"~/{remote_rel}", rec_apk.get("summary") or "")
+        # 2. Failed transfer (rsync error) STILL reports the unique remote path for recovery!
+        (self.stub / "bd-rsync-fail").touch()
+        res_fail = subprocess.run(
+            ["bash", str(BOAT_DEV_SCRIPT), "run", "--backend", "ssh", "--dir", str(self.project), "--", "true"],
+            capture_output=True, text=True, env=dict(env, BOAT_DEV_WORK_ID="w-rsync-path"), cwd=self.project,
+        )
+        (self.stub / "bd-rsync-fail").unlink()
+        self.assertNotEqual(res_fail.returncode, 0)
+        m_fail = re.search(r"boat-dev: remote workspace: boat-worker:~/(\S+)", res_fail.stderr)
+        self.assertIsNotNone(m_fail, res_fail.stderr)
+        self.assertNotEqual(m_fail.group(1), remote_rel)
 
     def test_auto_stop_switch_can_be_disabled_reversibly(self):
         cfg = self.ondemand_cfg(graceSeconds=60, autoStop=False)

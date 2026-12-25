@@ -153,6 +153,9 @@ prepare_sync_inputs() {
     cleanup_sync_tmp
     die "file filtering failed for '$abs_dir'${err_msg:+: $err_msg}"
   fi
+  if [ -s "$err_file" ]; then
+    cat "$err_file" >&2
+  fi
   rm -f "$err_file"
   SYNC_ABS_DIR="$abs_dir"
 }
@@ -266,22 +269,38 @@ run_ssh() {
       rel_args+=(--collection-failed --collection-error "${collection_error:-local evidence file missing}")
     fi
 
-    local rel_out rel_rc=0 had_e=0
+    local rel_out_file="${run_tmp}/release.out"
+    local rel_rc=0 had_e=0
     [[ $- == *e* ]] && had_e=1
     set +e
-    rel_out=$("$T3_WORKERS_BIN" "${rel_args[@]}" 2>&1)
+    "$T3_WORKERS_BIN" "${rel_args[@]}" >"$rel_out_file" 2>/dev/null
     rel_rc=$?
     if [ "$had_e" -eq 1 ]; then set -e; fi
-    if [ "$rel_rc" -eq 0 ]; then
+    if [ "$rel_rc" -eq 0 ] && jq -e 'type == "object" and .collected == true' "$rel_out_file" >/dev/null 2>&1; then
       [ -n "$ev_file" ] && rm -f "$ev_file"
     else
       release_failed=1
-      if [ -n "$ev_file" ] && [ -f "$ev_file" ]; then
-        echo "boat-dev: warning: controller release failed (exit ${rel_rc}); preserved evidence at ${ev_file}${rel_out:+: ${rel_out}}" >&2
+      local rel_diag=""
+      if [ "$rel_rc" -ne 0 ]; then
+        local safe_reason=""
+        safe_reason=$(jq -r 'if type == "object" and (.reason | type) == "string" then .reason else empty end' "$rel_out_file" 2>/dev/null | head -n 1 | cut -c1-160 || true)
+        rel_diag="controller release failed (exit ${rel_rc})${safe_reason:+: ${safe_reason}}"
+      elif jq -e 'type == "object"' "$rel_out_file" >/dev/null 2>&1; then
+        local col_state="" safe_err=""
+        col_state=$(jq -r 'if .collected == false then "unverified (collected=false)" else "unverified (invalid collected field)" end' "$rel_out_file" 2>/dev/null || echo "unverified")
+        safe_err=$(jq -r 'if (.collectionError | type) == "string" then .collectionError else empty end' "$rel_out_file" 2>/dev/null | head -n 1 | cut -c1-160 || true)
+        rel_diag="controller collection ${col_state}${safe_err:+: ${safe_err}}"
       else
-        echo "boat-dev: warning: controller release failed (exit ${rel_rc})${rel_out:+: ${rel_out}}" >&2
+        rel_diag="controller collection malformed release response"
+      fi
+      if [ -n "$ev_file" ] && [ -f "$ev_file" ]; then
+        chmod 600 "$ev_file" 2>/dev/null || true
+        echo "boat-dev: warning: ${rel_diag}; preserved evidence at ${ev_file}" >&2
+      else
+        echo "boat-dev: warning: ${rel_diag}" >&2
       fi
     fi
+    rm -f "$rel_out_file"
   }
 
   handle_signal() {
@@ -364,6 +383,8 @@ run_ssh() {
     hash=$(printf '%s' "$abs_dir" | sha256sum | cut -c1-8)
     run_tag=$(printf '%s-%s-%s-%s' "$(date +%s%N 2>/dev/null || date +%s)" "$$" "${RANDOM}" "${work_id}" | sha256sum | cut -c1-12)
     remote_rel="${root_rel}/${safe_base}-${hash}-${run_tag}"
+    safe_summary="boat-dev: ${summary_target} (cmd:${cmd_sha}, remote:~/${remote_rel})"
+    echo "boat-dev: remote workspace: ${SSH_HOST}:~/${remote_rel}" >&2
 
     # shellcheck disable=SC2029
     ssh "${ssh_extra[@]}" "$SSH_HOST" "mkdir -p -- $(printf '%q' "${remote_rel}")"
@@ -402,7 +423,7 @@ run_ssh() {
 
     if [ "$run_rc" -eq 0 ]; then
       local remote_cmd
-      remote_cmd="d=\$HOME/$(printf '%q' "${remote_rel}"); cd -- \"\$d\" && bash -lc $(printf '%q' "$cmd"); rc=\$?; cd -- \"\$HOME\" && rm -rf -- \"\$d\"; exit \$rc"
+      remote_cmd="d=\"\$HOME/\"$(printf '%q' "${remote_rel}"); cd -- \"\$d\" && bash -lc $(printf '%q' "$cmd")"
       if [ "$use_ctrl" -eq 1 ]; then
         run_piped ssh "${ssh_extra[@]}" "$SSH_HOST" "$remote_cmd"
         run_rc=$piped_cmd_rc
