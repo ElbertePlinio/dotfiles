@@ -26,21 +26,22 @@ def load(path):
     return module
 
 
+def blocks(event, kind):
+    message = event.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    return [b for b in content if b["type"] == kind] if isinstance(content, list) else []
+
+
 def read_calls(trace):
     """List tool calls. `seen` holds the tool results the model had when it wrote that message."""
     calls, results, seen = [], "", {}
-    for line in trace.splitlines():
-        event = json.loads(line)
-        message = event.get("message")
-        if not isinstance(message, dict) or not isinstance(message.get("content"), list):
-            continue
-        for block in message["content"]:
-            if block["type"] == "tool_result":
-                results += json.dumps(block.get("content"))
+    for event in map(json.loads, trace.splitlines()):
+        results += "".join(json.dumps(b.get("content")) for b in blocks(event, "tool_result"))
         if event["type"] == "assistant":
             # Calls of one message arrive on separate lines, with results in between.
-            before = seen.setdefault(message["id"], results)
-            calls += [Call(message["id"], b["name"], b["input"], before) for b in message["content"] if b["type"] == "tool_use"]
+            key = event["message"]["id"]
+            before = seen.setdefault(key, results)
+            calls += [Call(key, b["name"], b["input"], before) for b in blocks(event, "tool_use")]
     return calls
 
 
