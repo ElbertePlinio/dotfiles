@@ -4,17 +4,38 @@
 #
 # Usage:
 #   boat-render init-snapshot [snapshot-name]   # Build/update cached snapshot (default: hf-render-base)
-#   boat-render render <project-dir> <out.mp4> [--mode auto|local|boat] [--snapshot NAME] [--boat-id ID] [-- <hyperframes args>]
-#   boat-render batch <jobs.tsv> [--snapshot NAME] [--concurrency N]
+#   boat-render render <project-dir> <out.mp4> [--mode auto|local|boat] [--type TYPE] [--ttl SECS] [--snapshot NAME] [--boat-id ID] [-- <hyperframes args>]
+#   boat-render batch <jobs.tsv> [--type TYPE] [--ttl SECS] [--snapshot NAME] [--concurrency N]
 #       jobs.tsv lines: <project-dir><TAB><out.mp4>[<TAB><extra hyperframes args>]
+#
+# A sandbox starts only when the daily pace from t3-workers holds its whole lifetime plus one CI start.
+# Exit code 75 means there is no room now. TYPE is default, or large at twice the cost.
+# The sandbox stops after --ttl seconds (BOAT_RENDER_TTL, default 3600). Raise it for a longer render.
+# shellcheck disable=SC2016  # Single quotes hold jq variables.
 set -euo pipefail
 
 DEFAULT_SNAPSHOT="${BOAT_RENDER_SNAPSHOT:-hf-render-base}"
 DEFAULT_BOAT_ID="${BOAT_RENDER_ID:-${CANAIS_BOAT_ID:-}}"
-DEFAULT_TYPE="${BOAT_RENDER_TYPE:-large}"
+DEFAULT_TYPE="${BOAT_RENDER_TYPE:-default}"
+TTL="${BOAT_RENDER_TTL:-3600}"
 LOCAL_SLOTS="${BOAT_RENDER_LOCAL_SLOTS:-2}"
+STATE_DIR="$HOME/.local/state/boat-render"
+STATE="$STATE_DIR/sandboxes.json"
+TMP="$HOME/.cache/boat-render-tmp"
+EX_TEMPFAIL=75
+VM_NAME="" CHILD="" REUSED_ID=""
 
 die() { echo "boat-render: $*" >&2; exit 2; }
+
+check_options() {
+  # RATE is credit seconds per second, as t3-workers prices each type.
+  case "$DEFAULT_TYPE" in
+    small|default) RATE=1 ;;
+    large) RATE=2 ;;
+    *) die "unknown machine type '$DEFAULT_TYPE' (use small, default or large)" ;;
+  esac
+  [[ "$TTL" =~ ^[1-9][0-9]*$ ]] || die "invalid TTL '$TTL' (use seconds)"
+}
 
 boat_signed_in() {
   command -v boat >/dev/null 2>&1 || return 1
@@ -64,6 +85,120 @@ snapshot_exists() {
   ' >/dev/null 2>&1
 }
 
+# Every sandbox started here has a row {name, id, rate, until} until its delete is confirmed.
+# A reused sandbox belongs to the user, so its row has no id and nothing here deletes it.
+state_rows() {
+  [ -e "$STATE" ] || { echo '[]'; return; }
+  jq -ce 'if type == "array" then . else error("not a list") end' "$STATE" 2>/dev/null
+}
+
+state_write() { jq "$@" >"$STATE.tmp" && mv "$STATE.tmp" "$STATE"; }
+
+state_edit() (
+  mkdir -p "$STATE_DIR" && exec 9>"$STATE_DIR/lock" && flock 9 && rows=$(state_rows) \
+    && state_write "$@" <<<"$rows"
+)
+
+# Hold the lifetime of sandbox $1 at rate $2, or say why the plan has no room and fail.
+# t3-workers counts time already used, so the time left on sandboxes started here comes off too.
+reserve() (
+  no() { echo "boat-render: not starting a sandbox: $*" >&2; exit 1; }
+  { mkdir -p "$STATE_DIR" && exec 9>"$STATE_DIR/lock" && flock 9; } || no "cannot lock $STATE"
+  rows=$(state_rows) || no "cannot read $STATE"
+  status=$(timeout 60 t3-workers status --json 2>/dev/null) || no "cannot read the budget from t3-workers"
+  verdict=$(jq -er --argjson rows "$rows" --arg name "$1" --argjson rate "$2" --argjson ttl "$TTL" '
+    [.workers[].boat | values] as $boats
+    | if ($boats | length) == 0 or any($boats[]; (.budget.headroom | type) != "number"
+          or (.budget.daysLeft | type) != "number" or (.startCost | type) != "number")
+      then "t3-workers does not know the budget"
+      elif any($boats[]; .nextStartDollars != 0 or .paidExtraStarts != false)
+      then "a start could bill beyond the plan"
+      elif any($boats[]; .budget.daysLeft * 86400 < $ttl)
+      then "its lifetime runs past the end of the plan"
+      else ([$rows[] | select(.name != $name and .until > now) | .rate * (.until - now)] | add // 0) as $held
+        | (([$boats[].budget.headroom] | min) - $held) as $left
+        | ([$boats[].startCost] | max) as $ci
+        | if $rate * $ttl + $ci <= $left then "ok"
+          else "today has \($left | floor) credit s left; it needs \($rate * $ttl) plus \($ci) for a CI start" end
+      end' <<<"$status" 2>/dev/null) || no "cannot read the budget from t3-workers"
+  [ "$verdict" = ok ] || no "$verdict"
+  state_write --arg name "$1" --argjson rate "$2" --argjson ttl "$TTL" \
+    'map(select(.name != $name)) + [{name: $name, id: null, rate: $rate, until: (now + $ttl)}]' <<<"$rows" \
+    || no "cannot write $STATE"
+)
+
+vm_id() { jq -r '.sandbox.id // .id // empty' "$TMP/$VM_NAME.json" 2>/dev/null | head -n 1; }
+
+# Delete sandboxes that an earlier run recorded by id and left behind, once their life is over.
+sweep() {
+  [ -e "$STATE" ] && command -v boat >/dev/null 2>&1 || return 0
+  local id
+  while read -r id; do
+    echo "boat-render: deleting stale render sandbox $id" >&2
+    if timeout 60 boat delete --no-update --yes "$id" </dev/null >/dev/null 2>&1; then
+      state_edit --arg id "$id" 'map(select(.id != $id))' || true
+    fi
+  done < <(state_rows | jq -r '.[] | select(.id and (.done or .until <= now)) | .id')
+  # Boat erases these sandboxes at their TTL, so a delete that still fails a day later has no target.
+  state_edit 'map(select(.until > (if .id then now - 86400 else now end)))' || true
+}
+
+cleanup() {
+  local rc=$? id ok=""
+  trap '' INT TERM HUP PIPE
+  [ -z "$CHILD" ] || kill "$CHILD" 2>/dev/null || true
+  rm -f "$TMP/$VM_NAME.tar"
+  if [ -n "$REUSED_ID" ]; then
+    timeout 60 boat exec --no-update "$REUSED_ID" -- rm -rf "/home/user/$VM_NAME" "/home/user/$VM_NAME.tar" >/dev/null 2>&1 || true
+    exit "$rc"
+  fi
+  id=$(vm_id) || true
+  if [ -n "$id" ]; then
+    for _ in 1 2 3; do
+      timeout 60 boat delete --no-update --yes "$id" >/dev/null 2>&1 && ok=1 && break
+      sleep 1
+    done
+  fi
+  if [ -n "$id" ] && [ -z "$ok" ]; then
+    state_edit --arg name "$VM_NAME" --arg id "$id" \
+      'map(if .name == $name then .id = $id | .done = true else . end)' || true
+    echo "boat-render: could not delete sandbox $id; the next run retries, or run 'boat delete $id'" >&2 || true
+  else
+    state_edit --arg name "$VM_NAME" 'map(select(.name != $name))' || true
+  fi
+  rm -f "$TMP/$VM_NAME.json"
+  exit "$rc"
+}
+
+arm_cleanup() {
+  mkdir -p "$TMP"
+  trap cleanup EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+}
+
+# Bash runs a trap only after a foreground command ends, so long steps run in the background.
+run() {
+  local rc=0
+  "$@" &
+  CHILD=$!
+  wait "$CHILD" || rc=$?
+  CHILD=""
+  return "$rc"
+}
+
+# Create sandbox $VM_NAME, with extra "boat new" options, and set VM_ID.
+new_vm() {
+  # Boat ignores signals until it reports the id. Without the id nothing could delete the sandbox.
+  (trap '' INT TERM HUP; exec timeout -k 5 300 boat new --no-update "$@" --type "$DEFAULT_TYPE" --ttl "$TTL" \
+    --name "$VM_NAME" --json) >"$TMP/$VM_NAME.json" || die "failed to create the sandbox"
+  VM_ID=$(vm_id)
+  [ -n "$VM_ID" ] || die "failed to create the sandbox"
+  state_edit --arg name "$VM_NAME" --arg id "$VM_ID" --argjson ttl "$TTL" \
+    'map(if .name == $name then .id = $id | .until = now + $ttl else . end)' || die "cannot record sandbox $VM_ID"
+}
+
 render_local() {
   local projeto="$1" saida="$2"
   shift 2
@@ -88,70 +223,35 @@ render_local() {
 render_boat_ephemeral() {
   local projeto="$1" saida="$2" snap="$3"
   shift 3
-  local versao nome tmp pacote id extra
-  versao=$(hf_version "$projeto")
-  nome="render-$(date +%Y%m%d-%H%M%S)-$$"
-  tmp="${HOME}/.cache/boat-render-tmp"
-  mkdir -p "$tmp" "$(dirname "$saida")"
-  pacote="$tmp/$nome.tar"
-
-  echo "boat-render: creating ephemeral sandbox from snapshot '$snap' (type=$DEFAULT_TYPE)" >&2
-  id=$(boat new --no-update --from "$snap" --type "$DEFAULT_TYPE" --no-snapshots --ttl 7200 --name "$nome" --json \
-    | jq -r '.sandbox.id // .id // empty' | head -n 1)
-  [ -n "$id" ] && [ "$id" != "null" ] || die "failed to create sandbox from snapshot $snap"
-
-  CLEANUP_PACOTE="$pacote"
-  CLEANUP_SANDBOX_ID="$id"
-  cleanup_ephemeral() {
-    rm -f "${CLEANUP_PACOTE:-}"
-    [ -n "${CLEANUP_SANDBOX_ID:-}" ] && boat delete --no-update --yes "$CLEANUP_SANDBOX_ID" >/dev/null 2>&1 || true
-  }
-  trap cleanup_ephemeral EXIT
-
-  tar -chf "$pacote" --exclude=.hyperframes -C "$projeto" .
-  boat scp --no-update "$pacote" "$id:/home/user/$nome.tar" >&2
-  boat exec --no-update "$id" -- bash -c "mkdir -p ~/$nome && tar -xf ~/$nome.tar -C ~/$nome" >&2
-
-  extra=(--no-low-memory-mode)
-  local default_w=3
-  [ "$DEFAULT_TYPE" = "large" ] && default_w=6
-  [[ " $* " == *" --workers "* || " $* " == *" -w "* ]] || extra+=(--workers "$default_w")
-  [[ " $* " == *"low-memory-mode"* ]] && extra=()
-
-  boat exec --no-update "$id" --timeout 0 --cwd "$nome" -- \
-    npx -y "hyperframes@$versao" render --output "/home/user/$nome/saida.mp4" "${extra[@]}" "$@" >&2
-  boat scp --no-update "$id:/home/user/$nome/saida.mp4" "$saida" >&2
-  echo "$saida"
+  echo "boat-render: creating ephemeral sandbox from snapshot '$snap' (type=$DEFAULT_TYPE, stops after ${TTL}s)" >&2
+  new_vm --from "$snap" --no-snapshots
+  render_on_sandbox "$projeto" "$saida" "$VM_ID" "$@"
 }
 
 render_boat_reused() {
-  local projeto="$1" saida="$2" id="$3"
+  local projeto="$1" saida="$2" id="$3" info="$4" stops
+  shift 4
+  if [ "$(jq -r '.sandbox.state // .state' <<<"$info")" = stopped ]; then
+    echo "boat-render: resuming sandbox $id" >&2
+    boat resume --no-update --ttl "$TTL" "$id" >&2
+  else
+    # Never shorten the life of a sandbox that other work may use.
+    stops=$(jq -r '.sandbox.archiveAfter // .archiveAfter // empty' <<<"$info")
+    stops=$(date -d "${stops:-now}" +%s 2>/dev/null || echo 0)
+    [ "$((stops - $(date +%s)))" -ge "$TTL" ] || boat extend --no-update "$id" --ttl "$TTL" >&2
+  fi
+  REUSED_ID="$id"
+  render_on_sandbox "$projeto" "$saida" "$id" "$@"
+}
+
+render_on_sandbox() {
+  local projeto="$1" saida="$2" id="$3" nome="$VM_NAME" pacote="$TMP/$VM_NAME.tar" extra
   shift 3
-  local versao estado nome tmp pacote extra
-  versao=$(hf_version "$projeto")
-  estado=$(boat info --no-update "$id" --json | jq -r '.sandbox.state // .state')
-  case "$estado" in
-    stopped) echo "boat-render: resuming sandbox $id" >&2; boat resume --no-update --ttl 7200 "$id" >&2 ;;
-    stopping|starting|resuming) die "sandbox $id is '$estado'; retry shortly" ;;
-    *) boat extend --no-update "$id" --hours 2 >&2 ;;
-  esac
+  mkdir -p "$(dirname "$saida")"
 
-  nome="render-$(date +%Y%m%d-%H%M%S)-$$"
-  tmp="${HOME}/.cache/boat-render-tmp"
-  mkdir -p "$tmp" "$(dirname "$saida")"
-  pacote="$tmp/$nome.tar"
-  CLEANUP_PACOTE="$pacote"
-  CLEANUP_SANDBOX_ID="$id"
-  CLEANUP_NOME="$nome"
-  cleanup_reused() {
-    rm -f "${CLEANUP_PACOTE:-}"
-    [ -n "${CLEANUP_SANDBOX_ID:-}" ] && boat exec --no-update "$CLEANUP_SANDBOX_ID" -- rm -rf "/home/user/${CLEANUP_NOME}" "/home/user/${CLEANUP_NOME}.tar" >/dev/null 2>&1 || true
-  }
-  trap cleanup_reused EXIT
-
-  tar -chf "$pacote" --exclude=.hyperframes -C "$projeto" .
-  boat scp --no-update "$pacote" "$id:/home/user/$nome.tar" >&2
-  boat exec --no-update "$id" -- bash -c "mkdir -p ~/$nome && tar -xf ~/$nome.tar -C ~/$nome" >&2
+  run tar -chf "$pacote" --exclude=.hyperframes -C "$projeto" .
+  run boat scp --no-update "$pacote" "$id:/home/user/$nome.tar" >&2
+  run boat exec --no-update "$id" -- bash -c "mkdir -p ~/$nome && tar -xf ~/$nome.tar -C ~/$nome" >&2
 
   extra=(--no-low-memory-mode)
   local default_w=3
@@ -159,37 +259,39 @@ render_boat_reused() {
   [[ " $* " == *" --workers "* || " $* " == *" -w "* ]] || extra+=(--workers "$default_w")
   [[ " $* " == *"low-memory-mode"* ]] && extra=()
 
-  boat exec --no-update "$id" --timeout 0 --cwd "$nome" -- \
-    npx -y "hyperframes@$versao" render --output "/home/user/$nome/saida.mp4" "${extra[@]}" "$@" >&2
-  boat scp --no-update "$id:/home/user/$nome/saida.mp4" "$saida" >&2
+  run boat exec --no-update "$id" --timeout 0 --cwd "$nome" -- \
+    npx -y "hyperframes@$HF_VERSION" render --output "/home/user/$nome/saida.mp4" "${extra[@]}" "$@" >&2
+  run boat scp --no-update "$id:/home/user/$nome/saida.mp4" "$saida" >&2
   echo "$saida"
 }
 
 cmd_init_snapshot() {
   local snap="${1:-$DEFAULT_SNAPSHOT}"
   boat_signed_in || die "not signed in to boat.dev; run 'boat login --google'"
-  local versao id
+  check_options
+  sweep
+  local versao
   versao=$(npx --no-install hyperframes --version 2>/dev/null | tail -1 || npx -y hyperframes --version | tail -1)
   echo "boat-render: provisioning base sandbox for snapshot '$snap' (hyperframes@$versao)" >&2
-  id=$(boat new --no-update --type "$DEFAULT_TYPE" --ttl 3600 --name "init-$snap-$$" --json | jq -r '.sandbox.id // .id // empty' | head -n 1)
-  [ -n "$id" ] && [ "$id" != "null" ] || die "failed to create base sandbox"
-  CLEANUP_SANDBOX_ID="$id"
-  trap '[ -n "${CLEANUP_SANDBOX_ID:-}" ] && boat delete --no-update --yes "$CLEANUP_SANDBOX_ID" >/dev/null 2>&1 || true' EXIT
+  VM_NAME="init-$snap-$$"
+  arm_cleanup
+  reserve "$VM_NAME" "$RATE" || exit "$EX_TEMPFAIL"
+  new_vm
 
-  boat exec --no-update "$id" --timeout 0 -- bash -lc "
+  run boat exec --no-update "$VM_ID" --timeout 0 -- bash -lc "
     set -euo pipefail
     command -v ffmpeg >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
     npx -y hyperframes@$versao --version
     npx -y hyperframes@$versao doctor || true
   " >&2
 
-  echo "boat-render: saving snapshot '$snap' from $id" >&2
-  boat snapshot --no-update "$id" "$snap" >&2
+  echo "boat-render: saving snapshot '$snap' from $VM_ID" >&2
+  run boat snapshot --no-update "$VM_ID" "$snap" >&2
   echo "Snapshot '$snap' ready."
 }
 
 cmd_render() {
-  [ $# -ge 2 ] || die "usage: boat-render render <project-dir> <out.mp4> [--mode auto|local|boat] [--snapshot NAME] [--boat-id ID] [-- <hf args>]"
+  [ $# -ge 2 ] || die "usage: boat-render render <project-dir> <out.mp4> [--mode auto|local|boat] [--type TYPE] [--ttl SECS] [--snapshot NAME] [--boat-id ID] [-- <hf args>]"
   local projeto saida mode="auto" snap="$DEFAULT_SNAPSHOT" boat_id="$DEFAULT_BOAT_ID"
   projeto=$(realpath "$1")
   saida=$(realpath -m "$2")
@@ -199,14 +301,20 @@ cmd_render() {
   while [ $# -gt 0 ]; do
     case "$1" in
       --mode) mode="$2"; shift 2 ;;
+      --type) DEFAULT_TYPE="$2"; shift 2 ;;
+      --ttl) TTL="$2"; shift 2 ;;
       --snapshot) snap="$2"; shift 2 ;;
       --boat-id) boat_id="$2"; shift 2 ;;
       --) shift; hf_args+=("$@"); break ;;
       *) hf_args+=("$1"); shift ;;
     esac
   done
+  check_options
+  sweep
 
+  local auto=""
   if [ "$mode" = "auto" ]; then
+    auto=1
     if pc_is_busy && boat_signed_in; then
       mode="boat"
       echo "boat-render: PC busy -> offloading to boat.dev" >&2
@@ -219,31 +327,72 @@ cmd_render() {
     render_local "$projeto" "$saida" "${hf_args[@]}"
   elif [ "$mode" = "boat" ]; then
     boat_signed_in || die "boat.dev is signed out; run 'boat login --google'"
+    local row rate="$RATE" info=""
+    VM_NAME="render-$(date +%Y%m%d-%H%M%S)-$$"
+    row="$VM_NAME"
     if [ -n "$snap" ] && snapshot_exists "$snap"; then
-      render_boat_ephemeral "$projeto" "$saida" "$snap" "${hf_args[@]}"
+      boat_id=""
     elif [ -n "$boat_id" ]; then
-      render_boat_reused "$projeto" "$saida" "$boat_id" "${hf_args[@]}"
+      info=$(boat info --no-update "$boat_id" --json)
+      case "$(jq -r '.sandbox.state // .state' <<<"$info")" in
+        stopping|starting|resuming) die "sandbox $boat_id is not ready; retry shortly" ;;
+      esac
+      row="reused-$boat_id"
+      rate=$(jq '[(.sandbox.billingMultiplier // 2), 1] | max' <<<"$info")
     else
       die "no snapshot '$snap' and no --boat-id configured; run 'boat-render init-snapshot'"
+    fi
+    HF_VERSION=$(hf_version "$projeto")
+
+    arm_cleanup
+    if ! reserve "$row" "$rate"; then
+      trap - EXIT HUP INT TERM
+      if [ -n "$auto" ] && [ ! -e "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/modo-jogo" ]; then
+        echo "boat-render: rendering locally instead" >&2
+        render_local "$projeto" "$saida" "${hf_args[@]}"
+      fi
+      echo "boat-render: retry later, or render on this PC with --mode local" >&2
+      exit "$EX_TEMPFAIL"
+    fi
+    if [ -n "$boat_id" ]; then
+      render_boat_reused "$projeto" "$saida" "$boat_id" "$info" "${hf_args[@]}"
+    else
+      render_boat_ephemeral "$projeto" "$saida" "$snap" "${hf_args[@]}"
     fi
   else
     die "invalid mode '$mode' (use auto, local, or boat)"
   fi
 }
 
+stop_batch() {
+  trap '' HUP INT TERM
+  # shellcheck disable=SC2046  # One PID per word.
+  kill $(jobs -pr) 2>/dev/null || true
+  wait
+  exit "$1"
+}
+
 cmd_batch() {
-  [ $# -ge 1 ] || die "usage: boat-render batch <jobs.tsv> [--snapshot NAME] [--concurrency N]"
+  [ $# -ge 1 ] || die "usage: boat-render batch <jobs.tsv> [--type TYPE] [--ttl SECS] [--snapshot NAME] [--concurrency N]"
   local jobs_file="$1" snap="$DEFAULT_SNAPSHOT" conc=4
   shift
   while [ $# -gt 0 ]; do
     case "$1" in
+      --type) DEFAULT_TYPE="$2"; shift 2 ;;
+      --ttl) TTL="$2"; shift 2 ;;
       --snapshot) snap="$2"; shift 2 ;;
       --concurrency) conc="$2"; shift 2 ;;
       *) die "unknown option: $1" ;;
     esac
   done
+  check_options
   boat_signed_in || die "boat.dev is signed out; run 'boat login --google'"
   snapshot_exists "$snap" || die "snapshot '$snap' not found; run 'boat-render init-snapshot $snap' first"
+
+  # Each render deletes its own sandbox, so pass the signal on and wait for that.
+  trap 'stop_batch 129' HUP
+  trap 'stop_batch 130' INT
+  trap 'stop_batch 143' TERM
 
   local pids=() running=0 failed=0
   while IFS=$'\t' read -r proj out extra || [ -n "${proj:-}" ]; do
@@ -253,7 +402,7 @@ cmd_batch() {
       running=$((running - 1))
     done
     # shellcheck disable=SC2086
-    boat-render render "$proj" "$out" --mode boat --snapshot "$snap" -- ${extra:-} &
+    boat-render render "$proj" "$out" --mode boat --type "$DEFAULT_TYPE" --ttl "$TTL" --snapshot "$snap" -- ${extra:-} &
     pids+=($!)
     running=$((running + 1))
   done < "$jobs_file"
@@ -275,10 +424,14 @@ boat-render — GPU-first local & parallel boat.dev HyperFrames renderer
 Commands:
   boat-render init-snapshot [name]
       Create a cached boat.dev snapshot with HyperFrames + Chromium + ffmpeg.
-  boat-render render <project-dir> <out.mp4> [--mode auto|local|boat] [--snapshot NAME] [--boat-id ID] [-- <hf args>]
+  boat-render render <project-dir> <out.mp4> [--mode auto|local|boat] [--type TYPE] [--ttl SECS] [--snapshot NAME] [--boat-id ID] [-- <hf args>]
       Auto-offloads to boat.dev when PC is busy (Resolve, emulator, game mode, load >= 8, GPU >= 70%).
       When local, uses --gpu with nice -n 12 ionice -c3 and slot locking.
-  boat-render batch <jobs.tsv> [--snapshot NAME] [--concurrency N]
+      A sandbox starts only when today's plan budget holds it plus one CI start. Otherwise auto mode
+      renders locally and --mode boat exits 75. During a game nothing falls back to this PC.
+      TYPE is default, or large at twice the cost. The sandbox stops after --ttl seconds
+      (default 3600), so raise it for a longer render.
+  boat-render batch <jobs.tsv> [--type TYPE] [--ttl SECS] [--snapshot NAME] [--concurrency N]
       Fan out N parallel ephemeral sandboxes from snapshot (one per video/scene).
 USAGE
     exit 1
