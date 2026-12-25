@@ -3,6 +3,11 @@
 {
   "theme": "dark",
   "cleanupPeriodDays": 36500,
+  "attribution": {
+    "commit": "",
+    "pr": "",
+    "sessionUrl": false
+  },
   "permissions": {
     "allow": [
       "Read",
@@ -81,6 +86,11 @@
           {
             "type": "command",
             "command": "$HOME/.claude/hooks/ai-attribution-gate.sh"
+          },
+          {
+            "type": "command",
+            "command": "$HOME/.claude/hooks/foreground-wait-guard.sh",
+            "timeout": 5
           }
         ]
       }{{ if $tools.aiMemory }},

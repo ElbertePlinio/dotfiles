@@ -23,4 +23,7 @@ export PATH="$PNPM_HOME:$PATH"
 
 export BUN_INSTALL="$HOME/.bun"
 export PATH="$BUN_INSTALL/bin:$PATH"
+# See ~/.config/environment.d/80-dev-tool-path.conf.
+export FVM_USE_GIT_CACHE=false
+export FVM_GIT_CACHE_PATH="$HOME/fvm/no-git-cache"
 export PATH="$HOME/.grok/bin:$PATH"
