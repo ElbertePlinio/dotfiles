@@ -111,18 +111,90 @@ PROFILE
   echo "Snapshot '$snap' ready."
 }
 
+SYNC_ABS_DIR=""
+SYNC_TMP_DIR=""
+SYNC_FILE_LIST=""
+
+cleanup_sync_tmp() {
+  if [ -n "${SYNC_TMP_DIR:-}" ] && [ -d "$SYNC_TMP_DIR" ]; then
+    rm -rf "$SYNC_TMP_DIR"
+  fi
+  SYNC_TMP_DIR=""
+  SYNC_FILE_LIST=""
+}
+
+prepare_sync_inputs() {
+  local dir="$1"
+  SYNC_ABS_DIR=""
+  cleanup_sync_tmp
+  if [ "$dir" = "none" ]; then
+    return 0
+  fi
+  [ -n "$dir" ] || die "sync directory must not be empty (use --dir none to skip syncing)"
+  [ -e "$dir" ] || die "sync directory does not exist: $dir"
+  [ -d "$dir" ] || die "sync path is not a directory: $dir"
+
+  local abs_dir
+  abs_dir=$(realpath -e -- "$dir") || die "failed to resolve sync directory: $dir"
+  [ -n "$abs_dir" ] && [ -d "$abs_dir" ] || die "invalid resolved sync directory: $dir"
+  [ "$abs_dir" != "/" ] || die "refusing to sync root directory /"
+
+  if ! command -v "$T3_WORKERS_BIN" >/dev/null 2>&1 && [ ! -x "$T3_WORKERS_BIN" ]; then
+    die "t3-workers ($T3_WORKERS_BIN) is required for safe file filtering"
+  fi
+
+  SYNC_TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/boat-dev.XXXXXX")
+  chmod 700 "$SYNC_TMP_DIR"
+  SYNC_FILE_LIST="${SYNC_TMP_DIR}/files.nul"
+  local err_file="${SYNC_TMP_DIR}/allowed.err"
+  if ! "$T3_WORKERS_BIN" allowed-files --null -- "$abs_dir" >"$SYNC_FILE_LIST" 2>"$err_file"; then
+    local err_msg
+    err_msg=$(cat "$err_file" 2>/dev/null || true)
+    cleanup_sync_tmp
+    die "file filtering failed for '$abs_dir'${err_msg:+: $err_msg}"
+  fi
+  rm -f "$err_file"
+  SYNC_ABS_DIR="$abs_dir"
+}
+
 run_ssh() {
   local dir="$1" cmd="$2"
   [ -n "$SSH_HOST" ] || die "BOAT_DEV_SSH_HOST is not set (configure ~/.config/boat-dev.env)"
   local root_rel="${SSH_ROOT#\~/}"
   root_rel="${root_rel#/}"
+  root_rel="${root_rel%/}"
+  if [ -z "$root_rel" ] || [ "$root_rel" = "." ] || [ "$root_rel" = ".." ] || [[ "/${root_rel}/" == *"/../"* ]]; then
+    die "invalid BOAT_DEV_SSH_ROOT: $SSH_ROOT"
+  fi
+
+  # Fail closed BEFORE acquiring any lease or touching the network.
+  prepare_sync_inputs "$dir"
+  local abs_dir="$SYNC_ABS_DIR"
+  local file_list="$SYNC_FILE_LIST"
+  local run_tmp="$SYNC_TMP_DIR"
+  if [ -z "$run_tmp" ]; then
+    run_tmp=$(mktemp -d "${TMPDIR:-/tmp}/boat-dev.XXXXXX")
+    chmod 700 "$run_tmp"
+    SYNC_TMP_DIR="$run_tmp"
+  fi
 
   local ssh_extra=() lease_id="" ev_file="" hb_pid="" use_ctrl=0
-  local run_rc=0 released=0
+  local run_rc=0 released=0 release_failed=0
+  local interrupted=0 collection_failed=0 collection_error=""
+  local work_id=""
+  local active_child_pids=()
+  local cmd_sha summary_target safe_summary
+  cmd_sha=$(printf '%s' "$cmd" | sha256sum | cut -c1-12)
+  if [ "$dir" = "none" ]; then
+    summary_target="none"
+  else
+    summary_target=$(basename "$abs_dir")
+  fi
+  safe_summary="boat-dev: ${summary_target} (cmd:${cmd_sha})"
 
   if controller_enabled; then
     use_ctrl=1
-    local work_id acq_json acq_rc known_hosts host_alias
+    local acq_json acq_rc known_hosts host_alias
     work_id="${BOAT_DEV_WORK_ID:-boat-dev-$(date +%s)-$$-${RANDOM}}"
     set +e
     acq_json=$("$T3_WORKERS_BIN" acquire "$CONTROLLER_WORKER" --purpose "boat-dev" --work-id "$work_id" --pid "$$" --json)
@@ -132,6 +204,7 @@ run_ssh() {
       local reason
       reason=$(printf '%s' "$acq_json" | jq -r '.reason // "blocked by local controller"' 2>/dev/null || echo "blocked by local controller")
       echo "boat-dev: blocked ($reason)" >&2
+      cleanup_sync_tmp
       return "$acq_rc"
     fi
     lease_id=$(printf '%s' "$acq_json" | jq -r '.leaseId // empty')
@@ -142,12 +215,17 @@ run_ssh() {
       ssh_extra+=(-o "UserKnownHostsFile=${known_hosts}" -o StrictHostKeyChecking=yes -o "HostKeyAlias=${host_alias}")
     fi
     ev_file=$(mktemp "${TMPDIR:-/tmp}/boat-dev-ev.XXXXXX")
+    chmod 600 "$ev_file"
     (
+      sleep_pid=""
+      trap '[ -n "${sleep_pid:-}" ] && kill "$sleep_pid" 2>/dev/null || true; exit 0' TERM INT
       while true; do
-        sleep "$HEARTBEAT_INTERVAL"
+        sleep "$HEARTBEAT_INTERVAL" &
+        sleep_pid=$!
+        wait "$sleep_pid" || break
         "$T3_WORKERS_BIN" heartbeat "$CONTROLLER_WORKER" --lease "$lease_id" --json >/dev/null 2>&1 || break
       done
-    ) &
+    ) </dev/null >/dev/null 2>&1 &
     hb_pid=$!
   fi
 
@@ -159,25 +237,92 @@ run_ssh() {
       kill "$hb_pid" >/dev/null 2>&1 || true
       wait "$hb_pid" 2>/dev/null || true
     fi
-    if [ "$rc" -eq 0 ]; then
-      st_name="success"
-    elif [ "$rc" -eq 130 ] || [ "$rc" -eq 143 ]; then
+    if [ "$interrupted" -eq 1 ] || [ "$rc" -eq 129 ] || [ "$rc" -eq 130 ] || [ "$rc" -eq 143 ] || [ "$rc" -eq 255 ]; then
       st_name="interrupted"
+      collection_failed=1
+      [ -n "$collection_error" ] || collection_error="command interrupted (exit ${rc})"
+    elif [ "$rc" -eq 0 ]; then
+      st_name="success"
     else
       st_name="failed"
     fi
+
+    local rel_args=(
+      release "$CONTROLLER_WORKER"
+      --lease "$lease_id"
+      --status "$st_name"
+      --exit-code "$rc"
+      --summary "$safe_summary"
+      --json
+    )
     if [ -n "$ev_file" ] && [ -f "$ev_file" ]; then
-      "$T3_WORKERS_BIN" release "$CONTROLLER_WORKER" --lease "$lease_id" \
-        --status "$st_name" --exit-code "$rc" --summary "boat-dev: ${dir} :: ${cmd:0:120}" \
-        --evidence "$ev_file" --collected --json >/dev/null 2>&1 || true
-      rm -f "$ev_file"
+      rel_args+=(--evidence "$ev_file")
+      if [ "$collection_failed" -eq 1 ]; then
+        rel_args+=(--collection-failed --collection-error "${collection_error:-collection failed}")
+      else
+        rel_args+=(--collected)
+      fi
     else
-      "$T3_WORKERS_BIN" release "$CONTROLLER_WORKER" --lease "$lease_id" \
-        --status "$st_name" --exit-code "$rc" --summary "boat-dev: ${dir} :: ${cmd:0:120}" \
-        --collection-failed --collection-error "local evidence file missing" --json >/dev/null 2>&1 || true
+      rel_args+=(--collection-failed --collection-error "${collection_error:-local evidence file missing}")
+    fi
+
+    local rel_out rel_rc=0 had_e=0
+    [[ $- == *e* ]] && had_e=1
+    set +e
+    rel_out=$("$T3_WORKERS_BIN" "${rel_args[@]}" 2>&1)
+    rel_rc=$?
+    if [ "$had_e" -eq 1 ]; then set -e; fi
+    if [ "$rel_rc" -eq 0 ]; then
+      [ -n "$ev_file" ] && rm -f "$ev_file"
+    else
+      release_failed=1
+      if [ -n "$ev_file" ] && [ -f "$ev_file" ]; then
+        echo "boat-dev: warning: controller release failed (exit ${rel_rc}); preserved evidence at ${ev_file}${rel_out:+: ${rel_out}}" >&2
+      else
+        echo "boat-dev: warning: controller release failed (exit ${rel_rc})${rel_out:+: ${rel_out}}" >&2
+      fi
     fi
   }
-  trap 'release_controller 143' INT TERM
+
+  handle_signal() {
+    local sig_rc="$1" sig_name="$2" pid
+    for pid in "${active_child_pids[@]}"; do
+      kill "$pid" >/dev/null 2>&1 || true
+    done
+    for pid in "${active_child_pids[@]}"; do
+      wait "$pid" 2>/dev/null || true
+    done
+    active_child_pids=()
+    interrupted=1
+    collection_failed=1
+    collection_error="interrupted by SIG${sig_name} (exit ${sig_rc})"
+    release_controller "$sig_rc"
+    cleanup_sync_tmp
+    trap - INT TERM HUP
+    exit "$sig_rc"
+  }
+  trap 'handle_signal 130 INT' INT
+  trap 'handle_signal 143 TERM' TERM
+  trap 'handle_signal 129 HUP' HUP
+
+  local piped_cmd_rc=0 piped_tee_rc=0
+  run_piped() {
+    local fifo="${run_tmp}/pipe-${RANDOM}"
+    local c_pid t_pid
+    rm -f "$fifo"
+    mkfifo -m 600 "$fifo"
+    tee -a "$ev_file" < "$fifo" &
+    t_pid=$!
+    "$@" > "$fifo" 2>&1 &
+    c_pid=$!
+    active_child_pids=("$c_pid" "$t_pid")
+    wait "$c_pid"
+    piped_cmd_rc=$?
+    wait "$t_pid"
+    piped_tee_rc=$?
+    active_child_pids=()
+    rm -f "$fifo"
+  }
 
   local ssh_cmd_str="ssh"
   if [ "${#ssh_extra[@]}" -gt 0 ]; then
@@ -190,63 +335,105 @@ run_ssh() {
   set +e
   if [ "$dir" = "none" ]; then
     if [ "$use_ctrl" -eq 1 ]; then
-      # shellcheck disable=SC2029
-      ssh "${ssh_extra[@]}" "$SSH_HOST" "bash -lc $(printf '%q' "$cmd")" 2>&1 | tee "$ev_file"
-      run_rc=${PIPESTATUS[0]}
+      run_piped ssh "${ssh_extra[@]}" "$SSH_HOST" "bash -lc $(printf '%q' "$cmd")"
+      run_rc=$piped_cmd_rc
+      if [ "$run_rc" -eq 255 ]; then
+        interrupted=1
+        collection_failed=1
+        collection_error="ssh transport error (exit 255)"
+      elif [ "$piped_tee_rc" -ne 0 ]; then
+        interrupted=1
+        collection_failed=1
+        collection_error="local evidence capture (tee) failed (exit ${piped_tee_rc})"
+        if [ "$run_rc" -eq 0 ]; then run_rc="$piped_tee_rc"; fi
+      elif [ "$run_rc" -eq 129 ] || [ "$run_rc" -eq 130 ] || [ "$run_rc" -eq 143 ]; then
+        interrupted=1
+        collection_failed=1
+        collection_error="interrupted by signal (exit ${run_rc})"
+      fi
     else
       # shellcheck disable=SC2029
       ssh "$SSH_HOST" "bash -lc $(printf '%q' "$cmd")"
       run_rc=$?
     fi
   else
-    local abs_dir base hash remote_rel
-    abs_dir=$(realpath "$dir")
+    local base safe_base hash run_tag remote_rel
     base=$(basename "$abs_dir")
+    safe_base=$(printf '%s' "$base" | tr -c 'A-Za-z0-9._-' '-' | sed 's/^-*//; s/-*$//')
+    [ -n "$safe_base" ] && [ "$safe_base" != "." ] && [ "$safe_base" != ".." ] || safe_base="work"
     hash=$(printf '%s' "$abs_dir" | sha256sum | cut -c1-8)
-    remote_rel="${root_rel}/${base}-${hash}"
+    run_tag=$(printf '%s-%s-%s-%s' "$(date +%s%N 2>/dev/null || date +%s)" "$$" "${RANDOM}" "${work_id}" | sha256sum | cut -c1-12)
+    remote_rel="${root_rel}/${safe_base}-${hash}-${run_tag}"
 
     # shellcheck disable=SC2029
     ssh "${ssh_extra[@]}" "$SSH_HOST" "mkdir -p -- $(printf '%q' "${remote_rel}")"
     run_rc=$?
-
-    if [ "$run_rc" -eq 0 ]; then
-      local rsync_args=(
-        -az --delete
-        -e "$ssh_cmd_str"
-        --exclude='.git'
-        --exclude='node_modules'
-        --exclude='.dart_tool'
-        --exclude='build'
-        --exclude='.venv'
-        --exclude='__pycache__'
-        --exclude='.env'
-        --exclude='.env.*'
-        --exclude='.envrc'
-        --exclude='*.pem'
-        --exclude='*.key'
-        --exclude='*secret*'
-        --exclude='*credentials*'
-      )
-      [ -f "${abs_dir}/.gitignore" ] && rsync_args+=(--filter=':- .gitignore')
-
-      rsync "${rsync_args[@]}" "${abs_dir}/" "${SSH_HOST}:${remote_rel}/"
-      run_rc=$?
+    if [ "$run_rc" -ne 0 ]; then
+      interrupted=1
+      collection_failed=1
+      collection_error="remote prepare failed (ssh exit ${run_rc})"
     fi
-    if [ "$run_rc" -eq 0 ]; then
+
+    if [ "$run_rc" -eq 0 ] && [ -s "$file_list" ]; then
+      local rsync_args=(
+        -az
+        --files-from="$file_list"
+        --from0
+        -e "$ssh_cmd_str"
+      )
       if [ "$use_ctrl" -eq 1 ]; then
-        # shellcheck disable=SC2029
-        ssh "${ssh_extra[@]}" "$SSH_HOST" "cd -- $(printf '%q' "${remote_rel}") && bash -lc $(printf '%q' "$cmd")" 2>&1 | tee "$ev_file"
-        run_rc=${PIPESTATUS[0]}
+        run_piped rsync "${rsync_args[@]}" "${abs_dir}/" "${SSH_HOST}:${remote_rel}/"
+        if [ "$piped_cmd_rc" -ne 0 ]; then
+          run_rc=$piped_cmd_rc
+          interrupted=1
+          collection_failed=1
+          collection_error="rsync failed (exit ${piped_cmd_rc})"
+        elif [ "$piped_tee_rc" -ne 0 ]; then
+          run_rc=$piped_tee_rc
+          interrupted=1
+          collection_failed=1
+          collection_error="local evidence capture (tee) failed during rsync (exit ${piped_tee_rc})"
+        fi
+      else
+        rsync "${rsync_args[@]}" "${abs_dir}/" "${SSH_HOST}:${remote_rel}/"
+        run_rc=$?
+      fi
+    fi
+
+    if [ "$run_rc" -eq 0 ]; then
+      local remote_cmd
+      remote_cmd="d=\$HOME/$(printf '%q' "${remote_rel}"); cd -- \"\$d\" && bash -lc $(printf '%q' "$cmd"); rc=\$?; cd -- \"\$HOME\" && rm -rf -- \"\$d\"; exit \$rc"
+      if [ "$use_ctrl" -eq 1 ]; then
+        run_piped ssh "${ssh_extra[@]}" "$SSH_HOST" "$remote_cmd"
+        run_rc=$piped_cmd_rc
+        if [ "$run_rc" -eq 255 ]; then
+          interrupted=1
+          collection_failed=1
+          collection_error="ssh transport error (exit 255)"
+        elif [ "$piped_tee_rc" -ne 0 ]; then
+          interrupted=1
+          collection_failed=1
+          collection_error="local evidence capture (tee) failed (exit ${piped_tee_rc})"
+          if [ "$run_rc" -eq 0 ]; then run_rc="$piped_tee_rc"; fi
+        elif [ "$run_rc" -eq 129 ] || [ "$run_rc" -eq 130 ] || [ "$run_rc" -eq 143 ]; then
+          interrupted=1
+          collection_failed=1
+          collection_error="interrupted by signal (exit ${run_rc})"
+        fi
       else
         # shellcheck disable=SC2029
-        ssh "$SSH_HOST" "cd -- $(printf '%q' "${remote_rel}") && bash -lc $(printf '%q' "$cmd")"
+        ssh "$SSH_HOST" "$remote_cmd"
         run_rc=$?
       fi
     fi
   fi
   set -e
-  trap - INT TERM
+  trap - INT TERM HUP
   release_controller "$run_rc"
+  cleanup_sync_tmp
+  if [ "$run_rc" -eq 0 ] && [ "$release_failed" -eq 1 ]; then
+    return 1
+  fi
   return "$run_rc"
 }
 
@@ -286,6 +473,13 @@ cmd_run() {
 
   [ "$backend" = "boat" ] || die "invalid backend '$backend' (use ssh or boat)"
   [ "$allow_direct" -eq 1 ] || die "ephemeral Boat sandboxes do NOT use your Tailscale Exit Node (they egress via Boat IP). Use default '--backend ssh' (t3-boat-vm) or pass --allow-direct-egress for non-sensitive builds."
+
+  # Fail closed on invalid sync directory or forbidden/untrusted inputs BEFORE any network or sandbox creation.
+  prepare_sync_inputs "$dir"
+  local abs_dir="$SYNC_ABS_DIR"
+  local file_list="$SYNC_FILE_LIST"
+  trap 'cleanup_sync_tmp; [ -n "${CLEANUP_ID:-}" ] && boat delete --no-update --yes "$CLEANUP_ID" >/dev/null 2>&1 || true' EXIT
+
   boat_signed_in || die "not signed in to boat.dev; run 'boat login'"
   if [ -z "$snap" ] || ! snapshot_exists "$snap"; then
     die "snapshot '$snap' not found or not ready; refusing to fall back to an uncached base VM"
@@ -297,32 +491,20 @@ cmd_run() {
   [ -n "$id" ] && [ "$id" != "null" ] || die "failed to create hardened ephemeral sandbox"
 
   CLEANUP_ID="$id"
-  trap '[ -n "${CLEANUP_ID:-}" ] && boat delete --no-update --yes "$CLEANUP_ID" >/dev/null 2>&1 || true' EXIT
 
   local workdir="/home/user"
-  if [ -n "$dir" ] && [ "$dir" != "none" ]; then
-    local abs_dir base
-    abs_dir=$(realpath "$dir")
+  if [ "$dir" != "none" ]; then
+    local base safe_base
     base=$(basename "$abs_dir")
-    # Push tracked/clean files via tar over boat exec stdin, excluding secrets and ignored build artifacts
-    boat exec --no-update "$id" -- mkdir -p "/home/user/${base}"
-    local tar_excludes=(
-      --exclude='.git'
-      --exclude='node_modules'
-      --exclude='.dart_tool'
-      --exclude='build'
-      --exclude='.venv'
-      --exclude='__pycache__'
-      --exclude='.env'
-      --exclude='.env.*'
-      --exclude='.envrc'
-      --exclude='*.pem'
-      --exclude='*.key'
-      --exclude='*secret*'
-      --exclude='*credentials*'
-    )
-    tar -cf - "${tar_excludes[@]}" -C "$abs_dir" . | boat exec --no-update "$id" -- tar -xf - -C "/home/user/${base}"
-    workdir="/home/user/${base}"
+    safe_base=$(printf '%s' "$base" | tr -c 'A-Za-z0-9._-' '-' | sed 's/^-*//; s/-*$//')
+    [ -n "$safe_base" ] && [ "$safe_base" != "." ] && [ "$safe_base" != ".." ] || safe_base="work"
+    workdir="/home/user/${safe_base}"
+    # Push only shared t3-workers allowed_files via tar over boat exec stdin
+    boat exec --no-update "$id" -- mkdir -p -- "$workdir"
+    if [ -s "$file_list" ]; then
+      tar -C "$abs_dir" --null --no-recursion -T "$file_list" -cf - \
+        | boat exec --no-update "$id" -- tar -xf - -C "$workdir"
+    fi
   fi
 
   local exec_args=(--no-update "$id" --cwd "$workdir")
@@ -356,8 +538,10 @@ cmd_batch() {
       running=$((running - 1))
     done
     idx=$((idx + 1))
+    local batch_cmd_sha
+    batch_cmd_sha=$(printf '%s' "$cmd" | sha256sum | cut -c1-12)
     (
-      echo "[job $idx] $dir :: $cmd" >&2
+      echo "[job $idx] $dir (cmd:${batch_cmd_sha})" >&2
       boat-dev run --backend "$backend" --type "$vm_type" --snapshot "$snap" "${extra_flags[@]}" --dir "$dir" -- "$cmd"
     ) &
     running=$((running + 1))

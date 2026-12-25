@@ -17,6 +17,7 @@ Usage:
   t3-workers results [--worker NAME] [--limit N] [--json]
   t3-workers guard
   t3-workers fetch NAME REMOTE_DIR [--into DIR]
+  t3-workers allowed-files DIR [--null]
 
 Workers come from ~/.config/t3-workers.json, in order of preference:
   {"allowStarts": true, "reserve": 0.1,
@@ -67,6 +68,7 @@ BOAT_RUNNING = {"provisioned", "ready", "idle", "running"}
 MIN_RATE = {"small": 1, "default": 1, "large": 2, "xlarge": 4}
 MAX_ATTEMPTS = 3
 EX_TEMPFAIL = 75
+PENDING_STOP_WINDOW = 600
 # T3 thread states that mean an agent still works on a worker.
 ACTIVE_THREADS = {"running", "starting", "preparing", "queued"}
 # Never copied to a worker, even when Git tracks them. Matched without regard to case.
@@ -197,16 +199,38 @@ def guard_settings(cfg):
     }
 
 
-def lifecycle_dir():
-    path = STATE / "lifecycle"
+def ensure_private_dir(path):
     path.mkdir(parents=True, exist_ok=True)
+    try:
+        path.chmod(0o700)
+    except OSError:
+        pass
     return path
+
+
+def write_private_bytes(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def lifecycle_dir():
+    return ensure_private_dir(STATE / "lifecycle")
 
 
 def results_dir():
-    path = STATE / "results"
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+    return ensure_private_dir(STATE / "results")
 
 
 def default_lifecycle(name, worker=None):
@@ -219,6 +243,7 @@ def default_lifecycle(name, worker=None):
         "startedAt": None,
         "expectedStopAt": None,
         "hydratedAt": None,
+        "manualObservedAt": None,
         "lastActiveAt": None,
         "idleSince": None,
         "extendCount": 0,
@@ -227,6 +252,8 @@ def default_lifecycle(name, worker=None):
         "manualStopBlocked": False,
         "manualStopDetectedAt": None,
         "lastControllerStopAt": None,
+        "pendingStopAt": None,
+        "pendingStopHydratedAt": None,
         "lastVerifiedIdentityAt": None,
         "leases": {},
         "completedWorkIds": {},
@@ -237,6 +264,7 @@ def default_lifecycle(name, worker=None):
             "lastRunId": None,
             "evidencePath": None,
             "error": None,
+            "failedRuns": [],
         },
     }
 
@@ -251,17 +279,75 @@ def read_lifecycle(name, worker=None):
             base["leases"] = {}
         if not isinstance(base.get("completedWorkIds"), dict):
             base["completedWorkIds"] = {}
-        if not isinstance(base.get("collection"), dict):
-            base["collection"] = default_lifecycle(name, worker)["collection"]
+        col_default = default_lifecycle(name, worker)["collection"]
+        if isinstance(base.get("collection"), dict):
+            col_default.update(base["collection"])
+        if not isinstance(col_default.get("failedRuns"), list):
+            col_default["failedRuns"] = []
+        base["collection"] = col_default
     return base
 
 
 def write_lifecycle(name, data):
     path = lifecycle_dir() / f"{name}.json"
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=2))
-    tmp.chmod(0o600)
-    tmp.replace(path)
+    write_private_bytes(path, json.dumps(data, indent=2).encode("utf-8"))
+
+
+def has_unresolved_collection_failure(st):
+    col = st.get("collection") or {}
+    if col.get("failedRuns"):
+        return True
+    return bool(col.get("required") and not col.get("verified")
+                and col.get("error") not in (None, "work in progress"))
+
+
+def mark_collection_in_progress(st):
+    col = st["collection"]
+    col["required"] = True
+    col["verified"] = False
+    if not has_unresolved_collection_failure(st):
+        col["error"] = "work in progress"
+
+
+def record_collection_failure(st, run_id, work_id, evidence_path, error, ts):
+    col = st["collection"]
+    failed = list(col.get("failedRuns") or [])
+    failed.append({"runId": run_id, "workId": work_id, "error": error, "at": ts})
+    st["collection"] = {
+        "required": True,
+        "verified": False,
+        "verifiedAt": None,
+        "lastRunId": run_id,
+        "evidencePath": evidence_path,
+        "error": error,
+        "failedRuns": failed[-50:],
+    }
+    st["idleSince"] = None
+
+
+def record_collection_success(st, run_id, evidence_path, ts):
+    if has_unresolved_collection_failure(st):
+        col = st["collection"]
+        col["required"] = True
+        col["verified"] = False
+        st["idleSince"] = None
+        return
+    if st.get("leases"):
+        st["collection"]["required"] = True
+        st["collection"]["verified"] = False
+        st["collection"]["lastRunId"] = run_id
+        st["collection"]["evidencePath"] = evidence_path
+        st["collection"]["error"] = "work in progress"
+        return
+    st["collection"] = {
+        "required": False,
+        "verified": True,
+        "verifiedAt": ts,
+        "lastRunId": run_id,
+        "evidencePath": evidence_path,
+        "error": None,
+        "failedRuns": [],
+    }
 
 
 @contextmanager
@@ -298,14 +384,15 @@ def record_result(worker_name, outcome, reason=None, work_id=None, purpose=None,
             src = Path(evidence_src)
             if not src.is_file():
                 verified, err = False, err or f"evidence file missing: {evidence_src}"
+                ev_path = None
             else:
                 body = src.read_bytes()
-                ev_path.write_bytes(body)
+                write_private_bytes(ev_path, body)
                 ev_sha = hashlib.sha256(body).hexdigest()
                 tail = body[-4096:].decode("utf-8", errors="replace")
         elif evidence_text is not None:
             body = evidence_text.encode("utf-8", errors="replace")
-            ev_path.write_bytes(body)
+            write_private_bytes(ev_path, body)
             ev_sha = hashlib.sha256(body).hexdigest()
             tail = body[-4096:].decode("utf-8", errors="replace")
         else:
@@ -337,10 +424,7 @@ def record_result(worker_name, outcome, reason=None, work_id=None, purpose=None,
         "vmOfflineReadable": True,
     }
     rec_path = rdir / f"{rid}.json"
-    tmp = rec_path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(rec, indent=2))
-    tmp.chmod(0o600)
-    tmp.replace(rec_path)
+    write_private_bytes(rec_path, json.dumps(rec, indent=2).encode("utf-8"))
     if not rec_path.is_file() or load_json(rec_path.read_text()) is None:
         rec["collected"] = False
         rec["collectionError"] = rec["collectionError"] or "result record unreadable"
@@ -364,7 +448,8 @@ def reap_dead_leases(st, worker=None):
     dead = []
     for lid, lease in list(st["leases"].items()):
         expired = (lease.get("expiresAt") or 0) <= ts
-        alive = pid_alive(lease.get("pid"), lease.get("host"))
+        pid = lease.get("pid")
+        alive = True if pid is None else pid_alive(pid, lease.get("host"))
         if expired or not alive:
             dead.append((lid, lease, "lease expired" if expired else "consumer process exited without releasing lease"))
             del st["leases"][lid]
@@ -390,15 +475,7 @@ def reap_dead_leases(st, worker=None):
                 "endedAt": ts,
                 "evidencePath": rec.get("evidencePath"),
             }
-        st["collection"] = {
-            "required": True,
-            "verified": False,
-            "verifiedAt": None,
-            "lastRunId": rec["runId"],
-            "evidencePath": rec.get("evidencePath"),
-            "error": why,
-        }
-        st["idleSince"] = None
+        record_collection_failure(st, rec["runId"], lease.get("workId"), rec.get("evidencePath"), why, ts)
     return dead
 
 
@@ -505,7 +582,53 @@ def start_blockers(out, provider, pace, allow_starts):
     return why_not
 
 
-def boat_state(provider, limits, pace, allow_starts, link_problems=()):
+def parse_iso_ts(stamp):
+    if not stamp:
+        return None
+    try:
+        return datetime.fromisoformat(str(stamp).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def controller_stop_explains(st):
+    started = st.get("startedAt")
+    if started is None:
+        return False
+    last_stop = st.get("lastControllerStopAt")
+    if last_stop is not None and last_stop >= started:
+        return True
+    pending = st.get("pendingStopAt")
+    if pending is not None and pending >= started and (now() - pending) <= PENDING_STOP_WINDOW:
+        return True
+    return False
+
+
+def detect_manual_stop(st, box):
+    if not isinstance(st, dict):
+        return False
+    if st.get("manualStopBlocked"):
+        return True
+    state = (box or {}).get("state")
+    if state in ("stopped", "stopping") and st.get("ownership") == "controller":
+        if controller_stop_explains(st):
+            return False
+        exp = st.get("expectedStopAt")
+        if exp is None or now() < exp - 60:
+            return True
+    return False
+
+
+def hydration_state(st, box):
+    """Return 'match', 'changed', or 'uncertain' for a controller-owned session."""
+    recorded = (st or {}).get("hydratedAt")
+    current = (box or {}).get("hydratedAt")
+    if not recorded or not current:
+        return "uncertain"
+    return "match" if recorded == current else "changed"
+
+
+def boat_state(provider, limits, pace, allow_starts, link_problems=(), lifecycle=None, clear_manual_stop=False):
     sandbox = provider.get("sandbox", "")
     info = load_json(sh([BOAT, "info", sandbox, "--json", "--no-update"]).stdout) or {}
     box = info.get("sandbox") or {}
@@ -523,7 +646,11 @@ def boat_state(provider, limits, pace, allow_starts, link_problems=()):
     ttl = out["ttlSeconds"]
     valid = isinstance(ttl, int) and ttl > 0 and out["multiplier"] >= 1
     out["startCost"] = out["multiplier"] * ttl if valid else None
-    why_not = money + list(link_problems) + start_blockers(out, provider, pace, allow_starts)
+    manual_stop = detect_manual_stop(lifecycle, box)
+    out["manualStopBlocked"] = bool(manual_stop)
+    manual_reasons = (["manual stop respected; pass --clear-manual-stop to wake explicitly"]
+                      if manual_stop and not clear_manual_stop else [])
+    why_not = money + list(link_problems) + manual_reasons + start_blockers(out, provider, pace, allow_starts)
     out["startable"] = bool(down) and out["state"] == "stopped" and not why_not
     out["startBlockers"] = why_not if down else []
     # A sandbox that already runs costs the same busy or idle until it stops by itself, so the
@@ -579,10 +706,7 @@ def save_pinned_key(alias, key):
     if entry in lines:
         return False
     kept = [line for line in lines if line.split(" ", 1)[0] != alias]
-    tmp = known.with_suffix(".tmp")
-    tmp.write_text("".join(kept) + entry)
-    tmp.chmod(0o600)
-    tmp.replace(known)
+    write_private_bytes(known, ("".join(kept) + entry).encode("utf-8"))
     return True
 
 
@@ -628,9 +752,12 @@ def link_reasons(links, link, worker=None):
         reasons.append("T3 link identity mismatch: environmentId does not match config")
     expected_url = (worker or {}).get("expectedUrl")
     if expected_url:
-        urls = [str(u).rstrip("/") for u in (link.get("urls") or [])]
-        if urls and expected_url.rstrip("/") not in urls:
-            reasons.append(f"T3 link identity mismatch: expected URL {expected_url} not in {urls}")
+        urls = [str(u).rstrip("/") for u in (link.get("urls") or []) if u]
+        if expected_url.rstrip("/") not in urls:
+            if urls:
+                reasons.append(f"T3 link identity mismatch: expected URL {expected_url} not in {urls}")
+            else:
+                reasons.append(f"T3 link identity mismatch: expected URL {expected_url} missing (no urls reported)")
     if link.get("status") != "reachable":
         reasons.append(f"T3 link is {link.get('status')}")
     if link.get("access") != "full-access":
@@ -640,7 +767,7 @@ def link_reasons(links, link, worker=None):
     return reasons
 
 
-def provider_reasons(w, row, limits, pace, cfg, reasons):
+def provider_reasons(w, row, limits, pace, cfg, reasons, lifecycle=None):
     provider = w.get("provider") or {"kind": "always-on"}
     row["provider"], row["pinHostKey"] = provider.get("kind"), bool(provider.get("pinHostKey"))
     if provider.get("kind") == "always-on":
@@ -650,7 +777,7 @@ def provider_reasons(w, row, limits, pace, cfg, reasons):
     row["sandboxId"] = provider.get("sandbox")
     # A stopped sandbox's link is unreachable by nature. Its access, expiry and host must still hold.
     fixed = [r for r in reasons if not r.startswith("T3 link is ")]
-    row["boat"], more = boat_state(provider, limits, pace, cfg.get("allowStarts", True), fixed)
+    row["boat"], more = boat_state(provider, limits, pace, cfg.get("allowStarts", True), fixed, lifecycle=lifecycle)
     if row["boat"]["vcpu"]:
         row["slots"] = min(row["slots"], max(1, row["boat"]["vcpu"] // 2))
     return more
@@ -683,19 +810,20 @@ def workers_state(cfg, with_probe, pace=None, pin=False):
     for w in cfg.get("workers", []):
         row = {"name": w.get("name"), "environmentId": w.get("environmentId"),
                "sshHost": w.get("sshHost"), "slots": w.get("slots", 2)}
+        st = read_lifecycle(w.get("name"), w)
         link = (links or {}).get(w.get("environmentId"))
         row["link"] = link and {k: link.get(k) for k in ("status", "access", "expiresAt", "lastReachedAt")}
         reasons = link_reasons(links, link, w) + ([] if w.get("sshHost") else ["no sshHost"])
-        reasons += provider_reasons(w, row, limits, pace, cfg, reasons)
+        reasons += provider_reasons(w, row, limits, pace, cfg, reasons, lifecycle=st)
         if not reasons:
             reasons = ssh_reasons(w, row, with_probe, pin)
         row["eligible"], row["reasons"] = not reasons, reasons
-        st = read_lifecycle(w.get("name"), w)
         g = guard_settings(cfg)
+        manual_blocked = bool((row.get("boat") or {}).get("manualStopBlocked", st.get("manualStopBlocked")))
         row["lifecycle"] = {
             "ownership": st.get("ownership"),
             "activeLeases": len(st.get("leases") or {}),
-            "manualStopBlocked": bool(st.get("manualStopBlocked")),
+            "manualStopBlocked": manual_blocked,
             "collectionVerified": bool((st.get("collection") or {}).get("verified", True)),
             "collectionError": (st.get("collection") or {}).get("error"),
             "idleSince": st.get("idleSince"),
@@ -755,6 +883,13 @@ def write_job(job):
     tmp.replace(path)
 
 
+def is_secret_path(rel_path):
+    parts = Path(rel_path).parts
+    if ".git" in parts:
+        return True
+    return any(fnmatch.fnmatch(part.lower(), pat.lower()) for part in parts for pat in SECRET_NAMES)
+
+
 def allowed_files(directory):
     """Tracked and untracked files Git does not ignore, minus secret-looking names."""
     res = subprocess.run(["git", "-C", directory, "ls-files", "-co", "--exclude-standard", "-z"],
@@ -762,8 +897,84 @@ def allowed_files(directory):
     if res.returncode != 0:
         sys.exit(f"t3-workers: {directory} must be a Git checkout: {res.stderr.decode().strip()}")
     names = sorted({n for n in res.stdout.decode().split("\0") if n})
-    return [n for n in names if not any(fnmatch.fnmatch(part.lower(), pat.lower())
-                                        for part in Path(n).parts for pat in SECRET_NAMES)]
+    return [n for n in names if not is_secret_path(n)]
+
+
+def trusted_snapshot_files(raw_path, abs_dir):
+    """Validate an already-filtered queued snapshot under STATE/snapshots and return its relative files."""
+    snaps_root = (STATE / "snapshots").resolve()
+    if raw_path.is_symlink() or abs_dir.is_symlink() or abs_dir.parent.is_symlink():
+        sys.exit(f"t3-workers: untrusted symlinked snapshot directory: {raw_path}")
+    if abs_dir.name != "src" or abs_dir.parent.parent != snaps_root:
+        sys.exit(f"t3-workers: untrusted snapshot location: {abs_dir}")
+    run_id = abs_dir.parent.name
+    matched = None
+    for jp in jobs_dir().glob("*.json"):
+        try:
+            job = read_job(jp)
+        except (OSError, ValueError):
+            continue
+        if job.get("runId") != run_id or not job.get("digest") or not job.get("snapshot"):
+            continue
+        try:
+            if Path(job["snapshot"]).resolve(strict=True) == abs_dir:
+                matched = job
+                break
+        except OSError:
+            continue
+    if not matched:
+        sys.exit(f"t3-workers: untrusted snapshot directory (no matching queued job): {abs_dir}")
+    if tree_digest(abs_dir) != matched["digest"]:
+        sys.exit(f"t3-workers: queued snapshot digest mismatch: {abs_dir}")
+    files = []
+    for p in sorted(abs_dir.rglob("*")):
+        if not (p.is_file() or p.is_symlink()):
+            continue
+        rel = p.relative_to(abs_dir).as_posix()
+        if is_secret_path(rel):
+            sys.exit(f"t3-workers: forbidden file in queued snapshot: {rel}")
+        files.append(rel)
+    return files
+
+
+def resolve_allowed_files(directory):
+    """Validate sync directory and return safe relative file paths (Git checkout or trusted queued snapshot)."""
+    if not directory or not str(directory).strip():
+        sys.exit("t3-workers: sync directory must not be empty")
+    raw = Path(directory)
+    if not raw.exists() or not raw.is_dir():
+        sys.exit(f"t3-workers: sync directory does not exist or is not a directory: {directory}")
+    try:
+        abs_dir = raw.resolve(strict=True)
+    except OSError as exc:
+        sys.exit(f"t3-workers: cannot resolve sync directory {directory}: {exc}")
+    if abs_dir == Path("/"):
+        sys.exit("t3-workers: refusing to sync root directory /")
+    snaps_dir = STATE / "snapshots"
+    if snaps_dir.exists():
+        try:
+            if abs_dir.is_relative_to(snaps_dir.resolve()):
+                return trusted_snapshot_files(raw, abs_dir)
+        except OSError:
+            pass
+    kept = []
+    for name in allowed_files(str(abs_dir)):
+        src = abs_dir / name
+        if src.is_file() or src.is_symlink():
+            kept.append(name)
+    return kept
+
+
+def allowed_files_command(args):
+    files = resolve_allowed_files(args.dir)
+    if args.null:
+        if files:
+            sys.stdout.buffer.write(("\0".join(files) + "\0").encode("utf-8"))
+            sys.stdout.buffer.flush()
+    else:
+        for name in files:
+            print(name)
+    return 0
 
 
 def tree_digest(root):
@@ -889,73 +1100,136 @@ def boat_info_raw(sandbox_id):
 
 def sync_manual_stop_in_state(st, box):
     """Detect an unexpected early stop on a controller-owned session and mark manualStopBlocked."""
-    state = box.get("state")
+    state = (box or {}).get("state")
     if state in ("stopped", "stopping") and st.get("ownership") == "controller":
-        stopped_by_ctrl = (
-            st.get("lastControllerStopAt") is not None
-            and st.get("startedAt") is not None
-            and st["lastControllerStopAt"] >= st["startedAt"]
-        )
+        if controller_stop_explains(st):
+            if st.get("pendingStopAt") is not None:
+                st["lastControllerStopAt"] = now()
+                st["pendingStopAt"] = None
+                st["pendingStopHydratedAt"] = None
+            st["ownership"] = "none"
+            st["idleSince"] = None
+            return False
         exp = st.get("expectedStopAt")
-        if not stopped_by_ctrl and (exp is None or now() < exp - 60):
+        if exp is None or now() < exp - 60:
             st["manualStopBlocked"] = True
             st["manualStopDetectedAt"] = now()
             st["ownership"] = "none"
+            st["pendingStopAt"] = None
+            st["pendingStopHydratedAt"] = None
             st["idleSince"] = None
             return True
         st["ownership"] = "none"
+        st["pendingStopAt"] = None
+        st["pendingStopHydratedAt"] = None
         st["idleSince"] = None
     return False
 
 
-def resume_one(row, pace, clear_manual_stop=False):
-    cfg_initial = config()
-    worker = next((w for w in cfg_initial.get("workers", []) if w.get("name") == row["name"]), None)
-    with start_lock(row["name"]):
-        with lifecycle_lock(row["name"], worker) as st:
-            reap_dead_leases(st, worker)
-            if st.get("manualStopBlocked") and not clear_manual_stop:
-                print(f"t3-workers: {row['name']} manual stop detected; refusing automatic wake", file=sys.stderr)
-                return False
-        if not pace.take(row["boat"]["multiplier"], row["boat"]["ttlSeconds"]):
-            return False
-        boat = row["boat"]
-        # Hold the whole lifetime now, so later runs see it before Boat counts it as used.
-        own = f"resume-{row['sandboxId']}"
-        hold(own, boat["multiplier"], boat["ttlSeconds"])
-        cfg = config()  # Reloaded right before the start, so turning starts off applies at once.
-        floor = next((w.get("provider", {}).get("minIncludedHours", 20) for w in cfg.get("workers", [])
-                      if w.get("name") == row["name"]), 20)
-        if not start_still_allowed(cfg, boat["multiplier"], boat["ttlSeconds"], own, floor):
-            release(own)
-            return False
-        print(f"t3-workers: starting {row['name']} inside the included plan", file=sys.stderr)
-        if sh([BOAT, "resume", row["sandboxId"], "--no-update", "--json"], timeout=600).returncode != 0:
-            print(f"t3-workers: {row['name']} did not start", file=sys.stderr)
-            return False
-        box_after = boat_info_raw(row["sandboxId"])
-        ts = now()
-        exp_stop = seconds_until(box_after.get("archiveAfter"))
-        with lifecycle_lock(row["name"], worker) as st:
-            st["ownership"] = "controller"
-            st["startedAt"] = ts
-            st["expectedStopAt"] = (ts + exp_stop) if exp_stop is not None else (ts + boat["ttlSeconds"])
-            st["hydratedAt"] = box_after.get("hydratedAt")
-            st["lastActiveAt"] = ts
-            st["idleSince"] = None
-            st["extendCount"] = 0
-            st["lastExtendAt"] = None
-            st["ceilingWarnedAt"] = None
-            st["manualStopBlocked"] = False
-            st["lastControllerStopAt"] = None
-        ok, reason = wait_for_link(row, cfg, worker)
+def _resume_boat_locked(name, pace=None, clear_manual_stop=False):
+    """Under start_lock(name), verify or start a Boat worker safely without duplicate resume.
+
+    Returns (ok, state_label, reason). state_label is 'started', 'ready', or 'blocked'.
+    """
+    cfg = config()
+    worker = next((w for w in cfg.get("workers", []) if w.get("name") == name), None)
+    if not worker or (worker.get("provider") or {}).get("kind") != "boat":
+        return False, "blocked", f"no Boat worker {name}"
+    provider = worker["provider"]
+    sandbox_id = provider.get("sandbox", "")
+    box = boat_info_raw(sandbox_id)
+    if not box.get("state"):
+        return False, "blocked", "uncertain state: cannot read Boat sandbox info"
+    with lifecycle_lock(name, worker) as st:
+        reap_dead_leases(st, worker)
+        sync_manual_stop_in_state(st, box)
+        if box["state"] in BOAT_RUNNING:
+            if st.get("ownership") != "controller" or hydration_state(st, box) == "changed":
+                st["ownership"] = "manual"
+                if st.get("manualObservedAt") is None:
+                    st["manualObservedAt"] = now()
+            st["pendingStopAt"] = None
+            st["pendingStopHydratedAt"] = None
+        st_snap = dict(st)
+
+    row_ref = {"name": name, "environmentId": worker.get("environmentId"), "sandboxId": sandbox_id}
+    if box["state"] in BOAT_RUNNING:
+        limits = boat_limits()
+        money = money_reasons(provider, limits, (limits.get("planIncluded") or {}).get("vmHoursRemaining"))
+        if money:
+            return False, "blocked", "; ".join(money)
+        ok, reason = wait_for_link(row_ref, cfg, worker)
         if not ok:
-            record_result(row["name"], outcome="blocked", reason=reason, purpose="resume", worker=worker,
-                          evidence_text=f"resume readiness blocked: {reason}\n", collected=True)
-            return False
-        with lifecycle_lock(row["name"], worker) as st:
+            record_result(name, outcome="blocked", reason=reason, purpose="resume", worker=worker,
+                          evidence_text=f"readiness blocked: {reason}\n", collected=True)
+            return False, "blocked", reason
+        with lifecycle_lock(name, worker) as st:
             st["lastVerifiedIdentityAt"] = now()
-        return True
+        return True, "ready", None
+
+    if box["state"] != "stopped":
+        return False, "blocked", f"uncertain or transitional sandbox state: {box['state']}"
+
+    links = t3_links()
+    link = (links or {}).get(worker.get("environmentId"))
+    fixed_link_reasons = [r for r in link_reasons(links, link, worker) if not r.startswith("T3 link is ")]
+    limits = boat_limits()
+    fresh_pace = current_pace(cfg, limits)
+    b_out, _ = boat_state(provider, limits, fresh_pace, cfg.get("allowStarts", True),
+                          fixed_link_reasons, lifecycle=st_snap, clear_manual_stop=clear_manual_stop)
+    if not b_out.get("startable"):
+        why = "; ".join(b_out.get("startBlockers") or ["sandbox cannot start"])
+        if st_snap.get("manualStopBlocked") and not clear_manual_stop:
+            print(f"t3-workers: {name} manual stop detected; refusing automatic wake", file=sys.stderr)
+        return False, "blocked", why
+    if pace is not None and not pace.take(b_out["multiplier"], b_out["ttlSeconds"]):
+        return False, "blocked", "daily plan pace does not fit sandbox lifetime"
+    if not fresh_pace.take(b_out["multiplier"], b_out["ttlSeconds"]):
+        return False, "blocked", "daily plan pace does not fit sandbox lifetime"
+    # Hold the whole lifetime now, so later runs see it before Boat counts it as used.
+    own = f"resume-{sandbox_id}"
+    hold(own, b_out["multiplier"], b_out["ttlSeconds"])
+    cfg_now = config()  # Reloaded right before the start, so turning starts off applies at once.
+    floor = next((w.get("provider", {}).get("minIncludedHours", 20) for w in cfg_now.get("workers", [])
+                  if w.get("name") == name), 20)
+    if not start_still_allowed(cfg_now, b_out["multiplier"], b_out["ttlSeconds"], own, floor):
+        release(own)
+        return False, "blocked", "plan balance or start switch refused wake at final check"
+    print(f"t3-workers: starting {name} inside the included plan", file=sys.stderr)
+    if sh([BOAT, "resume", sandbox_id, "--no-update", "--json"], timeout=600).returncode != 0:
+        print(f"t3-workers: {name} did not start", file=sys.stderr)
+        return False, "blocked", "boat resume failed"
+    box_after = boat_info_raw(sandbox_id)
+    ts = now()
+    exp_stop = seconds_until(box_after.get("archiveAfter"))
+    with lifecycle_lock(name, worker) as st:
+        st["ownership"] = "controller"
+        st["startedAt"] = ts
+        st["expectedStopAt"] = (ts + exp_stop) if exp_stop is not None else (ts + b_out["ttlSeconds"])
+        st["hydratedAt"] = box_after.get("hydratedAt")
+        st["lastActiveAt"] = ts
+        st["idleSince"] = None
+        st["extendCount"] = 0
+        st["lastExtendAt"] = None
+        st["ceilingWarnedAt"] = None
+        st["manualStopBlocked"] = False
+        st["lastControllerStopAt"] = None
+        st["pendingStopAt"] = None
+        st["pendingStopHydratedAt"] = None
+    ok, reason = wait_for_link(row_ref, cfg_now, worker)
+    if not ok:
+        record_result(name, outcome="blocked", reason=reason, purpose="resume", worker=worker,
+                      evidence_text=f"resume readiness blocked: {reason}\n", collected=True)
+        return False, "blocked", reason
+    with lifecycle_lock(name, worker) as st:
+        st["lastVerifiedIdentityAt"] = now()
+    return True, "started", None
+
+
+def resume_one(row, pace, clear_manual_stop=False):
+    with start_lock(row["name"]):
+        ok, _, _ = _resume_boat_locked(row["name"], pace=pace, clear_manual_stop=clear_manual_stop)
+        return ok
 
 
 def try_autostart(rows, pace, only=None):
@@ -1187,19 +1461,38 @@ def prepare_wave(cfg, pending, started):
 
 
 def claim_wave(wave, cfg):
-    claimed = []
+    claimed, deferred = [], []
     for job, (kind, worker) in wave:
-        job.update(state="running", attempts=job["attempts"] + 1, startedAt=time.time(), target=kind,
-                   worker=worker["name"] if worker else kind,
-                   runner={"host": socket.gethostname(), "pid": os.getpid()})
-        if kind == "remote" and not job.get("pin"):
+        if kind == "remote":
             cfg_worker = next(w for w in cfg["workers"] if w.get("name") == worker["name"])
-            job["workerIdentity"] = identity(cfg_worker)
+            is_boat = (cfg_worker.get("provider") or {}).get("kind") == "boat"
+            with start_lock(worker["name"]):
+                if is_boat:
+                    fresh_box = boat_info_raw(cfg_worker["provider"].get("sandbox", ""))
+                    if fresh_box.get("state") not in BOAT_RUNNING:
+                        deferred.append(job)
+                        continue
+                job.update(state="running", attempts=job["attempts"] + 1, startedAt=time.time(), target=kind,
+                           worker=worker["name"],
+                           runner={"host": socket.gethostname(), "pid": os.getpid()})
+                if not job.get("pin"):
+                    job["workerIdentity"] = identity(cfg_worker)
+                if save_if_current(job):  # Someone may have removed or replaced it meanwhile.
+                    if is_boat:
+                        with lifecycle_lock(worker["name"], cfg_worker) as st:
+                            st["lastActiveAt"] = now()
+                            st["idleSince"] = None
+                            st["pendingStopAt"] = None
+                            st["pendingStopHydratedAt"] = None
+                    claimed.append((job, (kind, worker)))
+            continue
+        job.update(state="running", attempts=job["attempts"] + 1, startedAt=time.time(), target=kind,
+                   worker=kind, runner={"host": socket.gethostname(), "pid": os.getpid()})
         if save_if_current(job):  # Someone may have removed or replaced it meanwhile.
             claimed.append((job, (kind, worker)))
         elif kind == "ephemeral":
             release(f"sandbox-{run_key(job)}")  # Nothing started for a job that is gone.
-    return claimed
+    return claimed, deferred
 
 
 def run_wave(wave, cfg):
@@ -1251,7 +1544,7 @@ def settle(job, status, code, cfg=None):
             reason=job.get("note") or f"queue job {job['key']} {job['state']}",
             work_id=run_key(job),
             purpose="queue",
-            summary=f"{job['dir']} :: {job['command'][:160]}",
+            summary=f"queue job {job['key']} in {Path(job['dir']).name}",
             exit_code=job.get("exitCode"),
             started_at=job.get("startedAt"),
             ended_at=job.get("endedAt"),
@@ -1263,29 +1556,14 @@ def settle(job, status, code, cfg=None):
             run_id=f"job-{run_key(job)}",
         )
         if worker and (worker.get("provider") or {}).get("kind") == "boat":
+            ts_done = now()
             with lifecycle_lock(wname, worker) as st:
-                st["lastActiveAt"] = now()
+                st["lastActiveAt"] = ts_done
                 if verified:
-                    prior_err = st["collection"].get("error")
-                    if not st["collection"].get("required") or prior_err in (None, "work in progress"):
-                        st["collection"] = {
-                            "required": False,
-                            "verified": True,
-                            "verifiedAt": now(),
-                            "lastRunId": rec["runId"],
-                            "evidencePath": rec.get("evidencePath"),
-                            "error": None,
-                        }
+                    record_collection_success(st, rec["runId"], rec.get("evidencePath"), ts_done)
                 else:
-                    st["collection"] = {
-                        "required": True,
-                        "verified": False,
-                        "verifiedAt": None,
-                        "lastRunId": rec["runId"],
-                        "evidencePath": rec.get("evidencePath"),
-                        "error": rec.get("collectionError") or "queue job uncollected",
-                    }
-                    st["idleSince"] = None
+                    record_collection_failure(st, rec["runId"], run_key(job), rec.get("evidencePath"),
+                                              rec.get("collectionError") or "queue job uncollected", ts_done)
     return finished, stop
 
 
@@ -1299,9 +1577,10 @@ def run_one_wave(pending, started, parallel):
     wave, rest = plan_wave(pending, here, rows, cfg, pace, parallel)
     if not wave:
         return rest, started, 0, True
-    wave = claim_wave(wave, cfg)
+    wave, deferred = claim_wave(wave, cfg)
+    rest = deferred + rest
     if not wave:
-        return rest, started, 0, False  # Drop the gone jobs and go on with the rest.
+        return rest, started, 0, bool(deferred)  # Stop if VM stopped mid-claim; else drop gone jobs and go on.
     finished, stop = 0, False
     for (job, _), (status, code) in zip(wave, run_wave(wave, cfg)):
         done, halt = settle(job, status, code, cfg=cfg)
@@ -1440,53 +1719,105 @@ def read_threads_with_pin(w):
     return threads
 
 
-def maybe_pause_worker(w, provider, g, st, box):
-    """Pause a controller-started Boat worker only after grace, global idleness and verified collection."""
-    name = w["name"]
-    if not g["autoStop"]:
-        return False
-    if st.get("ownership") != "controller":
-        return False
-    col = st.get("collection") or {}
-    if col.get("required") and not col.get("verified"):
-        alert(f"{name} is idle but result collection is not verified ({col.get('error') or 'pending'}); "
-              f"keeping {name} up instead of pausing", f"collection-{name}")
-        st["idleSince"] = None
-        return False
-    ev_path = col.get("evidencePath")
-    if ev_path and not Path(ev_path).is_file():
-        col["verified"] = False
-        col["error"] = f"local evidence missing: {ev_path}"
-        st["collection"] = col
-        st["idleSince"] = None
-        alert(f"{name} is idle but local evidence collection is missing ({ev_path}); refusing to pause",
-              f"collection-{name}")
-        return False
-    ts = now()
-    if st.get("idleSince") is None:
-        st["idleSince"] = ts
-        return False
-    if ts - st["idleSince"] < g["graceSeconds"]:
-        return False
-    # Re-confirm Boat is still running before issuing a plain snapshot-preserving stop (never --force or delete).
-    fresh = boat_info_raw(provider.get("sandbox", ""))
-    if fresh.get("state") not in BOAT_RUNNING:
-        return False
-    res = sh([BOAT, "stop", provider["sandbox"], "--no-update", "--yes", "--json"], timeout=180)
-    if res.returncode != 0:
-        alert(f"failed to pause idle controller-owned worker {name}: {(res.stderr or res.stdout).strip()[:160]}",
-              f"stopfail-{name}")
-        return False
-    st["ownership"] = "none"
-    st["lastControllerStopAt"] = now()
-    st["idleSince"] = None
-    record_result(name, outcome="success", reason="paused after grace, global idleness and verified collection",
-                  purpose="auto-pause", worker=w, evidence_text=f"controller paused {name} cleanly\n", collected=True)
-    print(f"t3-workers: paused idle controller-started worker {name}")
-    return True
+def load_all_jobs():
+    jobs = []
+    for p in jobs_dir().glob("*.json"):
+        try:
+            jobs.append(read_job(p))
+        except (OSError, ValueError):
+            continue
+    return jobs
 
 
-def guard_worker(cfg, w, g, all_jobs):
+def pause_worker_coordinated(name):
+    """Coordinate final pause with start, acquire and queue claims under start_lock."""
+    with start_lock(name):
+        cfg = config()
+        w = next((item for item in cfg.get("workers", []) if item.get("name") == name), None)
+        if not w or (w.get("provider") or {}).get("kind") != "boat":
+            return False
+        provider = w["provider"]
+        g = guard_settings(cfg)
+        if not g["autoStop"]:
+            return False
+        fresh_box = boat_info_raw(provider.get("sandbox", ""))
+        if not fresh_box.get("state"):
+            alert(f"cannot re-read state of {name} before pause; refusing to pause", f"unread-{name}")
+            return False
+        with lifecycle_lock(name, w) as st:
+            reap_dead_leases(st, w)
+            if fresh_box["state"] not in BOAT_RUNNING:
+                sync_manual_stop_in_state(st, fresh_box)
+                return False
+            if st.get("ownership") != "controller":
+                return False
+            hyd = hydration_state(st, fresh_box)
+            if hyd == "changed":
+                st["ownership"] = "manual"
+                st["idleSince"] = None
+                st["pendingStopAt"] = None
+                st["pendingStopHydratedAt"] = None
+                return False
+            if hyd != "match":
+                st["idleSince"] = None
+                return False
+            if st["leases"]:
+                st["idleSince"] = None
+                return False
+            if has_unresolved_collection_failure(st):
+                st["idleSince"] = None
+                return False
+            col = st.get("collection") or {}
+            if col.get("required") and not col.get("verified"):
+                st["idleSince"] = None
+                return False
+            ev_path = col.get("evidencePath")
+            if ev_path and not Path(ev_path).is_file():
+                record_collection_failure(st, col.get("lastRunId") or "missing-ev", None, ev_path,
+                                          f"local evidence missing: {ev_path}", now())
+                alert(f"{name} is idle but local evidence collection is missing ({ev_path}); refusing to pause",
+                      f"collection-{name}")
+                return False
+            if st.get("idleSince") is None or (now() - st["idleSince"]) < g["graceSeconds"]:
+                return False
+            if any(holds_worker(j, name) for j in load_all_jobs()):
+                st["idleSince"] = None
+                return False
+            fresh_threads = read_threads_with_pin(w)
+            if fresh_threads != 0:
+                st["idleSince"] = None
+                return False
+            # Persist stop intent before invoking boat stop so slow/failed stops are not misclassified.
+            st["pendingStopAt"] = now()
+            st["pendingStopHydratedAt"] = fresh_box.get("hydratedAt")
+
+        res = sh([BOAT, "stop", provider["sandbox"], "--no-update", "--yes", "--json"], timeout=180)
+        with lifecycle_lock(name, w) as st:
+            if res.returncode == 0:
+                st["ownership"] = "none"
+                st["lastControllerStopAt"] = now()
+                st["pendingStopAt"] = None
+                st["pendingStopHydratedAt"] = None
+                st["idleSince"] = None
+                record_result(name, outcome="success",
+                              reason="paused after grace, global idleness and verified collection",
+                              purpose="auto-pause", worker=w,
+                              evidence_text=f"controller paused {name} cleanly\n", collected=True)
+                print(f"t3-workers: paused idle controller-started worker {name}")
+                return True
+            post = boat_info_raw(provider.get("sandbox", ""))
+            if post.get("state") in ("stopped", "stopping"):
+                st["ownership"] = "none"
+                st["lastControllerStopAt"] = now()
+                st["pendingStopAt"] = None
+                st["pendingStopHydratedAt"] = None
+            st["idleSince"] = None
+            alert(f"failed to pause idle controller-owned worker {name}: {(res.stderr or res.stdout).strip()[:160]}",
+                  f"stopfail-{name}")
+            return False
+
+
+def guard_worker(cfg, w, g, _unused_jobs=None):
     provider, name = w["provider"], w["name"]
     box = boat_info_raw(provider.get("sandbox", ""))
     if not box.get("state"):
@@ -1503,22 +1834,43 @@ def guard_worker(cfg, w, g, all_jobs):
     if left is None:
         alert(f"{name} runs but Boat reports no stop time; check it before relying on it", f"nostop-{name}")
         return
+    ready_to_pause = False
     with lifecycle_lock(name, w) as st:
         reap_dead_leases(st, w)
+        if st.get("pendingStopAt") is not None and (now() - st["pendingStopAt"]) > PENDING_STOP_WINDOW:
+            st["pendingStopAt"] = None
+            st["pendingStopHydratedAt"] = None
         if st.get("ownership") != "controller":
             st["ownership"] = "manual"
-        elif st.get("hydratedAt") and box.get("hydratedAt") and st["hydratedAt"] != box["hydratedAt"]:
-            # A newer hydration not recorded by controller means a manual start occurred.
-            st["ownership"] = "manual"
+            if st.get("manualObservedAt") is None:
+                st["manualObservedAt"] = now()
+        else:
+            hyd = hydration_state(st, box)
+            if hyd == "changed":
+                # A newer hydration not recorded by controller means a manual start occurred.
+                st["ownership"] = "manual"
+                st["idleSince"] = None
+                st["pendingStopAt"] = None
+                st["pendingStopHydratedAt"] = None
+                st["manualObservedAt"] = now()
+            elif hyd == "uncertain":
+                st["idleSince"] = None
         active_leases = len(st["leases"])
+        all_jobs = load_all_jobs()
         jobs = sum(1 for j in all_jobs if holds_worker(j, name))
-        needs_probe = (left <= g["extendBelowSeconds"]) or (st["ownership"] == "controller" and g["autoStop"])
+        hyd_ok = st["ownership"] == "controller" and hydration_state(st, box) == "match"
+        needs_probe = (left <= g["extendBelowSeconds"]) or (hyd_ok and g["autoStop"])
         threads = read_threads_with_pin(w) if needs_probe else None
         busy = active_leases > 0 or jobs > 0 or (threads is not None and threads > 0)
         globally_idle = active_leases == 0 and jobs == 0 and threads == 0
 
         if st["ownership"] == "controller" and st.get("startedAt") is not None:
-            elapsed = now() - st["startedAt"]
+            session_start = st["startedAt"]
+        else:
+            hyd_ts = parse_iso_ts(box.get("hydratedAt"))
+            session_start = hyd_ts if (hyd_ts is not None and hyd_ts <= now()) else st.get("manualObservedAt")
+        if session_start is not None:
+            elapsed = max(0.0, now() - session_start)
             ceiling_left = g["maxSessionSeconds"] - elapsed
             if busy and 0 < ceiling_left <= g["warnBeforeCeilingSeconds"] and not st.get("ceilingWarnedAt"):
                 st["ceilingWarnedAt"] = now()
@@ -1531,6 +1883,8 @@ def guard_worker(cfg, w, g, all_jobs):
         if busy:
             st["idleSince"] = None
             st["lastActiveAt"] = now()
+            st["pendingStopAt"] = None
+            st["pendingStopHydratedAt"] = None
             if left > g["extendBelowSeconds"]:
                 return
             if ceiling_left is not None and ceiling_left <= 60:
@@ -1541,11 +1895,21 @@ def guard_worker(cfg, w, g, all_jobs):
             req_ttl = box.get("ttlSeconds")
             if ceiling_left is not None and isinstance(req_ttl, int):
                 req_ttl = min(req_ttl, int(ceiling_left))
+            if not isinstance(req_ttl, int) or req_ttl <= left:
+                # Never issue an extension that would shorten (or fail to lengthen) remaining time.
+                if ceiling_left is not None and ceiling_left <= left:
+                    alert(f"{name} remaining time ({int(left // 60)} min) already reaches its configured session ceiling "
+                          f"({g['maxSessionSeconds'] // 60} min); skipping extension — bring work back with t3-workers fetch {name} REMOTE_DIR",
+                          f"ceiling-hit-{name}")
+                return
             if extend_worker(cfg, provider, box, ttl_override=req_ttl):
                 st["extendCount"] = int(st.get("extendCount", 0)) + 1
                 st["lastExtendAt"] = now()
-                st["expectedStopAt"] = now() + (req_ttl or box["ttlSeconds"])
-                print(f"t3-workers: kept {name} on for {(req_ttl or box['ttlSeconds']) // 60} more min; "
+                box_after = boat_info_raw(provider.get("sandbox", ""))
+                exp_after = seconds_until(box_after.get("archiveAfter"))
+                new_stop = (now() + exp_after) if exp_after is not None else (now() + req_ttl)
+                st["expectedStopAt"] = max(st.get("expectedStopAt") or 0, new_stop)
+                print(f"t3-workers: kept {name} on for {req_ttl // 60} more min; "
                       f"{threads or 0} threads, {jobs} jobs and {active_leases} leases are active")
                 return
             alert(f"{name} stops in {int(left // 60)} min with {threads or 0} active threads and {jobs} jobs, "
@@ -1554,25 +1918,48 @@ def guard_worker(cfg, w, g, all_jobs):
             return
 
         if globally_idle:
-            maybe_pause_worker(w, provider, g, st, box)
+            if not g["autoStop"] or not hyd_ok:
+                return
+            col = st.get("collection") or {}
+            if has_unresolved_collection_failure(st) or (col.get("required") and not col.get("verified")):
+                alert(f"{name} is idle but result collection is not verified ({col.get('error') or 'pending'}); "
+                      f"keeping {name} up instead of pausing", f"collection-{name}")
+                st["idleSince"] = None
+                return
+            ev_path = col.get("evidencePath")
+            if ev_path and not Path(ev_path).is_file():
+                record_collection_failure(st, col.get("lastRunId") or "missing-ev", None, ev_path,
+                                          f"local evidence missing: {ev_path}", now())
+                alert(f"{name} is idle but local evidence collection is missing ({ev_path}); refusing to pause",
+                      f"collection-{name}")
+                return
+            ts = now()
+            if st.get("idleSince") is None:
+                st["idleSince"] = ts
+                return
+            if ts - st["idleSince"] < g["graceSeconds"]:
+                return
+            ready_to_pause = True
+        else:
+            # Uncertain state (threads is None and no known local jobs/leases): never pause and reset idle timer.
+            st["idleSince"] = None
+            if left <= g["extendBelowSeconds"]:
+                alert(f"{name} stops in {int(left // 60)} min and its threads could not be read; "
+                      f"bring its work back with t3-workers fetch {name} REMOTE_DIR, or run t3-workers start {name} after it stops",
+                      f"threads-{name}")
             return
 
-        # Uncertain state (threads is None and no known local jobs/leases): never pause and reset idle timer.
-        st["idleSince"] = None
-        if left <= g["extendBelowSeconds"]:
-            alert(f"{name} stops in {int(left // 60)} min and its threads could not be read; "
-                  f"bring its work back with t3-workers fetch {name} REMOTE_DIR, or run t3-workers start {name} after it stops",
-                  f"threads-{name}")
+    if ready_to_pause:
+        pause_worker_coordinated(name)
 
 
 def guard(args):
     """Keep a busy Boat worker alive inside the pace and ceiling, warn early, and safely pause idle controller VMs."""
     cfg = config()
     g = guard_settings(cfg)
-    all_jobs = [read_job(p) for p in jobs_dir().glob("*.json")]
     for w in cfg.get("workers", []):
         if (w.get("provider") or {}).get("kind") == "boat":
-            guard_worker(cfg, w, g, all_jobs)
+            guard_worker(cfg, w, g)
     return 0
 
 
@@ -1656,17 +2043,18 @@ def emit_blocked(worker_name, reason, work_id=None, purpose=None, worker=None, a
 
 def acquire_command(args):
     """Acquire a coordinated lease on a worker, waking Boat only for authorized work with verified T3 identity."""
-    cfg = config()
-    worker = next((w for w in cfg.get("workers", []) if w.get("name") == args.name), None)
-    if not worker:
-        return emit_blocked(args.name, f"unknown worker {args.name}", args.work_id, args.purpose, as_json=args.json)
-    g = guard_settings(cfg)
-    provider = worker.get("provider") or {"kind": "always-on"}
-    ttl = args.ttl or g["leaseTtlSeconds"]
-    owner_pid = args.pid if args.pid is not None else os.getppid()
+    owner_pid = args.pid
     started = False
 
     with start_lock(args.name):
+        cfg = config()
+        worker = next((w for w in cfg.get("workers", []) if w.get("name") == args.name), None)
+        if not worker:
+            return emit_blocked(args.name, f"unknown worker {args.name}", args.work_id, args.purpose, as_json=args.json)
+        g = guard_settings(cfg)
+        provider = worker.get("provider") or {"kind": "always-on"}
+        ttl = args.ttl or g["leaseTtlSeconds"]
+
         with lifecycle_lock(args.name, worker) as st:
             reap_dead_leases(st, worker)
             if args.work_id:
@@ -1689,8 +2077,7 @@ def acquire_command(args):
             with lifecycle_lock(args.name, worker) as st:
                 sync_manual_stop_in_state(st, box)
                 manual_blocked = bool(st.get("manualStopBlocked"))
-                current_ownership = st.get("ownership")
-                prev_hydrated = st.get("hydratedAt")
+                st_snap = dict(st)
 
             if box["state"] == "stopped":
                 if args.no_start:
@@ -1707,7 +2094,8 @@ def acquire_command(args):
                 fixed_link_reasons = [r for r in link_reasons(links, link, worker) if not r.startswith("T3 link is ")]
                 limits = boat_limits()
                 pace = current_pace(cfg, limits)
-                b_out, _ = boat_state(provider, limits, pace, cfg.get("allowStarts", True), fixed_link_reasons)
+                b_out, _ = boat_state(provider, limits, pace, cfg.get("allowStarts", True),
+                                      fixed_link_reasons, lifecycle=st_snap, clear_manual_stop=args.clear_manual_stop)
                 if not b_out.get("startable"):
                     why = "; ".join(b_out.get("startBlockers") or ["sandbox cannot start"])
                     return emit_blocked(args.name, why, args.work_id, args.purpose, worker, as_json=args.json)
@@ -1740,10 +2128,16 @@ def acquire_command(args):
                     st["ceilingWarnedAt"] = None
                     st["manualStopBlocked"] = False
                     st["lastControllerStopAt"] = None
+                    st["pendingStopAt"] = None
+                    st["pendingStopHydratedAt"] = None
             elif box["state"] in BOAT_RUNNING:
-                if current_ownership != "controller" or (prev_hydrated and box.get("hydratedAt") and prev_hydrated != box["hydratedAt"]):
-                    with lifecycle_lock(args.name, worker) as st:
+                with lifecycle_lock(args.name, worker) as st:
+                    if st.get("ownership") != "controller" or hydration_state(st, box) == "changed":
                         st["ownership"] = "manual"
+                        if st.get("manualObservedAt") is None:
+                            st["manualObservedAt"] = now()
+                    st["pendingStopAt"] = None
+                    st["pendingStopHydratedAt"] = None
             else:
                 return emit_blocked(args.name, f"uncertain or transitional sandbox state: {box['state']}",
                                     args.work_id, args.purpose, worker, as_json=args.json)
@@ -1779,9 +2173,7 @@ def acquire_command(args):
             st["lastActiveAt"] = ts
             st["idleSince"] = None
             st["lastVerifiedIdentityAt"] = ts
-            st["collection"]["required"] = True
-            st["collection"]["verified"] = False
-            st["collection"]["error"] = "work in progress"
+            mark_collection_in_progress(st)
             ownership = st["ownership"]
 
     payload = {
@@ -1818,6 +2210,8 @@ def heartbeat_command(args):
         lease["expiresAt"] = ts + ttl
         st["lastActiveAt"] = ts
         st["idleSince"] = None
+        st["pendingStopAt"] = None
+        st["pendingStopHydratedAt"] = None
     print(json.dumps({"outcome": "ok", "worker": args.name, "leaseId": args.lease, "expiresAt": ts + ttl}))
     return 0
 
@@ -1829,14 +2223,45 @@ def release_command(args):
         sys.exit(f"t3-workers: no worker {args.name}")
     ts = now()
     with lifecycle_lock(args.name, worker) as st:
-        lease = st["leases"].pop(args.lease, None) or {}
-        collected_flag = not bool(args.collection_failed) and not bool(args.collection_error)
-        ev_text = None if args.evidence else (args.summary or f"status={args.status}\n")
+        lease = st["leases"].get(args.lease)
+        if lease is None:
+            payload = {
+                "outcome": "blocked",
+                "worker": args.name,
+                "leaseId": args.lease,
+                "reason": f"unknown, already released, or reaped lease {args.lease}",
+            }
+            if args.json:
+                print(json.dumps(payload))
+            else:
+                print(f"t3-workers: {payload['reason']}", file=sys.stderr)
+            return EX_TEMPFAIL
+        st["leases"].pop(args.lease)
+        has_failure_flag = bool(args.collection_failed) or bool(args.collection_error)
+        has_summary = bool(args.summary and args.summary.strip())
+        if has_failure_flag:
+            collected_flag = False
+            col_error = args.collection_error or "collection failed"
+            ev_text = None if args.evidence else (args.summary if has_summary else f"status={args.status}\n")
+        elif args.evidence:
+            collected_flag = True
+            col_error = None
+            ev_text = None
+        elif args.collected and has_summary:
+            # Explicit --collected with non-empty --summary (preserves devloop-ci summary-only path).
+            collected_flag = True
+            col_error = None
+            ev_text = args.summary.strip() + "\n"
+        else:
+            collected_flag = False
+            col_error = "collection evidence required (pass --evidence FILE, or explicit --collected with --summary)"
+            ev_text = (args.summary.strip() + "\n") if has_summary else f"status={args.status}\n"
+        wid = lease.get("workId") or args.work_id
         rec, verified = record_result(
             args.name,
             outcome=args.status,
-            reason=args.collection_error or args.summary,
-            work_id=lease.get("workId") or args.work_id,
+            reason=col_error or args.summary,
+            work_id=wid,
             purpose=lease.get("purpose"),
             summary=args.summary,
             exit_code=args.exit_code,
@@ -1845,10 +2270,9 @@ def release_command(args):
             evidence_src=args.evidence,
             evidence_text=ev_text,
             collected=collected_flag,
-            collection_error=args.collection_error or ("collection failed" if args.collection_failed else None),
+            collection_error=col_error,
             worker=worker,
         )
-        wid = lease.get("workId") or args.work_id
         if wid and args.status in ("success", "failed", "interrupted"):
             st["completedWorkIds"][wid] = {
                 "runId": rec["runId"],
@@ -1858,27 +2282,10 @@ def release_command(args):
             }
         st["lastActiveAt"] = ts
         if verified:
-            # Keep unverified flag if a previous uncollected failure still blocks pause.
-            prior_err = st["collection"].get("error")
-            if not st["collection"].get("required") or prior_err in (None, "work in progress"):
-                st["collection"] = {
-                    "required": False,
-                    "verified": True,
-                    "verifiedAt": ts,
-                    "lastRunId": rec["runId"],
-                    "evidencePath": rec.get("evidencePath"),
-                    "error": None,
-                }
+            record_collection_success(st, rec["runId"], rec.get("evidencePath"), ts)
         else:
-            st["collection"] = {
-                "required": True,
-                "verified": False,
-                "verifiedAt": None,
-                "lastRunId": rec["runId"],
-                "evidencePath": rec.get("evidencePath"),
-                "error": rec.get("collectionError") or "collection failed",
-            }
-            st["idleSince"] = None
+            record_collection_failure(st, rec["runId"], wid, rec.get("evidencePath"),
+                                      rec.get("collectionError") or "collection failed", ts)
     print(json.dumps(rec))
     return 0
 
@@ -1915,23 +2322,24 @@ def start_worker(args):
     worker = next((w for w in cfg.get("workers", []) if w.get("name") == args.name), None)
     if not worker:
         sys.exit(f"t3-workers: no worker {args.name}")
+    if (worker.get("provider") or {}).get("kind") == "boat":
+        clear_manual = bool(getattr(args, "clear_manual_stop", False))
+        with start_lock(args.name):
+            ok, state_label, reason = _resume_boat_locked(args.name, pace=None, clear_manual_stop=clear_manual)
+            if not ok:
+                sys.exit(f"t3-workers: {args.name} cannot start: {reason}")
+            fresh_worker = next((w for w in config().get("workers", []) if w.get("name") == args.name), worker)
+            problem = pin_host_key(fresh_worker)
+            if problem:
+                sys.exit(f"t3-workers: {problem}")
+        print(json.dumps({"worker": args.name, "state": state_label}))
+        return 0
     pace = current_pace(cfg)
     row = next(r for r in workers_state(cfg, False, pace) if r["name"] == args.name)
     if row["eligible"]:
-        problem = pin_host_key(worker)  # Ready means SSH works too.
-        if problem:
-            sys.exit(f"t3-workers: {problem}")
         print(json.dumps({"worker": args.name, "state": "ready"}))
         return 0
-    clear_manual = bool(getattr(args, "clear_manual_stop", False))
-    if not (row.get("boat") or {}).get("startable") or not resume_one(row, pace, clear_manual_stop=clear_manual):
-        reasons = row["reasons"] + (row.get("boat") or {}).get("startBlockers", [])
-        sys.exit(f"t3-workers: {args.name} cannot start: " + "; ".join(reasons))
-    problem = pin_host_key(worker)
-    if problem:
-        sys.exit(f"t3-workers: {problem}")
-    print(json.dumps({"worker": args.name, "state": "started"}))
-    return 0
+    sys.exit(f"t3-workers: {args.name} cannot start: " + "; ".join(row["reasons"]))
 
 
 def boat_line(b):
@@ -2055,6 +2463,9 @@ def parser():
     fe.add_argument("name")
     fe.add_argument("remote_dir")
     fe.add_argument("--into", default=".")
+    af = sub.add_parser("allowed-files", help="list safe syncable files for a Git checkout or trusted queued snapshot")
+    af.add_argument("dir")
+    af.add_argument("--null", "-0", action="store_true", help="NUL-delimit paths")
     return p
 
 
@@ -2072,6 +2483,7 @@ def main(argv=None):
         "results": results_command,
         "guard": guard,
         "fetch": fetch,
+        "allowed-files": allowed_files_command,
     }
     return commands[args.command](args)
 
