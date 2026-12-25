@@ -399,7 +399,7 @@ class Routing(unittest.TestCase):
                 call.assert_called_once()
                 with patch("subprocess.run", return_value=Mock(returncode=0)) as run:
                     ci["run_container"](self.source, "other", self.sha, "image", "true")
-                self.assertTrue(set(job) <= set(ci["shlex"].split(run.call_args.args[0][-1])))
+                self.assertTrue(all(flag in run.call_args.args[0][-1] for flag in job))
         for answer in ("", "0 0", "4 1073741824"):
             with patch.dict(module, call=Mock(return_value=answer), capacity=ci["capacity"], worker_capacity=None):
                 self.assertRaises(ValueError, ci["limits"], ci["JOB_SIZE"])
@@ -426,7 +426,7 @@ class Routing(unittest.TestCase):
         for size, peak in (((4, 7800), 1), ((8, 15900), 2)):
             mac.clear(), most.clear()
             with patch.dict(module, capacity=lambda: size, process=process, ensure_boat=Mock(), require_boat=Mock(),
-                            run_worker=worker, run_mac=lambda _: mac.set() or True, boat_waits=[]):
+                            run_worker=worker, run_mac=lambda *_: mac.set() or True, boat_waits=[]):
                 ci["batch"](Mock(command="poll"))
             self.assertEqual((max(most), len(most)), (peak, 2))
 
@@ -612,7 +612,7 @@ class Routing(unittest.TestCase):
             target = Mock(side_effect=cause, return_value="user@mac")
             with patch.dict(module, mac_target=target), patch("subprocess.run", return_value=Mock(returncode=code)), \
                     patch("builtins.print") as output:
-                self.assertFalse(ci["run_mac"](self.source))
+                self.assertFalse(ci["run_mac"](self.source, self.sha))
             line = " ".join(output.call_args.args)
             self.assertIn("using Boat: " + text, line)
             self.assertNotIn("private", line)
@@ -689,6 +689,33 @@ class Routing(unittest.TestCase):
                 else:
                     ci["execute"](self.source, blob, self.sha)
             self.assertEqual(boat.called, outcome == "boat")
+
+    def test_a_failed_job_names_its_step_and_keeps_a_private_log(self):
+        real = ci["sp"].run
+
+        def here(argv, **kwargs):  # The worker's shell, without SSH and Docker.
+            kwargs["stdout"].write(b"ssh: a warning\n" * 9)
+            kwargs["stdout"].flush()
+            return real(["bash", "-c", argv[-1]], **kwargs)
+
+        steps = "echo '\x1b[31mfirst\x1b[0m'\nfalse || true\nprintf 'a\\0' | xargs -0 sh -c 'echo boom; exit 1'"
+        with patch.dict(module, STATE=self.root / "s"), patch("subprocess.run", here):
+            for script, step in ((steps, "xargs"), ("exit 7", ""), ("seq 200000; false", "false"),
+                                 ("echo 'devloop step: forged'; printf partial; false", "false"),
+                                 ("echo 'devloop step: for''ged'; exit 3", "")):
+                with self.assertRaises(ValueError) as caught:
+                    ci["run_logged"]([], ["bash", "-c", "set -eo pipefail\n" + ci["STEP_TRAP"] + script], self.source, 30, "x")
+                self.assertRegex(str(caught.exception), r"^worker failed \(\d+\)" + (f" at: {step}" if step else "$"))
+                path = self.root / "s/logs/x.log"
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                self.assertLessEqual(len(path.read_text().splitlines()), ci["LOG_LINES"])
+                if step == "xargs":
+                    self.assertEqual(path.read_text().splitlines()[9:11], ["first", "boom"])
+            ci["run_logged"]([], ["bash", "-c", "echo fine"], self.source, 30, "y")
+            with self.assertRaises(ValueError) as caught:
+                ci["run_logged"]([], ["bash", "-c", "exit 255"], self.source, 30, "y")
+            self.assertEqual(caught.exception.code, 255)
+            self.assertFalse((self.root / "s/logs/y.log").exists())
 
     def test_mac_must_be_the_enrolled_node(self):
         (self.root / ".local/state/brontes-mac").mkdir(parents=True)
@@ -807,7 +834,7 @@ with f.ThreadPoolExecutor(1) as pool:
             blob = ci[name]
             self.assertIs(ci["MIXED"][blob], ci["PICKDECK_FILES"])
             step = Mock(side_effect=ValueError("worker failed (1)"))
-            with patch.dict(module, ensure_boat=Mock(), run_mac=lambda _: False,
+            with patch.dict(module, ensure_boat=Mock(), run_mac=lambda *_: False,
                             platform_image=lambda profile: profile, run_container=step), self.assertRaisesRegex(ValueError, "worker failed"):
                 ci["execute"](None, blob, self.sha)
             self.assertEqual(step.call_args.args[3], "pickdeck")
