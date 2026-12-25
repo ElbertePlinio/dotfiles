@@ -59,7 +59,7 @@ devloop-ci test OWNER/REPO ci.yml --pr 12
 ```
 
 It prints the head, base and merge tree. It exits with an error unless that exact
-combination passed, and also when the head or base moved during the test. An
+combination passed, and also when the head, base or workflow moved during the test. An
 existing pass for the same head, base and recipe is not repeated. A tracked
 workflow keeps the result. The command stops at once while a poll holds the lock.
 
@@ -96,7 +96,7 @@ The archive must be smaller than 32 MiB. A failed coverage check still fails CI.
 Run `devloop-ci retry OWNER/REPO` for a failed check after fixing a worker.
 Failures stay recorded until you retry or change the revision. A PR check that
 waits for Boat stays `pending` on GitHub and a later poll finishes it. If Boat
-stops during a job, the job waits and runs once more. A second stop is a failure. Pending
+stops during a job or an image build, the job waits and runs once more. A second stop is a failure. Pending
 never passes the nightly gate. Restore Actions for contributions from other authors and
 rerun their checks there. CI refuses those PRs. For owner PRs it tests the
 merge tree and records both revisions locally. The coverage workflow also tests
@@ -137,7 +137,9 @@ managed checks together.
 `devloop-alert` runs every three minutes and starts a T3 thread when a default
 branch breaks. It reads the verdicts above and the latest GitHub push run of each
 workflow. A check that waits for Boat, or for this PC to prepare its source, shows
-`waiting` in `devloop-ci status` and sends nothing. GitHub jobs that never started, for example over billing, send
+`waiting` in `devloop-ci status` and sends nothing. The wait for Boat has no limit. If this PC cannot prepare the
+source in three polls in a row, for example with a full disk, the check fails and is sent. Fix the cause, then run
+`devloop-ci retry`. GitHub jobs that never started, for example over billing, send
 nothing either. Each failure is sent once, and again when a rerun fails.
 
 The message carries only the repository, workflow, revision and run number. The

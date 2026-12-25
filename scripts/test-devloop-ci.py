@@ -4,7 +4,7 @@ import runpy
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 
 ci = runpy.run_path(str(Path(__file__).parents[1] / "dot_local/bin/executable_devloop-ci"))
 module = ci["change"].__globals__
@@ -15,6 +15,8 @@ class Routing(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
+        self.source = tempfile.TemporaryFile()
+        self.addCleanup(self.source.close)
         self.path = self.root / "job.json"
         self.sha = "a" * 40
         audit = next(key for key, job in ci["JOBS"].items() if job[1] == ci["AUDIT"])
@@ -339,9 +341,20 @@ class Routing(unittest.TestCase):
                 pr["head"] = dict(pr["head"], sha="d"*40)
                 return "e"*40
 
-            verify.side_effect = push_during_the_test
-            with self.assertRaisesRegex(ValueError, "moved during"):
-                ci["test_pull"]("pickforge/test", "ci.yml", 17)
+            def retarget_during_the_test(info, pull, receipt):
+                pr["base"] = {"ref": "release"}
+                return "e"*40
+
+            def review_during_the_test(info, pull, receipt):
+                self.job["blob"] = "1"*40
+                return "e"*40
+
+            for change in (retarget_during_the_test, push_during_the_test, review_during_the_test):
+                pr.update(self.pull())
+                self.job["sha"] = {"f": "9", "9": "8", "8": "7"}[self.job["sha"][0]]*40
+                verify.side_effect = change
+                with self.subTest(change.__name__), self.assertRaisesRegex(ValueError, "moved during"):
+                    ci["test_pull"]("pickforge/test", "ci.yml", 17)
 
     def test_a_pr_outside_the_workflow_paths_is_not_applicable_and_never_a_success(self):
         job = dict(self.job, blob=ci["PICKDECK_APP"], mode="local", results={})
@@ -385,7 +398,7 @@ class Routing(unittest.TestCase):
                 self.assertIs(ci["boat_slot"](), ci["single_slot" if single else "double_slot"])
                 call.assert_called_once()
                 with patch("subprocess.run", return_value=Mock(returncode=0)) as run:
-                    ci["run_container"](tempfile.TemporaryFile(), "other", self.sha, "image", "true")
+                    ci["run_container"](self.source, "other", self.sha, "image", "true")
                 self.assertTrue(set(job) <= set(ci["shlex"].split(run.call_args.args[0][-1])))
         for answer in ("", "0 0", "4 1073741824"):
             with patch.dict(module, call=Mock(return_value=answer), capacity=ci["capacity"], worker_capacity=None):
@@ -429,7 +442,7 @@ class Routing(unittest.TestCase):
                 return record["results"]["main"]["state"], module["boat_ready"]
 
         def verify(info, *_):
-            ci["execute"](tempfile.TemporaryFile(), info["blob"], self.sha)
+            ci["execute"](self.source, info["blob"], self.sha)
             return self.sha
 
         for state, code, outcome in (("idle", 255, "failure"), (None, 255, "failure"), ("stopped", 1, "failure"),
@@ -453,6 +466,108 @@ class Routing(unittest.TestCase):
             with patch.dict(module, checkout=Mock(side_effect=error), require_boat=Mock(), boat_waits=[]):
                 self.assertEqual(ci["attempt"](record, None, False)["state"], state)
 
+    def test_a_source_fault_that_stays_becomes_a_failure(self):
+        full, off = OSError(28, "No space left on device"), ci["Unavailable"]("Boat is off")
+        tools = ci["tempfile"]
+        for name in ("TemporaryDirectory", "TemporaryFile"):
+            record = dict(self.job, mode="shadow", results={})
+
+            def poll(boat=None):
+                with patch.object(tools, name, side_effect=full), \
+                        patch.dict(module, require_boat=Mock(side_effect=boat), boat_waits=[]):
+                    result = record["results"]["main"] = ci["attempt"](record, None, False)
+                return result["state"], result["reported"]
+
+            # Boat off never counts and never clears the count.
+            self.assertEqual([poll(boat) for boat in (None, off, off, off, None)], [("waiting", False)]*5)
+            self.assertEqual(poll(), ("failure", True))
+            self.assertIn("could not prepare the source", record["results"]["main"]["reason"])
+
+    def test_a_ready_source_clears_the_faults(self):
+        record = dict(self.job, mode="shadow", results={})
+        steps = iter(["fault", "fault", "ready", "fault", "fault", "fault"])
+
+        def verify(info, pull, receipt):
+            if next(steps) == "fault":
+                raise ci["Unprepared"]("disk")
+            receipt["tree"] = self.sha
+            raise ci["Unavailable"]("Boat is off")
+
+        states = []
+        with patch.dict(module, verify=verify, boat_waits=[]):
+            for _ in range(6):
+                record["results"]["main"] = ci["attempt"](record, None, False)
+                states.append(record["results"]["main"]["state"])
+        self.assertEqual(states, ["waiting"]*5 + ["failure"])
+
+    def test_a_tree_without_the_workflow_fails_at_once(self):
+        repo = self.root / "Projects/Pickforge/test"
+        (repo / ".github/workflows").mkdir(parents=True)
+
+        def git(*args):
+            return ci["call"]("git", "-c", "user.name=t", "-c", "user.email=t@example.com",
+                              "-c", "commit.gpgsign=false", *args, cwd=repo)
+
+        def commit():
+            git("add", "-A")
+            git("commit", "-q", "--no-verify", "--allow-empty", "-m", "x")
+            return git("rev-parse", "HEAD")
+
+        git("init", "-q")
+        (repo / ".github/workflows/ci.yml").write_text("on: push\n")
+        reviewed = commit()
+        blob = git("rev-parse", "HEAD:.github/workflows/ci.yml")
+        (repo / ".github/workflows/ci.yml").rename(repo / "ci.yml")
+        self.job["sha"] = commit()
+        with patch.dict(module, call=ci["call"], require_boat=Mock(), boat_waits=[]):
+            with tempfile.TemporaryDirectory() as work:
+                self.assertEqual(ci["checkout"](work, dict(self.job, sha=reviewed, blob=blob), None), reviewed)
+            result = ci["attempt"](dict(self.job, mode="shadow", results={}), None, False)
+        self.assertEqual((result["state"], result["reason"]), ("failure", "workflow changed in tested tree"))
+
+    def test_a_stopped_boat_is_marked_before_the_next_job_gets_the_slot(self):
+        seen = []
+
+        class Slot:
+            def __enter__(self): pass
+            def __exit__(self, *_): seen.append(module["boat_ready"])
+
+        lost = ValueError("worker failed (255)")
+        lost.code = 255
+        with patch.dict(module, boat_ready=True, ensure_boat=Mock(), boat_slot=Slot, boat_stopped=lambda: True,
+                        remote=lambda: ["ssh", "t3-boat-vm"], run_worker=Mock(side_effect=lost)):
+            self.assertRaises(ci["Lost"], ci["execute"], None, self.job["blob"], self.sha)
+        self.assertEqual(seen, [False])
+
+    def test_a_boat_that_stops_during_an_image_build_is_a_lost_worker(self):
+        def run(argv, **_):
+            return Mock(returncode=255 if argv[0] == "ssh" else 0, stdout=b"")
+
+        def call(*argv, **_):
+            if argv[0] == "curl":
+                Path(argv[argv.index("--output") + 1]).touch()
+            return ""
+
+        def lost(blob):
+            with self.assertRaisesRegex(ValueError, "Boat stopped" if stopped else "failed") as raised:
+                ci["execute"](self.source, blob, self.sha)
+            self.assertEqual(type(raised.exception) is ci["Lost"], stopped)
+
+        digest = Mock(file_digest=lambda *_: Mock(hexdigest=lambda: ANY), sha256=ci["hashlib"].sha256)
+        for stopped in (True, False):
+            with patch("subprocess.run", side_effect=run), \
+                    patch("subprocess.check_output", side_effect=ci["sp"].CalledProcessError(255, "ssh")), \
+                    patch.dict(module, remote=lambda: ["ssh", "t3-boat-vm"], boat_stopped=lambda: stopped, call=call,
+                               hashlib=digest, failed_profiles=type(ci["failed_profiles"])()):
+                # The tool image of a job, then its sibling that waited for the same image.
+                with patch.dict(module, boat_ready=True, ensure_boat=Mock(), require_boat=Mock()):
+                    lost(ci["GALLERY"])
+                    lost(ci["GALLERY"])
+                # The shared images of a cold start.
+                for step in ("prepare", "coverage_image"):
+                    with patch.dict(module, boat_ready=None, prepared_images=lambda: None, prepare=ci[step]):
+                        lost(self.job["blob"])
+
     def test_only_display_code_and_comments_keep_the_results(self):
         source = Path(ci["__file__"]).read_text()
         same = ci["tool_hash"](source)
@@ -474,7 +589,7 @@ class Routing(unittest.TestCase):
             target = Mock(side_effect=cause, return_value="user@mac")
             with patch.dict(module, mac_target=target), patch("subprocess.run", return_value=Mock(returncode=code)), \
                     patch("builtins.print") as output:
-                self.assertFalse(ci["run_mac"](tempfile.TemporaryFile()))
+                self.assertFalse(ci["run_mac"](self.source))
             line = " ".join(output.call_args.args)
             self.assertIn("using Boat: " + text, line)
             self.assertNotIn("private", line)
@@ -547,9 +662,9 @@ class Routing(unittest.TestCase):
                     patch("subprocess.run", return_value=Mock(returncode=code)):
                 if outcome == "failed":
                     with self.assertRaisesRegex(ValueError, "Mac failed"):
-                        ci["execute"](tempfile.TemporaryFile(), blob, self.sha)
+                        ci["execute"](self.source, blob, self.sha)
                 else:
-                    ci["execute"](tempfile.TemporaryFile(), blob, self.sha)
+                    ci["execute"](self.source, blob, self.sha)
             self.assertEqual(boat.called, outcome == "boat")
 
     def test_mac_must_be_the_enrolled_node(self):
@@ -569,7 +684,7 @@ class Routing(unittest.TestCase):
         with patch.dict(module, mac_target=lambda: "user@mac", ensure_boat=boat), \
                 patch("subprocess.run", side_effect=ci["sp"].TimeoutExpired("ssh", 1)):
             with self.assertRaises(ci["sp"].TimeoutExpired):
-                ci["execute"](tempfile.TemporaryFile(), ci["PICKDECK_APP"], self.sha)
+                ci["execute"](self.source, ci["PICKDECK_APP"], self.sha)
         boat.assert_not_called()
 
     def test_a_stopped_poll_releases_the_lease_once(self):

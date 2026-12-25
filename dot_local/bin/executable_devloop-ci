@@ -432,16 +432,19 @@ def platform_id(profile):
 
 # Keep unrelated work moving. Siblings share one provisioning attempt per poll.
 profile_locks = {key: threading.Lock() for key in ("gtk", "flutter", "pickdeck")}
-failed_profiles = set()
+failed_profiles = {}
 
 
 def platform_image(profile):
     with profile_locks[profile]:
-        require(profile not in failed_profiles, f"{profile} preparation failed earlier in this run")
+        if profile in failed_profiles:
+            error = ValueError(f"{profile} preparation failed earlier in this run")
+            error.code = failed_profiles[profile]
+            raise error
         try:
             return prepare_profile(profile)
-        except (OSError, ValueError, sp.SubprocessError):
-            failed_profiles.add(profile)
+        except (OSError, ValueError, sp.SubprocessError) as error:
+            failed_profiles[profile] = getattr(error, "code", None)
             raise
 
 
@@ -488,8 +491,9 @@ def prepare_profile(profile):
     recipe, install = platform_recipe(profile)
     build = sp.run([*remote(), "docker build --quiet --network=none -"], input=recipe.encode(),
                    capture_output=True, timeout=480)
+    worker_passed(build.returncode, "tool base build")
     base = build.stdout.decode().strip()
-    require(build.returncode == 0 and re.fullmatch("sha256:[0-9a-f]{64}", base), "tool base build failed")
+    require(re.fullmatch("sha256:[0-9a-f]{64}", base), "invalid tool base image")
     image = call(*remote(), f"""set -e
 label=devloop-ci.provision={platform_file(profile).name}
 for old in $(docker ps -aq --no-trunc --filter "label=$label" --filter status=exited); do
@@ -532,6 +536,11 @@ class Lost(Unavailable):
     """The worker stopped during the job. One later poll may try again."""
 
 
+class Unprepared(Unavailable):
+    """This PC could not prepare the source. Only a fault that stays is a failure."""
+
+
+SOURCE_FAULTS = 3  # Consecutive polls that may fail here before the check fails.
 boat_lease = None
 
 
@@ -658,15 +667,15 @@ RUN node --version && bun --version
 """
     build = sp.run([*remote(), "docker build --quiet --network=none -"], input=recipe.encode(),
                    capture_output=True, timeout=240)
-    require(build.returncode == 0, f"coverage image build failed ({build.returncode})")
+    worker_passed(build.returncode, "coverage image build")
     result = build.stdout.decode().strip()
     require(re.fullmatch("sha256:[0-9a-f]{64}", result), "invalid coverage image")
     return result
 
 
-def worker_passed(code):
+def worker_passed(code, what="worker"):
     if code:
-        error = ValueError(f"worker failed ({code})")
+        error = ValueError(f"{what} failed ({code})")
         error.code = code
         raise error
 
@@ -726,21 +735,32 @@ def run_mac(source):
     return True
 
 
-def execute(source, blob, revision):
+@contextlib.contextmanager
+def boat_step():
+    """Tell a stopped Boat from a failed step."""
     global boat_ready
-    if blob == PICKDECK_APP and run_mac(source):
-        return
-    ensure_boat()
     try:
-        with boat_slot():
-            require_boat()  # It can stop while this job waits for the slot.
-            run_worker(source, blob, revision)
+        yield
     except ValueError as error:
         # 255 is a lost SSH connection, or a test that chose that code. Ask Boat which one.
-        if getattr(error, "code", None) != 255 or not boat_stopped():
+        if getattr(error, "code", None) != 255:
             raise
-        boat_ready = False
+        with boat_lock:  # No other job may start until the answer is known.
+            if not boat_stopped():
+                raise
+            boat_ready = False
         raise Lost("Boat stopped during the job, will try once more") from None
+
+
+def execute(source, blob, revision):
+    if blob == PICKDECK_APP and run_mac(source):
+        return
+    with boat_step():
+        ensure_boat()
+        slot = boat_slot()
+    with slot, boat_step():  # Mark a stopped Boat before the slot is free.
+        require_boat()  # It can stop while this job waits for the slot.
+        run_worker(source, blob, revision)
 
 
 def run_worker(source, blob, revision):
@@ -802,7 +822,8 @@ def checkout(directory, info, pull):
             "https://github.com/" + info["repo"] + ".git", *refs)
     if pull:
         revision = git("merge-tree", "--write-tree", *refs)
-    require(git("rev-parse", revision + ":.github/workflows/" + info["workflow"]) == info["blob"],
+    # Unlike rev-parse, this prints nothing for a missing file. Exit 128 stays a fault of this PC.
+    require(git("ls-tree", "--object-only", revision, ".github/workflows/" + info["workflow"]) == info["blob"],
             "workflow changed in tested tree")
     return revision
 
@@ -813,10 +834,10 @@ def local_step():
     try:
         yield
     except (OSError, sp.SubprocessError) as error:
-        raise Unavailable(f"could not prepare the source here ({type(error).__name__})") from error
+        raise Unprepared(f"could not prepare the source here ({type(error).__name__})") from error
     except ValueError as error:
         if getattr(error, "code", None) == 128:
-            raise Unavailable("could not prepare the source here (git 128)") from error
+            raise Unprepared("could not prepare the source here (git 128)") from error
         raise
 
 
@@ -825,8 +846,10 @@ def verify(info, pull=None, receipt=None):
     if info["blob"] != PICKDECK_APP:  # The Mac can take this one.
         require_boat()
     # /tmp is memory on this PC, and other work can fill it. These files belong on the disk.
-    with tempfile.TemporaryDirectory(dir="/var/tmp") as directory, tempfile.TemporaryFile(dir="/var/tmp") as source:
+    with contextlib.ExitStack() as files:
         with local_step():
+            directory = files.enter_context(tempfile.TemporaryDirectory(dir="/var/tmp"))
+            source = files.enter_context(tempfile.TemporaryFile(dir="/var/tmp"))
             revision = checkout(directory, info, pull)
         if receipt is not None:
             receipt["tree"] = revision
@@ -867,8 +890,10 @@ def prepare():
         Path(work, "Dockerfile").write_text(f"FROM {NODE}\nCOPY osv policy.py /opt/\nRUN chmod 755 /opt/osv && chmod 644 /opt/policy.py\n")
         sp.run(["tar", "-czf", "-", "Dockerfile", *tools], cwd=work, stdout=archive, check=True)
         archive.seek(0)
-        image = sp.check_output([*remote(), "docker build --quiet --network=none -"],
-                                stdin=archive, timeout=360).decode().strip()
+        build = sp.run([*remote(), "docker build --quiet --network=none -"],
+                       stdin=archive, stdout=sp.PIPE, timeout=360)
+        worker_passed(build.returncode, "audit image build")
+        image = build.stdout.decode().strip()
         require(re.fullmatch("sha256:[0-9a-f]{64}", image), "unexpected Docker image")
     # The prepared image contains the toolchain only, no repository files.
     rust = call(*remote(), f"""set -e
@@ -1089,7 +1114,7 @@ def base_moved(record, pr):
 
 
 def reason_of(error):
-    return str(error) if type(error) in (ValueError, Unavailable, Lost) else type(error).__name__
+    return str(error) if type(error) is ValueError or isinstance(error, Unavailable) else type(error).__name__
 
 
 def attempt(record, pr, retry, explicit=False):
@@ -1117,14 +1142,20 @@ def attempt(record, pr, retry, explicit=False):
     if publish and allowed and not waiting:
         report(record, sha, "pending")
     lost = waiting and previous.get("lost", False)
+    faults = previous.get("faults", 0) if waiting else 0
     if allowed:
         try:
             result["tree"] = verify(record, pr, result)
             # Only this revision ran with the images from a possible cold start.
             result.update(state="success", runner=fingerprint(record))
         except (ValueError, sp.SubprocessError, OSError) as error:
+            if isinstance(error, Unprepared):
+                faults += 1
+            elif "tree" in result:  # The source was ready. Boat off before that says nothing about this PC.
+                faults = 0
             # A job that stops the worker twice must not start it on every poll.
-            again = isinstance(error, Unavailable) and not (lost and isinstance(error, Lost))
+            again = (isinstance(error, Unavailable) and not (lost and isinstance(error, Lost))
+                     and faults < SOURCE_FAULTS)
             result.update(state="failure", runner=fingerprint(record), unavailable=again, reason=reason_of(error))
             lost = lost or isinstance(error, Lost)
     else:
@@ -1133,7 +1164,7 @@ def attempt(record, pr, retry, explicit=False):
     absent = result.pop("unavailable", False)
     result["reported"] = not absent
     if absent:
-        result.update(state="waiting", lost=lost)
+        result.update(state="waiting", lost=lost, faults=faults)
         boat_waits.append(sha)
     elif publish:
         report(record, sha, result["state"])
@@ -1277,8 +1308,9 @@ def test_pull(repo, workflow, number):
     print("merge tree", result.get("tree", "none"))
     require(result["state"] == "success", "this PR has no pass on the current base")
     live, now = describe(repo, workflow), api(route)
-    require(now["state"] == "open" and now["head"]["sha"] == result["sha"]
-            and on_base(live, now)["sha"] == result["base"], "head or base moved during the test, run it again")
+    require(now["state"] == "open" and eligible(live, now) and live["blob"] == record["blob"]
+            and now["head"]["sha"] == result["sha"] and on_base(live, now)["sha"] == result["base"],
+            "head, base or workflow moved during the test, run it again")
 
 
 def rollback(path, record, apply):
