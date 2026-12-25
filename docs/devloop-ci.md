@@ -140,7 +140,8 @@ workflow. A check that waits for Boat, or for this PC to prepare its source, sho
 `waiting` in `devloop-ci status` and sends nothing. The wait for Boat has no limit. If this PC cannot prepare the
 source in three polls in a row, for example with a full disk, the check fails and is sent. Fix the cause, then run
 `devloop-ci retry`. GitHub jobs that never started, for example over billing, send
-nothing either. Each failure is sent once, and again when a rerun fails.
+nothing either. Runs older than two days are ignored. Each failure is sent once, and
+again when a rerun fails.
 
 The message carries only the repository, workflow, revision and run number. The
 thread reads the logs itself and only reports. It uses the local `t3` command, so
