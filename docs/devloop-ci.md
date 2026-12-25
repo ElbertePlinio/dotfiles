@@ -21,12 +21,16 @@ and builds the scanner, Rust and Node coverage images.
 
 Enable the timer with `systemctl --user enable --now devloop-ci.timer`.
 The controller checks the latest default branch and eligible open PRs every
-three minutes after the last run. It runs at most two jobs at a time. The PC
+three minutes after the last run. It reads the CPUs and memory of the worker once
+per run. A job gets up to 4 CPUs and 6 GB, an image build up to 3 CPUs and 5 GB,
+and 2 GB always stay free. Two jobs run together only with at least 8 CPUs and
+14 GB. A smaller worker takes one job at a time. The Mac job has its own slot. The PC
 must stay online. This does not backfill intermediate pushes while offline. For switched repositories it sends PR commit
 statuses under `devloop-ci`. Inspect `systemctl --user status devloop-ci.service` for failures.
 
 ```sh
 devloop-ci test OWNER/REPO ci.yml
+devloop-ci test OWNER/REPO ci.yml --pr 12
 devloop-ci track OWNER/REPO ci.yml
 devloop-ci status
 devloop-ci disable OWNER/REPO ci.yml
@@ -34,11 +38,42 @@ devloop-ci disable OWNER/REPO ci.yml --apply
 devloop-ci rollback --repo OWNER/REPO --apply
 ```
 
-Test runs the current default branch once. Track adds automatic runs and leaves
+Test runs the current default branch once. With `--pr` it tests one PR, see below. Track adds automatic runs and leaves
 GitHub active. Disable checks eligibility first. With `--apply` it tests the
 default branch and refuses to switch while a matching PR is open. Rollback without
 `--apply` previews changes. Use `rollback --all --apply` to restore recorded
 workflows before stopping the timer. It also reconciles interrupted switches.
+
+## When the base moves
+
+A poll always tests a new default branch commit and every PR with a new head. It
+does not test an unchanged PR again when only the base moved. That PR becomes
+`base moved`, its status goes back to `pending` and the old result is no longer
+evidence. A PR that never ran, for example while Boat was off, still gets its
+first run. `retry` leaves these PRs alone.
+
+Test the PR right before you merge it, once per workflow that shows `base moved`:
+
+```sh
+devloop-ci test OWNER/REPO ci.yml --pr 12
+```
+
+It prints the head, base and merge tree. It exits with an error unless that exact
+combination passed, and also when the head, base or workflow moved during the test. An
+existing pass for the same head, base and recipe is not repeated. A tracked
+workflow keeps the result. The command stops at once while a poll holds the lock.
+
+A PR also follows the `paths` filter of its reviewed workflow, stored in
+`PULL_PATHS`. It uses the diff from the merge base. A PR outside the filter shows
+`not applicable`, sends no status and is never a success. If GitHub does not give
+the full file list, the job runs. The default branch ignores the filter, and so
+does `test --pr`.
+
+A result counts only for the code of this tool, its recipes, images and host.
+Comments and the functions in `DISPLAY_ONLY` do not count. Add a function there
+only if it just prints.
+
+## Reviewed workflows
 
 Only reviewed workflow blobs have recipes. A change to the workflow needs a new
 review. Keep required checks, releases, signing, OIDC, Windows and ARM on GitHub.
@@ -60,7 +95,8 @@ The archive must be smaller than 32 MiB. A failed coverage check still fails CI.
 
 Run `devloop-ci retry OWNER/REPO` for a failed check after fixing a worker.
 Failures stay recorded until you retry or change the revision. A PR check that
-waits for Boat stays `pending` on GitHub and a later poll finishes it. Pending
+waits for Boat stays `pending` on GitHub and a later poll finishes it. If Boat
+stops during a job or an image build, the job waits and runs once more. A second stop is a failure. Pending
 never passes the nightly gate. Restore Actions for contributions from other authors and
 rerun their checks there. CI refuses those PRs. For owner PRs it tests the
 merge tree and records both revisions locally. The coverage workflow also tests
@@ -90,8 +126,8 @@ commit and the workflow before updating that version. The web starter uses
 the package registry when the pinned version exists. Otherwise it checks the
 version and packs the local package. The controller never publishes it.
 
-These jobs check every new default revision and eligible PR, including changes
-outside the original path filters. The first failure stops that workflow.
+These jobs check every new default revision, including changes outside the
+original path filters, and each eligible PR inside them. The first failure stops that workflow.
 A successful starter result requires all five checks. Keep the main CI and
 publish workflows active. Use the repository rollback to restore all its
 managed checks together.
@@ -100,8 +136,10 @@ managed checks together.
 
 `devloop-alert` runs every three minutes and starts a T3 thread when a default
 branch breaks. It reads the verdicts above and the latest GitHub push run of each
-workflow. A check that waits for Boat shows `waiting` in `devloop-ci status` and
-sends nothing. GitHub jobs that never started, for example over billing, send
+workflow. A check that waits for Boat, or for this PC to prepare its source, shows
+`waiting` in `devloop-ci status` and sends nothing. The wait for Boat has no limit. If this PC cannot prepare the
+source in three polls in a row, for example with a full disk, the check fails and is sent. Fix the cause, then run
+`devloop-ci retry`. GitHub jobs that never started, for example over billing, send
 nothing either. Each failure is sent once, and again when a rerun fails.
 
 The message carries only the repository, workflow, revision and run number. The
@@ -120,7 +158,7 @@ Preview with `devloop-alert --dry-run`. Turn it on with
 
 `app.yml` runs on the enrolled Brontes Mac, the macOS VM in Grok Bot. The
 controller wakes it, checks its Tailscale node ID and tag, and sends the archive
-over Tailscale SSH. If the Mac is unavailable the job runs on Boat. A failed
+over Tailscale SSH. If the Mac is unavailable the job runs on Boat and the log says why. A failed
 test never falls back. The Mac skips the tests that need Linux, so `check.yml`
 runs those files in its Boat container after `tools/check.sh --ci`. Both results
 are needed for full coverage.
@@ -128,11 +166,10 @@ are needed for full coverage.
 Each poll queues `check.yml` before every other workflow, so it usually gets Boat first.
 
 Track the two workflows in shadow mode. The result of each owner PR covers its
-merge with the current base, so it can stand in for a GitHub run that billing
-refused. The release process still reads GitHub Actions, so `disable` refuses
+merge with the base that `status` shows. It can stand in for a GitHub run that
+billing refused while that is still the current base. The release process still reads GitHub Actions, so `disable` refuses
 this repository. Review the recipe when a workflow or `app/.fvmrc` changes. If
-Boat is off and over its daily pace, the next poll tries again. A run cut off
-halfway needs `devloop-ci retry`.
+Boat is off and over its daily pace, the next poll tries again.
 
 ## Shared package updates
 
