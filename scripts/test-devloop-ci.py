@@ -500,6 +500,29 @@ class Routing(unittest.TestCase):
                 states.append(record["results"]["main"]["state"])
         self.assertEqual(states, ["waiting"]*5 + ["failure"])
 
+    def test_the_pickdeck_check_gets_the_design_files_of_its_base(self):
+        repo = self.root / "app"
+        (repo / "app/lib").mkdir(parents=True)
+
+        def git(*args):
+            return ci["call"]("git", "-c", "user.name=t", "-c", "user.email=t@example.com",
+                              "-c", "commit.gpgsign=false", *args, cwd=repo)
+
+        def commit(text):
+            (repo / "app/lib/a.dart").write_text(text)
+            (repo / "secret-notes.md").write_text(text)
+            git("add", "-A")
+            git("commit", "-q", "--no-verify", "-m", "x")
+            return git("rev-parse", "HEAD")
+
+        git("init", "-q")
+        base, head = commit("old"), commit("new")
+        tree = ci["with_base"](repo / ".git", head, head + "^")
+        self.assertEqual(git("show", tree + ":app/lib/a.dart"), "new")
+        self.assertEqual(git("show", tree + ":.ci-base/app/lib/a.dart"), "old")
+        self.assertEqual(git("ls-tree", "-r", "--name-only", tree, ".ci-base"), ".ci-base/app/lib/a.dart")
+        self.assertEqual(tree, ci["with_base"](repo / ".git", head, base))
+
     def test_a_tree_without_the_workflow_fails_at_once(self):
         repo = self.root / "Projects/Pickforge/test"
         (repo / ".github/workflows").mkdir(parents=True)
