@@ -150,6 +150,18 @@ class Rotation(unittest.TestCase):
             panel.send.assert_called_once()
             self.assertEqual(panel.send.call_args.args[0], full)
 
+    def test_wake_needs_the_whole_chat_in_one_snapshot_before_one_deadline(self):
+        shell = 'button "Automations"\ntextbox "Prompt"\n'
+        chat = shell + 'region "Chat transcript"\n'
+        full = chat + 'pickforge-mac\n'
+        panel, _ = self.wake_on(shell, shell, chat, shell + 'pickforge-mac\n', full)  # The transcript flickers.
+        panel.send.assert_called_once()
+        self.assertEqual(panel.send.call_args.args[0], full)
+        panel, message = self.wake_on(shell, shell, shell, shell, chat)  # The label never comes.
+        panel.send.assert_not_called()
+        self.assertEqual(message, 'O ambiente do chat mudou.')
+        self.assertEqual(panel.snapshot.call_count, 5)  # Two for the composer and one 12 s wait.
+
     def test_wake_never_prompts_a_different_environment(self):
         shell = 'button "Automations"\ntextbox "Prompt"\n'
         full = shell + 'region "Chat transcript"\npickforge-mac\n'

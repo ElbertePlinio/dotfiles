@@ -155,11 +155,11 @@ class Panel:
         self.guard()
         return self.tool("take_snapshot")["snapshot"]
 
-    def wait(self, label, seconds=12, message="Painel inesperado. Confira o login e a conversa no PiP."):
+    def wait(self, *labels, seconds=12, message="Painel inesperado. Confira o login e a conversa no PiP."):
         end = time.monotonic() + seconds
         while True:
             snapshot = self.snapshot()
-            if label in snapshot:
+            if all(label in snapshot for label in labels):
                 return snapshot
             require(time.monotonic() < end, message)
             time.sleep(1)
@@ -254,14 +254,11 @@ def check_ci(cfg):
 
 def chat_ready(panel, env):
     """Return a snapshot of the expected chat. The composer can render before the rest of the page."""
-    changed = "O ambiente do chat mudou."
     labels = ('region "Chat transcript"', "\n" + env + "\n")
     snap = panel.composer()
-    for label in labels:
-        if label not in snap:
-            snap = panel.wait(label, message=changed)
-    require(all(label in snap for label in labels), changed)
-    return snap
+    if all(label in snap for label in labels):
+        return snap
+    return panel.wait(*labels, message="O ambiente do chat mudou.")
 
 
 def wake(cfg, recheck=None, event=None):
