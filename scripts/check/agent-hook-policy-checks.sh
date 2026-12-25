@@ -66,6 +66,39 @@ check_memory_hook_template() {
   fi
 }
 
+check_foreground_wait_guard() {
+  local guard="$ROOT/dot_claude/hooks/executable_foreground-wait-guard.sh"
+  local out='/tmp/claude-1000/-home-dev-app/0f67464a/tasks/b1ct0smbn.output'
+  local want background command got failed=0
+  while IFS='|' read -r -d '' want background command; do
+    got=0
+    jq -n --arg command "$command" --argjson background "$background" \
+      '{tool_name: "Bash", tool_input: {command: $command, run_in_background: $background}}' \
+      | "$guard" 2>/dev/null || got=$?
+    [[ "$got" == "$want" ]] && continue
+    err "foreground wait guard returned $got, expected $want: $command"
+    failed=1
+  done < <(printf '%s\0' \
+    '2|false|sleep 30' \
+    '2|false|sleep 110; tail -4 /tmp/render.log' \
+    $'2|false|# wait for boot\nsleep 1m && adb devices' \
+    "2|false|for i in \$(seq 1 20); do grep -q '^exit' $out && break; sleep 5; done; cat $out" \
+    "2|false|O=$out; for i in \$(seq 11); do [ -s \"\$O\" ] && break; sleep 5; done; cat \$O" \
+    "2|false|P=${out%/*}; timeout 80 bash -c \"until grep -q real \$P/b1ct0smbn.output; do sleep 3; done\"" \
+    '0|true|sleep 300' \
+    "0|true|until grep -q done $out; do sleep 5; done" \
+    '0|false|sleep 29; ls' \
+    '0|false|sleep 30 && curl -s localhost:3000 &' \
+    "0|false|echo \"for the logs\"; sleep 2; cat $out; echo \"all done\"" \
+    $'0|false|cat > wait.sh <<\'END-FILE\'\nsleep 60\nwhile true; do cat /tmp/x/tasks/b1.output; sleep 5; done\nEND-FILE\nbash -n wait.sh' \
+    '0|false|bun run dev & sleep 45; curl -s localhost:3000' \
+    "0|false|for i in 1 2 3; do curl -sf localhost:3000 && break; sleep 2; done; cat $out" \
+    "0|false|cat $out; sleep 5; tail -1 $out" \
+    $'0|false|cat > wait.sh <<\'EOF\'\nsleep 60\nwhile ! grep -q ok /tmp/x/tasks/b1.output; do sleep 5; done\nEOF\nbash wait.sh' \
+    '0|false|git commit -m "docs: explain sleep 60"')
+  ((failed)) || pass 'foreground wait guard refuses long waits and allows normal commands'
+}
+
 check_agent_hook_policy() {
   local claude="$TMP/hook-policy-claude.json"
   local codex="$TMP/hook-policy-codex.json"
@@ -76,11 +109,12 @@ check_agent_hook_policy() {
 
   if chezmoi "${SRC[@]}" execute-template "${AGENT_TOOLS_ON[@]}" --file "$ROOT/dot_claude/settings.json.tmpl" >"$claude"; then
     check_hook_document_policy 'Claude settings' "$claude" \
-      'ai-attribution-gate.sh' 'codegraph prompt-hook' \
+      'ai-attribution-gate.sh' 'foreground-wait-guard.sh' 'codegraph prompt-hook' \
       '--event stop --agent claude-code' 'herdr-agent-state.sh'
   else
     err 'Claude settings render failed'
   fi
+  check_foreground_wait_guard
   if chezmoi "${SRC[@]}" execute-template "${AGENT_TOOLS_ON[@]}" --file "$ROOT/dot_codex/hooks.json.tmpl" >"$codex"; then
     check_hook_document_policy 'Codex hooks' "$codex" \
       '--event pre-tool-use --agent codex' '--event stop --agent codex' 'herdr-agent-state.sh'

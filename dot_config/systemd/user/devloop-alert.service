@@ -1,0 +1,10 @@
+[Unit]
+Description=Wake a T3 thread when a default branch breaks
+ConditionPathExists=%h/.config/devloop/alert.json
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin
+UMask=0077
+TimeoutStartSec=3min
+ExecStart=%h/.local/bin/devloop-alert
