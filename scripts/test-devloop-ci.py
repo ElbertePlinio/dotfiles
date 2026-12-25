@@ -367,7 +367,8 @@ with f.ThreadPoolExecutor(1) as pool:
                 with patch.dict(module, report=Mock()):
                     for _ in range(2):
                         record["results"][key] = ci["attempt"](record, target, False)
-                self.assertEqual((off.call_count, record["results"][key]["state"]), (runs, "failure"))
+                self.assertEqual((off.call_count, record["results"][key]["state"]),
+                                 (runs, "waiting" if runs == 2 else "failure"))
 
     def test_status_reads_while_a_poll_holds_the_lock(self):
         import fcntl
