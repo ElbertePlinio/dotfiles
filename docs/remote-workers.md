@@ -21,6 +21,11 @@ With no ready worker, keep light work local and queue the heavy step.
 The snapshot holds tracked files and untracked files that Git does not ignore.
 Credential names never enter it, in any letter case. Examples are `.env`, `.npmrc`, `.netrc`, `auth.json`,
 `*.key`, `*.pem`, `*.keystore`, `*secret*`, `*token*` and `*credential*`.
+Tracked source files and non-hidden source or route directories matched only by `*token*` (such as `board/token.py`,
+`tokens.css`, `auth/token.go`, or `[token]` route segments containing source code) stay included, while credential
+files, dotfiles, data/config files and untracked `*token*` files remain excluded.
+When tracked files are omitted by secret exclusions, `t3-workers` prints a stderr warning with only their relative paths
+(never file contents).
 Login directories such as `.docker`, `.kube`, `.aws` and `.ssh` stay out whole. The full list is `SECRET_NAMES` in the tool.
 The job always runs that snapshot, so later edits to the checkout never change a queued job.
 Adding the same command on the same content again returns the existing job.
@@ -78,19 +83,21 @@ The next run deletes recorded sandboxes that outlived their time. It never touch
 
 ## What agents do on their own
 
-An agent may run `t3-workers start NAME` when heavy work needs a stopped Boat worker. The same plan and pace checks apply.
-It may then send a delegate there, or propose a move of its own thread with `t3_thread_handoff`.
-T3 asks the owner to confirm every thread move on a card. No agent can accept that card, so moves stay owner-confirmed.
-A delegate needs no card. Its result comes back to the parent thread on this PC.
+An agent may acquire a coordinated lease with `t3-workers acquire NAME --purpose PURPOSE --work-id ID --json` (or `t3-workers start NAME`) when heavy work needs a stopped Boat worker. The same plan, pace and authorization checks apply.
+After a resume, the controller never treats Boat `running` alone as ready: it waits with bounded exponential backoff until T3 answers and confirms the configured `environmentId` and `expectedUrl` (failing closed even if `urls` is missing, and pinning the host key when `pinHostKey` is enabled).
+If readiness, identity, pace, or manual-stop rules refuse a wake, the command exits non-zero with `outcome: "blocked"` (never `success`) and stores a private (`0600`) local record readable while the VM is offline.
+Concurrent consumers share one start lock so only one resume runs, duplicate `workId` requests are blocked instead of duplicating work, leases without `--pid` rely on TTL/heartbeat instead of a transient shell parent, and dead or expired leases are reaped as `interrupted` without rerunning blind.
+Consumers extend long work with `t3-workers heartbeat NAME --lease ID` and finish with `t3-workers release NAME --lease ID --status success|blocked|failed|interrupted --evidence FILE --collected` (unknown, reaped or expired leases are reaped under the lifecycle lock before validation and rejected instead of resurrected; releasing without `--evidence` requires explicit `--collected` plus a non-empty `--summary`), persisting private (`0600`) minimal results and evidence under `~/.local/state/t3-workers/results/` (`t3-workers results` reads them offline).
+Uncollected failures stay recorded in `collection.failedRuns` (in `~/.local/state/t3-workers/lifecycle/<worker>.json`) and remain sticky through later jobs so `guard` keeps auto-pause blocked until you inspect `t3-workers results`, recover any needed artifacts from the VM, and pause the VM manually with `boat stop` if desired (there is no automatic or broad reset).
 
-`t3-workers guard` runs every two minutes from its own `t3-workers-guard.timer`, so a long queue run never delays it. It reads each running Boat worker's stop time and its T3 threads.
+`t3-workers guard` runs every two minutes from its own `t3-workers-guard.timer`, so a long queue run never delays it. It coordinates its initial VM state read, lifecycle updates and final pause under the worker start lock, reading each running Boat worker's stop time, local leases, fresh queue jobs and T3 threads (re-pinning a verified host key if needed).
 The `projects` list on the worker names the project folders whose threads it reads.
-Jobs that run there or wait on it after a lost link count as work. When active threads or jobs remain and the stop is less than `guard.extendBelowSeconds` away, it extends the lifetime.
-The extension follows the same pace, reservation and billing checks as a start.
-An idle worker stops on time and saves the plan.
-An extension also needs `minIncludedHours` left. A failed or timed-out extension keeps its reservation.
-When the pace, the plan or the switch cannot keep busy work on, or the worker's state cannot be read, `guard` warns by desktop notification and in
-`~/.local/state/t3-workers/guard.log`. Agents then bring the work back before the stop with `t3-workers fetch` or a pushed branch.
+Active leases, threads, or jobs keep the worker alive with finite TTL extensions (`boat extend --ttl`, never `--no-auto-stop`) when less than `guard.extendBelowSeconds` remains, inside both the plan pace and the configurable session ceiling (`guard.maxSessionSeconds`), skipping any extension that would shorten remaining time.
+Before reaching `maxSessionSeconds` (within `guard.warnBeforeCeilingSeconds`), `guard` warns in `~/.local/state/t3-workers/guard.log` and by desktop notification, and refuses further extensions once the ceiling is reached.
+When `guard.autoStop` is true, `guard` coordinates its final pause under the worker start lock with `start`, `acquire` and queue claims, re-reads jobs, leases, threads, VM state and hydration, persists stop intent before calling `boat stop` (never `--force` or `delete`), and pauses only a VM that the controller itself started after `guard.graceSeconds` of confirmed global idleness and verified local collection.
+Only a confirmed zero-exit `boat stop` authorizes later automatic resume; if `boat stop` fails while the VM is still running, pending stop intent is cleared so a subsequent manual stop is still respected, while any failed, uncertain, or interrupted stop blocks automatic wake across `status`, `start`, `acquire`, and `queue` (even with matching hydration or near expiry) until cleared explicitly with `--clear-manual-stop`.
+Manual sessions (already running or rehydrated outside the controller), manual stops (reported as a `status` `startBlocker` immediately even before `guard` runs — cleared only explicitly with `--clear-manual-stop`), unverified collection failures, and uncertain states (unreadable Boat info, hydration or threads) are respected and never auto-paused or fought.
+`boat-dev` validates sync directories before acquiring leases or touching the network (preserving `--dir none`), uses `t3-workers allowed-files` for both SSH and ephemeral runs (including validated queued non-Git snapshots and forwarding tracked-file omission warnings), keeps isolated per-run remote workspaces intact for output recovery (reporting `<host>:~/<path>` even on failed transfers, with no automatic `rm -rf` cleanup), avoids leaking raw command text in summaries, marks SSH 255, `rsync`, `tee` and signal interruptions as `interrupted` with failed collection, and preserves the private local temp evidence file (failing if the command otherwise succeeded, without printing raw `release` output or `outputTail` in warnings) whenever controller release fails, returns malformed JSON, or reports `collected: false`.
 A stopped sandbox keeps its disk for 14 days. `t3-workers start NAME` brings it back to recover work or data.
 
 ## Bringing work back
@@ -145,7 +152,9 @@ Retire Boat by removing its row and the `ephemeral` block, then stop the sandbox
 ## Rollback
 
 Set `"allowStarts": false` to stop every Boat resume and every fresh sandbox at once.
+Set `"guard": {"autoStop": false}` to disable automatic pausing of idle controller-started VMs.
+Set `BOAT_DEV_CONTROLLER=0` in the shell or `~/.config/boat-dev.env` to bypass controller lease management in `boat-dev`.
 Run `systemctl --user disable --now t3-workers-queue.timer t3-workers-guard.timer` to stop the automatic runs.
 Delete `~/.config/t3-workers.json` to route nothing. Running jobs finish.
-Queued jobs and snapshots stay in `~/.local/state/t3-workers` until `queue run` or `queue remove`.
+Queued jobs, local results and snapshots stay in `~/.local/state/t3-workers` until removed.
 Remove the tool with `chezmoi forget ~/.local/bin/t3-workers` and delete the file.
