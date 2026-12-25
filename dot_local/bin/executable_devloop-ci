@@ -833,7 +833,7 @@ def checkout(directory, info, pull):
     return revision
 
 
-# What the design check of PickDeck reads.
+# What the design check of PickDeck reads. Keep it in step with `paths` in its design-system.json.
 BASE_PATHS = ("app/lib", "app/pubspec.yaml", "plugin/desktop/src", "design-system.json")
 
 
