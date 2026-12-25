@@ -1,1 +1,7 @@
 {{ includeTemplate "agents-shared.md" . | trim }}
+
+## CI
+
+For authorized personal projects, prefer installed devloop-ci recipes for trusted code safe to send. Use Boat for compatible Linux jobs and the enrolled Grok Bot Mac for supported app, Flutter and macOS jobs. Never use my personal Mac. Before starting or retrying, check the devloop-ci timer and service, `devloop-ci status`, leases and quota in `t3-workers status --json`, and `t3-workers queue list`. Verify each result against the current head, base, merge tree and recipe. Reuse matching passes and let queued jobs and automatic retries finish. Never duplicate work or pay overages. If a worker is unavailable, follow the configured fallback or report the blocker. Run locally only when necessary and authorized. An Actions limit alone never authorizes a local run, even during PR monitoring. Never reroute a test failure or change workflows, disable Actions, waive required checks, publish or deploy to resolve CI.
+
+Only for Actions billing or usage blocks, verify all affected jobs on the exact PR head merged with its current base. Required checks must still pass.

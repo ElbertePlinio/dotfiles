@@ -8,4 +8,4 @@ Posts, likes, follows, DMs, replies to people and publishing stay drafts for me 
 
 Push only on request or for my projects (~/Projects/{Personal,Pickforge} or GitHub owners pickforge and ElbertePlinio). Those projects allow PRs. Model names, tool names and review records belong only in those PRs except the required note. Use English Conventional Commits without Co-authored-by or Signed-off-by. Keep worktrees outside repos in ~/Projects/.worktrees/<repo>/<branch>.
 
-Never edit or merge devloop-release PRs. Never merge failing checks, even flaky ones. Only for Actions billing or usage blocks, gate on local workflow jobs against the exact PR head merged with its base. Any failure blocks merge.
+Never edit or merge devloop-release PRs. Never merge failing checks, even flaky ones. Wait for pending checks.
