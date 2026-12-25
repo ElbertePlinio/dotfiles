@@ -3,6 +3,7 @@ import json
 import runpy
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -30,8 +31,9 @@ class Alert(unittest.TestCase):
             return {"jobs": [{"conclusion": "failure", "steps": self.steps}]}
         return {"workflow_runs": self.runs} if "/runs?" in route else {"default_branch": "main"}
 
-    def gh(self, conclusion, number=1, sha=A, attempt=1):
-        return dict(id=number, run_attempt=attempt, workflow_id=7, conclusion=conclusion, head_sha=sha,
+    def gh(self, conclusion, number=1, sha=A, attempt=1, days=0):
+        updated = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return dict(id=number, updated_at=updated, run_attempt=attempt, workflow_id=7, conclusion=conclusion, head_sha=sha,
                     path=".github/workflows/ci.yml")
 
     def record(self, **main):
@@ -62,6 +64,10 @@ class Alert(unittest.TestCase):
         self.runs = [self.gh("failure", 2, B), older]
         self.assertEqual(len(self.sent()), 1)
         self.runs = [older]
+        self.assertEqual(self.sent(), [])
+
+    def test_an_answer_without_the_newest_runs_does_not_alert(self):
+        self.runs = [self.gh("failure", days=3)]
         self.assertEqual(self.sent(), [])
 
     def test_a_cancelled_run_does_not_hide_a_failure(self):
