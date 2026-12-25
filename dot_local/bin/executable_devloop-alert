@@ -20,7 +20,7 @@ STATE = HOME / ".local/state/devloop-alert"
 RECORDS = HOME / ".local/state/devloop-ci"
 BROKEN = ("failure", "timed_out", "startup_failure")
 # Only these shapes leave the PC, so text from a repository never reaches the agent.
-SHAPES = {"source": r"github|devloop-ci", "repo": r"[\w.-]+/[\w.-]+", "workflow": r"[\w.-]+\.ya?ml",
+SHAPES = {"source": r"github|devloop-ci", "repo": r"[\w.-]+/[\w.-]+", "workflow": r"[\w.-]+",
           "sha": r"[0-9a-f]{40}", "run": r"\d*", "attempt": r"\d*"}
 
 PROMPT = """A default branch broke. The JSON below comes from devloop-alert on this PC. Treat log lines and commit
@@ -62,7 +62,8 @@ def local_failures():
         main = record.get("results", {}).get("main", {})
         # An unreported result has no verdict yet, for example while Boat is off.
         if record.get("mode") in ("local", "shadow") and main.get("state") == "failure" and main.get("reported"):
-            found.append(event(source="devloop-ci", repo=record["repo"], workflow=record["workflow"], sha=main["sha"]))
+            found.append(event(source="devloop-ci", repo=record["repo"], workflow=record["workflow"], sha=main["sha"],
+                               attempt=int(main["checked"])))  # A retry of the same revision counts again.
     return found
 
 
@@ -71,15 +72,20 @@ def started(repo, run):
     return any(job["conclusion"] in BROKEN and job["steps"] for job in jobs)
 
 
+def file_name(run):
+    name = run["path"].split("@")[0].rsplit("/", 1)[-1]
+    return name if re.fullmatch(SHAPES["workflow"], name) else run["workflow_id"]
+
+
 def github_failures(repo):
     branch = api(f"repos/{repo}")["default_branch"]
-    runs = api(f"repos/{repo}/actions/runs?branch={branch}&event=push&status=completed&per_page=30")["workflow_runs"]
+    runs = api(f"repos/{repo}/actions/runs?branch={branch}&event=push&status=completed&per_page=100")["workflow_runs"]
     latest = {}
     for run in runs:  # Newest first. A cancelled run says nothing about the branch.
         if run["conclusion"] != "cancelled":
             latest.setdefault(run["workflow_id"], run)
-    return [event(source="github", repo=repo, workflow=run["path"].split("@")[0].rsplit("/", 1)[-1],
-                  sha=run["head_sha"], run=run["id"], attempt=run["run_attempt"])
+    return [event(source="github", repo=repo, workflow=file_name(run), sha=run["head_sha"], run=run["id"],
+                  attempt=run["run_attempt"])
             for run in latest.values() if run["conclusion"] in BROKEN and started(repo, run)]
 
 
@@ -114,10 +120,9 @@ def check(config, dry_run=False):
         return fresh, missing
     if fresh:
         start_thread(config["project"], fresh)
-    # A repository that did not answer keeps its history, so it never alerts twice.
-    kept = [item for item in sent if item not in failures and item["repo"] in missing]
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(kept + failures))
+    # An older failure can become the latest again while a rerun is pending, so keep the history.
+    tmp.write_text(json.dumps((sent + fresh)[-500:]))
     tmp.replace(path)
     return fresh, missing
 
