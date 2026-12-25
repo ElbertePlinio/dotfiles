@@ -1291,6 +1291,9 @@ class Workers(unittest.TestCase):
         self.assertFalse(st_delayed["boat"]["startable"])
         self.assertNotEqual(self.cli("start", "boat", config=cfg, now_ts=NOW + 540).returncode, 0)
 
+        self._assert_uncertain_stop_blocks_wake(cfg, ev)
+
+    def _assert_uncertain_stop_blocks_wake(self, cfg, ev):
         # 4. Ambiguous post-stop state (non-zero stop + unreadable post-check): blocks status/start/acquire/queue even for same hydration & near expiry!
         acq_u = self.cli("acquire", "boat", "--purpose", "uncertain-stop", "--work-id", "w-unc-stop",
                          "--clear-manual-stop", "--pid", str(os.getpid()), "--json", config=cfg, now_ts=NOW + 600)
@@ -1334,6 +1337,9 @@ class Workers(unittest.TestCase):
             self.assertEqual(q_blk.returncode, 75, (hyd, ts_check))
             self.assertFalse((self.stub / "resumed").exists(), (hyd, ts_check))
 
+        self._assert_interrupted_stop_requires_clear(cfg, ev)
+
+    def _assert_interrupted_stop_requires_clear(self, cfg, ev):
         # 5. Interrupted / legacy pendingStopAt state on disk blocks auto-wake even for same hydration and near expiry until explicit clear!
         lc_path = self.tmp / "state/lifecycle/boat.json"
         lc_path.write_text(json.dumps({
@@ -1790,6 +1796,9 @@ class Workers(unittest.TestCase):
         for wid in ("w-ssh255", "w-rsync", "w-tee", "w-sigterm"):
             self.assertEqual(by_wid[wid]["outcome"], "interrupted", wid)
             self.assertFalse(by_wid[wid]["collected"], wid)
+        self._assert_release_failures_preserve_evidence(env)
+
+    def _assert_release_failures_preserve_evidence(self, env):
         # 6. Release failure preserves local evidence file instead of deleting it and never prints raw output!
         fail_rel = self.tmp / "fail-release-t3w"
         fail_rel.write_text(
