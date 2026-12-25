@@ -67,6 +67,15 @@ It reads the key through the Boat API and through the tailnet. Only a match upda
 Pinned keys live in `~/.local/state/t3-workers/known_hosts`. The tool never edits `~/.ssh/known_hosts`.
 A mismatch keeps SSH blocked. `t3-workers pin-host-key NAME` runs the same check by hand.
 
+## Video renders on Boat
+
+`boat-render` starts a sandbox only when the pace holds its whole lifetime plus one CI start.
+It fails closed when `t3-workers status --json` cannot say so. Then `auto` mode renders locally, except during a game,
+and `--mode boat` exits 75. During a game, `auto` also exits 75 when Boat is signed out.
+The default is one `default` machine for one hour. `--type large` costs twice as much. `--ttl SECS` allows a longer render.
+Each sandbox has a row in `~/.local/state/boat-render/sandboxes.json` until its delete is confirmed.
+The next run deletes recorded sandboxes that outlived their time. It never touches one that is not in that file.
+
 ## What agents do on their own
 
 An agent may run `t3-workers start NAME` when heavy work needs a stopped Boat worker. The same plan and pace checks apply.

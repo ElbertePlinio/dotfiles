@@ -205,6 +205,13 @@ else
   cat "$TMP/t3-workers.log" >&2
 fi
 
+if python3 -IB "$ROOT/scripts/test-boat-render.py" >"$TMP/boat-render.log" 2>&1; then
+  pass 'Remote renders stay within the plan pace and delete their sandboxes'
+else
+  err 'Remote render tests failed'
+  cat "$TMP/boat-render.log" >&2
+fi
+
 if python3 -IB "$ROOT/scripts/test-agent-metrics.py" >"$TMP/agent-metrics.log" 2>&1; then
   pass 'Delivery metrics count merged work and answered decisions once'
 else
