@@ -467,6 +467,7 @@ def job_image(blob):
 # The command runs once per timer tick. Parallel jobs share one cold start.
 boat_lock = threading.Lock()
 boat_ready = None
+boat_waits = []
 
 
 class Unavailable(ValueError):
@@ -522,6 +523,18 @@ def lease_boat():
         return
     boat_lease = lease
     atexit.register(release_boat)
+
+
+def require_boat():
+    """Refuse early when Boat cannot run. This never starts it."""
+    global boat_ready
+    if remote()[-1] != "t3-boat-vm":
+        return
+    with boat_lock:
+        if boat_ready is None and not boat_can_run():
+            boat_ready = False
+        if boat_ready is False:
+            raise Unavailable("Boat is off and cannot start now, will try again")
 
 
 def ensure_boat():
@@ -689,6 +702,8 @@ def checkout(directory, info, pull):
 
 def verify(info, pull=None, receipt=None):
     start = time.monotonic()
+    if info["blob"] != PICKDECK_APP:  # The Mac can take this one.
+        require_boat()
     with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryFile() as source:
         revision = checkout(directory, info, pull)
         if receipt is not None:
@@ -915,6 +930,7 @@ def attempt(record, pr, retry):
     result["reported"] = not absent
     if absent:
         result["state"] = "waiting"
+        boat_waits.append(sha)
     elif publish:
         report(record, sha, result["state"])
     return result
@@ -1058,6 +1074,8 @@ def process(path, args):
 def batch(args):
     with concurrent.futures.ThreadPoolExecutor(max_workers=2 if args.command == "poll" else 1) as pool:
         failed = sum(pool.map(lambda path: process(path, args), sorted(STATE.glob("*.json"))))
+    if boat_waits:
+        print(f"Boat is unavailable, {len(boat_waits)} check(s) wait for a later poll")
     require(not failed, f"{failed} workflow(s) need attention")
 
 

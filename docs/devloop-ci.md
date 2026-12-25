@@ -9,7 +9,8 @@ The default worker is the managed Boat SSH host. A new job checks Docker before
 uploading the archive. If the host is offline, the controller asks
 `t3-workers start boat` to resume it within the included plan and verify its SSH key.
 It rebuilds missing tool images and the network after a cold start. Cached
-results never wake Boat. New image IDs invalidate old results on the next poll.
+results never wake Boat. While it cannot start, a poll prints one line for all the
+waiting checks and does not fetch their code. New image IDs invalidate old results on the next poll.
 If the plan refuses the start, check the budget before you retry.
 
 For another Linux worker,

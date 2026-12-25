@@ -377,6 +377,25 @@ with f.ThreadPoolExecutor(1) as pool:
                         record["results"][key] = ci["attempt"](record, target, False)
                     self.assertEqual([c.args[-1] for c in status.call_args_list], posted and ["pending", "success"])
 
+    def test_a_stopped_boat_is_asked_once_before_any_checkout(self):
+        ask, checkout = Mock(return_value=False), Mock(side_effect=ValueError("conflict"))
+        lease, output = Mock(), Mock()
+        with patch.dict(module, boat_ready=None, boat_waits=[], boat_can_run=ask, checkout=checkout, lease_boat=lease,
+                        remote=lambda: ["ssh", "t3-boat-vm"]), patch("builtins.print", output):
+            for name in "ab":
+                ci["save"](self.root / f"{name}.json", dict(self.job, mode="shadow", results={}))
+            args = Mock(command="poll", repo=None)
+            ci["batch"](args)
+            ask.assert_called_once_with()
+            checkout.assert_not_called()
+            output.assert_called_once_with("Boat is unavailable, 2 check(s) wait for a later poll")
+            # The Mac can take the app, and a conflict must not start an available Boat.
+            self.assertRaisesRegex(ValueError, "conflict", ci["verify"], dict(self.job, blob=ci["PICKDECK_APP"]))
+            module["boat_ready"] = None
+            ask.return_value = True
+            self.assertRaisesRegex(ValueError, "conflict", ci["verify"], self.job)
+            lease.assert_not_called()
+
     def test_status_reads_while_a_poll_holds_the_lock(self):
         import fcntl
         self.root.chmod(0o700)
