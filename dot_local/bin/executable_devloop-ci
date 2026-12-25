@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Test reviewed workflow revisions on a pinned SSH worker. Keep credentials local."""
 import argparse
+import ast
 import atexit
 import concurrent.futures
 import fcntl
@@ -239,6 +240,22 @@ bun mcp/server.ts </dev/null""", "main", True),
     "496ac814ebdd19e8c66f93b943036c9448458e96": (WEB, WEB_STEPS, "main", False),
 }
 
+# The reviewed pull_request paths filter of each workflow above that has one. Only * and ** have a meaning.
+PULL_PATHS = {
+    CLI_UI: ("packages/cli_ui/**", ".github/workflows/cli-ui.yml"),
+    UI_TOKENS: ("packages/ui_tokens/**", ".github/workflows/ui-tokens.yml"),
+    FLUTTER: ("packages/flutter_brand/**", ".github/workflows/flutter-brand.yml"),
+    GALLERY: ("examples/web-brand/**", "examples/rust-brand/**", "packages/brand/**", "packages/ui_tokens/**",
+              "packages/flutter_brand/example/assets/**", "packages/flutter_brand/assets/fonts/**",
+              ".github/workflows/brand-examples.yml"),
+    STARTERS: ("starters/**", "scripts/scaffold-starter.mjs", "scripts/check-starters.mjs", "packages/*/tokens/**",
+               "packages/brand/**", ".github/workflows/starters.yml"),
+    PICKDECK_APP: ("app/**", "plugin/pickdeck/contracts/**", ".github/workflows/app.yml"),
+    PICKDECK_FILES["dependency-audit.yml"]: (
+        "**/bun.lock", "**/uv.lock", "**/pubspec.lock", "**/package.json", "**/pyproject.toml", "**/pubspec.yaml",
+        "**/osv-scanner.toml", ".github/workflows/dependency-audit.yml"),
+}
+
 
 def require(condition, message):
     if not condition:
@@ -248,7 +265,9 @@ def require(condition, message):
 def call(*argv, cwd=None, timeout=60):
     result = sp.run(argv, cwd=cwd, stdin=sp.DEVNULL, capture_output=True, timeout=timeout)
     if result.returncode:
-        raise ValueError(f"{argv[0]} {argv[1]} failed ({result.returncode})")
+        error = ValueError(f"{argv[0]} {argv[1]} failed ({result.returncode})")
+        error.code, error.stderr = result.returncode, result.stderr
+        raise error
     return result.stdout.decode().strip()
 
 
@@ -425,6 +444,40 @@ def platform_image(profile):
             raise
 
 
+# The jobs never need more than this. A smaller worker gets what fits.
+JOB_SIZE = (4, 6144)
+BUILD_SIZE = (3, 5120)
+HEADROOM = 2048  # MiB left to Docker, SSH and the other services of the worker.
+capacity_lock = threading.Lock()
+worker_capacity = None
+single_slot = threading.Semaphore(1)
+double_slot = threading.Semaphore(2)
+
+
+def capacity():
+    """CPUs and MiB that Docker has on the worker. Read once per run, because a VM can change size."""
+    global worker_capacity
+    with capacity_lock:
+        if worker_capacity is None:
+            answer = call(*remote(), "docker info --format '{{.NCPU}} {{.MemTotal}}'", timeout=30)
+            require(re.fullmatch("[1-9][0-9]* [1-9][0-9]*", answer), "cannot read the worker size")
+            cpus, memory = map(int, answer.split())
+            require(memory // 1024**2 >= HEADROOM + 1024, "worker has too little memory")
+            worker_capacity = cpus, memory // 1024**2
+        return worker_capacity
+
+
+def limits(size):
+    cpus, memory = capacity()
+    return [f"--cpus={min(size[0], cpus)}", f"--memory={min(size[1], memory - HEADROOM)}m"]
+
+
+def boat_slot():
+    """Two jobs fit only on a worker with room for two full containers."""
+    cpus, memory = capacity()
+    return single_slot if cpus < 8 or memory < 14 * 1024 else double_slot
+
+
 def prepare_profile(profile):
     image = platform_id(profile)
     if image and call(*remote(), f"docker image inspect {image} >/dev/null 2>&1 || echo missing") == "":
@@ -442,7 +495,7 @@ for old in $(docker ps -aq --no-trunc --filter "label=$label" --filter status=ex
   finished=$(docker inspect -f '{{{{.State.FinishedAt}}}}' "$old")
   if test "$(( $(date +%s) - $(date -d "$finished" +%s) ))" -gt 3600; then docker rm "$old" >/dev/null; fi
 done
-cid=$(docker create --label "$label" --network=devloop-ci --cpus=3 --memory=5g {base} timeout 800 bash -ec {shlex.quote(install)})
+cid=$(docker create --label "$label" --network=devloop-ci {' '.join(limits(BUILD_SIZE))} {base} timeout 800 bash -ec {shlex.quote(install)})
 trap 'exit 129' HUP INT TERM
 trap 'docker rm -f "$cid" >/dev/null' EXIT
 docker start -a "$cid" >&2
@@ -474,6 +527,10 @@ class Unavailable(ValueError):
     """The worker is off. Not a result for the revision."""
 
 
+class Lost(Unavailable):
+    """The worker stopped during the job. One later poll may try again."""
+
+
 boat_lease = None
 
 
@@ -494,15 +551,29 @@ def stop(*_):
         os._exit(143)
 
 
+def boat_status():
+    workers = json.loads(call("t3-workers", "status", "--json"))["workers"]
+    return next(w["boat"] for w in workers if w["name"] == "boat")
+
+
 def boat_can_run():
     # A VM that Boat reports as stopped can answer SSH for minutes and then vanish.
     # Ask before the lease: a refused lease writes a result file on every poll.
     try:
-        workers = json.loads(call("t3-workers", "status", "--json"))["workers"]
-        boat = next(w["boat"] for w in workers if w["name"] == "boat")
+        boat = boat_status()
         return boat["state"] != "stopping" and (boat["state"] != "stopped" or boat["startable"])
     except (OSError, ValueError, KeyError, TypeError, StopIteration, sp.SubprocessError):
         return True
+
+
+def boat_stopped():
+    """True only when Boat says so. An unknown state keeps the failure."""
+    if remote()[-1] != "t3-boat-vm":
+        return False
+    try:
+        return boat_status()["state"] in ("stopping", "stopped")
+    except (OSError, ValueError, KeyError, TypeError, StopIteration, sp.SubprocessError):
+        return False
 
 
 def lease_boat():
@@ -592,6 +663,13 @@ RUN node --version && bun --version
     return result
 
 
+def worker_passed(code):
+    if code:
+        error = ValueError(f"worker failed ({code})")
+        error.code = code
+        raise error
+
+
 def collect_coverage(argv, source, revision):
     # Never unpack worker files here. Limit the local SSH writer even if the worker misbehaves.
     require(re.fullmatch("[a-f0-9]{40}", revision), "invalid coverage revision")
@@ -604,7 +682,7 @@ def collect_coverage(argv, source, revision):
         valid = 20 < size < 33554432 and output.read(2) == bytes.fromhex("1f8b")
         if valid and 0 <= result.returncode < 124:
             os.replace(output.name, STATE / f"coverage-{revision}.tar.gz")
-        require(result.returncode == 0, f"worker failed ({result.returncode})")
+        worker_passed(result.returncode)
         require(valid, "missing or oversized coverage archive")
 
 
@@ -619,13 +697,21 @@ def mac_target():
     return current["user"] + "@" + found[0]["TailscaleIPs"][0]
 
 
+def one_line(error):
+    # The tools on this PC print fixed messages. Keep only the last line of them.
+    lines = (getattr(error, "stderr", None) or b"").decode(errors="replace").split("\n")
+    last = next((line for line in reversed(lines) if line.strip()), "")
+    text = last or (str(error) if type(error) is ValueError else type(error).__name__)
+    return "".join(c for c in text if c.isprintable())[:200]
+
+
 def run_mac(source):
     """Return False when the Mac cannot take the job. A failed check still raises."""
-    code = 255
+    code, reason = 255, "connection lost or SDK download failed (255)"
     try:
         target = mac_target()
-    except (OSError, ValueError, KeyError, TypeError, sp.SubprocessError):
-        target = None
+    except (OSError, ValueError, KeyError, TypeError, sp.SubprocessError) as error:
+        target, reason = None, one_line(error)
     if target:
         source.seek(0)
         # A timeout is a failed check. Do not repeat a hung test on Boat.
@@ -633,16 +719,30 @@ def run_mac(source):
                       stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=1200).returncode
     # 255 is a lost connection or a failed SDK download.
     if code == 255:
-        print("Mac unavailable, using Boat", file=sys.stderr)
+        print("Mac unavailable, using Boat:", reason, file=sys.stderr)
         return False
     require(code == 0, f"Mac failed ({code})")
     return True
 
 
 def execute(source, blob, revision):
+    global boat_ready
     if blob == PICKDECK_APP and run_mac(source):
         return
     ensure_boat()
+    try:
+        with boat_slot():
+            require_boat()  # It can stop while this job waits for the slot.
+            run_worker(source, blob, revision)
+    except ValueError as error:
+        # 255 is a lost SSH connection, or a test that chose that code. Ask Boat which one.
+        if getattr(error, "code", None) != 255 or not boat_stopped():
+            raise
+        boat_ready = False
+        raise Lost("Boat stopped during the job, will try once more") from None
+
+
+def run_worker(source, blob, revision):
     if blob in PLATFORM:
         images = {}
         for name, profile, steps in PLATFORM[blob]:
@@ -668,7 +768,7 @@ tar -xzf -
 """ + steps
     cmd = ["docker", "run", "--rm", "-i", "--init", "--network=devloop-ci", "--user", "1000:1000",
            "--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit=512",
-           "--memory=6g", "--cpus=4", "-e", "HOME=/tmp", "-e", "CI=true",
+           *limits(JOB_SIZE), "-e", "HOME=/tmp", "-e", "CI=true",
            "--entrypoint", "/usr/bin/timeout", image, "1200", "bash", "-c", script]
     source.seek(0)
     if blob == COVERAGE:
@@ -677,7 +777,7 @@ tar -xzf -
     # Discard job logs, which can include private source, terminal codes and credentials.
     result = sp.run([*remote(), shlex.join(cmd)], stdin=source, stdout=sp.DEVNULL,
                     stderr=sp.DEVNULL, timeout=1320)
-    require(result.returncode == 0, f"worker failed ({result.returncode})")
+    worker_passed(result.returncode)
 
 
 def checkout(directory, info, pull):
@@ -755,7 +855,7 @@ def prepare():
         require(re.fullmatch("sha256:[0-9a-f]{64}", image), "unexpected Docker image")
     # The prepared image contains the toolchain only, no repository files.
     rust = call(*remote(), f"""set -e
-cid=$(docker create --network=devloop-ci {RUST} rustup component add rustfmt clippy)
+cid=$(docker create --network=devloop-ci {' '.join(limits(BUILD_SIZE))} {RUST} rustup component add rustfmt clippy)
 trap 'docker rm -f "$cid" >/dev/null' EXIT
 docker start -a "$cid" >&2
 test "$(docker inspect -f '{{{{.State.ExitCode}}}}' "$cid")" = 0
@@ -884,16 +984,54 @@ def eligible(info, pr):
                  (info["blob"] == COVERAGE and pr["base"]["ref"] == "develop")))
 
 
-def report(info, sha, state):
+def path_pattern(glob):
+    parts = {"**/": "(?:.*/)?", "**": ".*", "*": "[^/]*"}
+    return "".join(parts.get(part) or re.escape(part) for part in re.split(r"(\*\*/|\*\*|\*)", glob))
+
+
+def applies(info, pr):
+    """Follow the paths filter that GitHub applies to a PR. Run the job in any doubt."""
+    paths = PULL_PATHS.get(info["blob"])
+    if not paths:
+        return True
+    try:
+        # GitHub compares the head with the merge base here, as it does for the filter.
+        files = api(f"repos/{info['repo']}/compare/{info['sha']}...{pr['head']['sha']}")["files"]
+        names = {name for f in files for name in (f["filename"], f.get("previous_filename")) if name}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, sp.SubprocessError):
+        return True
+    if not names or len(files) >= 300:  # GitHub cuts the list at 300 files.
+        return True
+    wanted = re.compile("|".join(map(path_pattern, paths)), re.DOTALL)
+    return any(wanted.fullmatch(name) for name in names)
+
+
+def report(info, sha, state, note="SSH worker"):
     require(re.fullmatch("[a-f0-9]{40}", sha), "invalid commit")
     context = "devloop-ci" + ("/" + info["workflow"] if info["blob"] in MIXED else "")
     call("gh", "api", "--method", "POST", f"repos/{info['repo']}/statuses/{sha}",
          "-f", "context=" + context, "-f", "state=" + state,
-         "-f", "description=SSH worker / " + info["workflow"] + " / base " + info["sha"][:12])
+         "-f", "description=" + note + " / " + info["workflow"] + " / base " + info["sha"][:12])
+
+
+# These only print. They never run in a check, so their edits keep the results.
+DISPLAY_ONLY = {"show"}
+
+
+def tool_hash(source):
+    """Everything the interpreter runs counts, except DISPLAY_ONLY. Comments and layout do not run."""
+    tree = ast.parse(source)
+    tree.body = [node for node in tree.body
+                 if not (isinstance(node, ast.FunctionDef) and node.name in DISPLAY_ONLY)]
+    return hashlib.sha256(ast.dump(tree).encode()).hexdigest()
+
+
+# Read at the start. An update of this file during a long poll must not claim the results of the old code.
+TOOL = tool_hash(Path(__file__).read_bytes())
 
 
 def fingerprint(info):
-    tool = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    tool = TOOL
     blob = info["blob"]
     if blob in PLATFORM:
         profiles = sorted({profile for _, profile, _ in PLATFORM[blob]})
@@ -901,41 +1039,84 @@ def fingerprint(info):
     return tool + (job_image(blob) or "unprepared") + remote()[-1]
 
 
-def attempt(record, pr, retry):
+def on_base(record, pr):
+    """The record with the live base of this PR."""
+    if not eligible(record, pr) or pr["base"]["ref"] == record["branch"]:
+        return record
+    base = api("repos/" + record["repo"] + "/git/ref/heads/develop")["object"]["sha"]
+    require(re.fullmatch("[a-f0-9]{40}", base), "invalid PR base")
+    return dict(record, sha=base)
+
+
+def retire(result):
+    """A verdict for an older base is no evidence for the current one."""
+    if result.get("allowed") and result["state"] in ("success", "failure"):
+        result.update(state="base moved", reported=False,
+                      reason=f"{result['state']} on base {result['base'][:12]}, test this PR before a merge")
+
+
+def base_moved(record, pr):
+    """Retire a verdict whose base moved. True when the unchanged head waits for an explicit test."""
+    result = record["results"].get(str(pr["number"]), {})
+    if result.get("sha") != pr["head"]["sha"] or not eligible(record, pr):
+        return False
+    if result.get("base") != record["sha"]:
+        retire(result)
+    if result["state"] != "base moved":
+        return False
+    if not result["reported"]:
+        if record["mode"] == "local":
+            report(record, result["sha"], "pending", note="Base moved, test before a merge")
+        result["reported"] = True
+    return True
+
+
+def reason_of(error):
+    return str(error) if type(error) in (ValueError, Unavailable, Lost) else type(error).__name__
+
+
+def attempt(record, pr, retry, explicit=False):
     key = "main" if pr is None else str(pr["number"])
     sha = pr["head"]["sha"] if pr else record["sha"]
     previous = record["results"].get(key, {})
     allowed = pr is None or eligible(record, pr)
-    if pr and allowed and pr["base"]["ref"] != record["branch"]:
-        base = api("repos/" + record["repo"] + "/git/ref/heads/develop")["object"]["sha"]
-        require(re.fullmatch("[a-f0-9]{40}", base), "invalid PR base")
-        record = dict(record, sha=base)
+    if pr:
+        record = on_base(record, pr)
+        if not explicit and base_moved(record, pr):
+            return previous
     runner = fingerprint(record)
     if (previous.get("sha") == sha and previous.get("allowed") == allowed and
             previous.get("runner") == runner and previous.get("base") == record["sha"]):
-        if previous.get("reported") and (not retry or previous["state"] == "success"):
+        done = ("success",) if explicit else ("success", "not applicable")
+        if previous.get("reported") and (not retry or previous["state"] in done):
             return previous
     publish = record["mode"] == "local" and pr is not None
+    result = dict(sha=sha, base=record["sha"], allowed=allowed, state="error", checked=time.time(), runner=runner)
+    if pr and allowed and not explicit and not applies(record, pr):
+        # Like GitHub, a filtered workflow sends no status.
+        return dict(result, state="not applicable", reported=True, reason="no changed file matches the workflow paths")
     # A waiting result already posted this status. Do not repeat it on every poll.
     waiting = previous.get("state") == "waiting" and (previous["sha"], previous["base"]) == (sha, record["sha"])
     if publish and allowed and not waiting:
         report(record, sha, "pending")
-    result = dict(sha=sha, base=record["sha"], allowed=allowed, state="error", checked=time.time(), runner=runner)
+    lost = waiting and previous.get("lost", False)
     if allowed:
         try:
             result["tree"] = verify(record, pr, result)
             # Only this revision ran with the images from a possible cold start.
             result.update(state="success", runner=fingerprint(record))
         except (ValueError, sp.SubprocessError, OSError) as error:
-            result.update(state="failure", runner=fingerprint(record), unavailable=isinstance(error, Unavailable),
-                          reason=str(error) if type(error) in (ValueError, Unavailable) else type(error).__name__)
+            # A job that stops the worker twice must not start it on every poll.
+            again = isinstance(error, Unavailable) and not (lost and isinstance(error, Lost))
+            result.update(state="failure", runner=fingerprint(record), unavailable=again, reason=reason_of(error))
+            lost = lost or isinstance(error, Lost)
     else:
         result["reason"] = "unsupported PR source or base"
     # An absent worker leaves no verdict. The PR status stays pending and the next poll tries again.
     absent = result.pop("unavailable", False)
     result["reported"] = not absent
     if absent:
-        result["state"] = "waiting"
+        result.update(state="waiting", lost=lost)
         boat_waits.append(sha)
     elif publish:
         report(record, sha, result["state"])
@@ -954,6 +1135,14 @@ def prune_reports(results, active):
 def run_targets(path, record, retry=False):
     # Save the default result before looking up PRs. A conflict must not block a nightly.
     results = record["results"]
+    save(path, record)
+    # Old passes stop counting before the default branch test, which can take long.
+    try:
+        for pr in pulls(record) if len(results) > ("main" in results) else []:
+            base_moved(on_base(record, pr), pr)
+        save(path, record)
+    except (ValueError, sp.SubprocessError, OSError):
+        print(record["repo"], "cannot update PR statuses yet", file=sys.stderr)
     results["main"] = attempt(record, None, retry)
     save(path, record)
     failed = results["main"]["state"] not in ("success", "waiting")
@@ -963,12 +1152,19 @@ def run_targets(path, record, retry=False):
         active.add(key)
         try:
             results[key] = attempt(record, pr, retry)
+            broken = results[key]["state"] in ("failure", "error")
         except (ValueError, sp.SubprocessError, OSError):
-            results[key] = dict(sha=pr["head"]["sha"], state="error", reason="status unavailable")
+            broken = True
+            # Keep a retired verdict. Without it the next poll would test the same head again.
+            if results.get(key, {}).get("state") != "base moved":
+                results[key] = dict(sha=pr["head"]["sha"], state="error", reason="status unavailable")
         save(path, record)
-        if results[key]["state"] not in ("success", "waiting"):
+        if broken:
             print(record["repo"], "PR", key, results[key]["state"], file=sys.stderr)
             failed = True
+    for key in set(results) - active:
+        del results[key]
+    save(path, record)
     if record["blob"] == COVERAGE:
         prune_reports(results, active)
     require(not failed, "failed or refused revision, inspect devloop-ci status")
@@ -1014,10 +1210,8 @@ def enroll(repo, name, apply, shadow=False):
     change(record, path, False)
 
 
-def refresh(path, record, retry=False):
-    if record["mode"] not in ("local", "shadow"):
-        require(record["mode"] == "restored", "interrupted change, run rollback")
-        return
+def sync(record):
+    """Bring the record to the live default branch. Verdicts for the old one stop counting."""
     info = describe(record["repo"], record["workflow"])
     same_job(record, info)
     local = record["mode"] == "local"
@@ -1026,10 +1220,48 @@ def refresh(path, record, retry=False):
     if local:
         can_switch(info)
     if record["sha"] != info["sha"]:
-        record["results"] = {}
+        record["results"].pop("main", None)
+        for result in record["results"].values():
+            if result.get("base") == record["sha"]:
+                retire(result)
     record.pop("runner", None)
     record.update(info)
+
+
+def refresh(path, record, retry=False):
+    if record["mode"] not in ("local", "shadow"):
+        require(record["mode"] == "restored", "interrupted change, run rollback")
+        return
+    sync(record)
     run_targets(path, record, retry)
+
+
+def test_pull(repo, workflow, number):
+    """Test one PR on the current base, say exactly what ran and keep the result."""
+    path = filename(repo, workflow)
+    record = json.loads(path.read_text()) if path.exists() else {}
+    tracked = record.get("mode") in ("local", "shadow")
+    if tracked:
+        sync(record)
+        save(path, record)
+    else:
+        require(record.get("mode") in (None, "restored"), "interrupted change, run rollback")
+        record = dict(describe(repo, workflow), results={}, mode="shadow")
+    require(JOBS[record["blob"]][3], "this workflow does not test PRs")
+    route = f"repos/{repo}/pulls/{number}"
+    pr = api(route)
+    require(pr["state"] == "open" and eligible(record, pr), "unsupported PR source or base")
+    result = record["results"][str(number)] = attempt(record, pr, True, explicit=True)
+    if tracked:
+        save(path, record)
+    print(repo, workflow, "PR", number, result["state"], result.get("reason", ""))
+    print("head      ", result["sha"])
+    print("base      ", result["base"])
+    print("merge tree", result.get("tree", "none"))
+    require(result["state"] == "success", "this PR has no pass on the current base")
+    live, now = describe(repo, workflow), api(route)
+    require(now["state"] == "open" and now["head"]["sha"] == result["sha"]
+            and on_base(live, now)["sha"] == result["base"], "head or base moved during the test, run it again")
 
 
 def rollback(path, record, apply):
@@ -1051,6 +1283,18 @@ def rollback(path, record, apply):
         change(record, path, True)
 
 
+def show(record):
+    print(record["repo"], record["workflow"], record["mode"], record["sha"])
+    for ref, result in record["results"].items():
+        base = [] if ref == "main" else ["base", result.get("base", "unknown")[:12]]
+        print(ref, result["sha"][:12], result["state"], *base, result.get("reason", ""))
+        if record["blob"] == COVERAGE and result.get("tree"):
+            archive = STATE / f"coverage-{result['tree']}.tar.gz"
+            print("tested", result["tree"])
+            if archive.is_file() and archive.stat().st_mtime >= result["checked"]:
+                print("coverage", archive)
+
+
 def process(path, args):
     label = path.stem[:10]
     try:
@@ -1063,31 +1307,30 @@ def process(path, args):
         elif args.command in ("poll", "retry"):
             refresh(path, record, args.command == "retry")
         else:
-            print(record["repo"], record["workflow"], record["mode"], record["sha"])
-            for ref, result in record["results"].items():
-                print(ref, result["sha"][:12], result["state"], result.get("reason", ""))
-                if record["blob"] == COVERAGE and result.get("tree"):
-                    archive = STATE / f"coverage-{result['tree']}.tar.gz"
-                    print("tested", result["tree"])
-                    if archive.is_file() and archive.stat().st_mtime >= result["checked"]:
-                        print("coverage", archive)
+            show(record)
         return 0
     except (OSError, ValueError, sp.SubprocessError, KeyError, TypeError) as error:
         print(label, error if type(error) is ValueError else type(error).__name__, file=sys.stderr)
         return 1
 
 
-def after_check(path):
-    # Start the PickDeck backend and desktop tests before audits spend the Boat time.
+def blob_of(path):
     try:
-        return json.loads(path.read_text())["blob"] != PICKDECK_CHECK
+        return json.loads(path.read_text())["blob"]
     except (OSError, ValueError, KeyError, TypeError):
-        return True  # process() reports the broken record.
+        return None  # process() reports the broken record.
 
 
 def batch(args):
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2 if args.command == "poll" else 1) as pool:
-        failed = sum(pool.map(lambda path: process(path, args), sorted(STATE.glob("*.json"), key=after_check)))
+    poll = args.command == "poll"
+    # Start the PickDeck backend and desktop tests before audits spend the Boat time.
+    jobs = [(path, blob_of(path)) for path in sorted(STATE.glob("*.json"))]
+    jobs.sort(key=lambda job: job[1] != PICKDECK_CHECK)
+    # The Mac job has its own thread, so it never waits for a busy Boat.
+    with (concurrent.futures.ThreadPoolExecutor(max_workers=2 if poll else 1) as boat,
+          concurrent.futures.ThreadPoolExecutor(max_workers=1) as mac):
+        runs = [(mac if poll and blob == PICKDECK_APP else boat).submit(process, path, args) for path, blob in jobs]
+        failed = sum(run.result() for run in runs)
     if boat_waits:
         print(f"Boat is unavailable, {len(boat_waits)} check(s) wait for a later poll")
     require(not failed, f"{failed} workflow(s) need attention")
@@ -1131,6 +1374,8 @@ def main():
         if name in ("test", "disable", "track"):
             sub.add_argument("repo")
             sub.add_argument("workflow")
+        if name == "test":
+            sub.add_argument("--pr", type=int, help="test this PR on the current base and keep the result")
         if name == "rollback":
             target = sub.add_mutually_exclusive_group(required=True)
             target.add_argument("--repo")
@@ -1157,6 +1402,8 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if args.command == "prepare":
             prepare()
+        elif args.command == "test" and args.pr is not None:
+            test_pull(args.repo, args.workflow, args.pr)
         elif args.command == "test":
             verify(describe(args.repo, args.workflow))
         elif args.command == "track":
@@ -1171,4 +1418,4 @@ if __name__ == "__main__":
     try:
         main()
     except (ValueError, OSError, KeyError, TypeError, sp.SubprocessError) as exc:
-        sys.exit(str(exc) if type(exc) in (ValueError, Unavailable) else type(exc).__name__)
+        sys.exit(reason_of(exc))

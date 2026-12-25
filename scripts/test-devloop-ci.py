@@ -23,7 +23,7 @@ class Routing(unittest.TestCase):
         self.live = {"state": "active", "path": ".github/workflows/ci.yml"}
         self.writes = []
         self.pages = Mock(return_value=[])
-        env = patch.dict(module, STATE=self.root, lease_boat=Mock(), boat_can_run=lambda: True, has_rules=lambda _: False, fingerprint=lambda _: "worker", HOME=self.root, api=self.api, pages=self.pages,
+        env = patch.dict(module, STATE=self.root, lease_boat=Mock(), boat_can_run=lambda: True, has_rules=lambda _: False, capacity=lambda: (8, 15900), fingerprint=lambda _: "worker", HOME=self.root, api=self.api, pages=self.pages,
                          owned=lambda repo: {"id": 1}, describe=lambda *_: self.job.copy(),
                          call=lambda *args: "active" if "is-active" in args else "enabled",
                          filename=lambda *_: self.path)
@@ -233,13 +233,242 @@ class Routing(unittest.TestCase):
         pr = dict(number=2, user={"login": "ElbertePlinio"}, base={"ref": "develop"},
                   head={"sha": "b"*40, "repo": {"id": 1}})
         verify = Mock(return_value="c"*40)
-        api = Mock(side_effect=[{"object": {"sha": value*40}} for value in "dde"])
+        api = Mock(side_effect=[{"object": {"sha": value*40}} for value in "ddee"])
         with patch.dict(module, api=api, report=Mock(), verify=verify):
             for _ in range(3):
                 record["results"]["2"] = ci["attempt"](record, pr, False)
+            self.assertEqual([item.args[0]["sha"] for item in verify.call_args_list], ["d"*40])
+            self.assertEqual(record["results"]["2"]["state"], "base moved")
+            record["results"]["2"] = ci["attempt"](record, pr, True, explicit=True)
             self.assertEqual([item.args[0]["sha"] for item in verify.call_args_list], ["d"*40, "e"*40])
             self.assertEqual(record["sha"], self.sha)
             self.assertFalse(ci["eligible"](self.job, pr))
+
+    def pull(self, number=17, head="b", ref="main"):
+        return dict(number=number, state="open", user={"login": "ElbertePlinio"}, base={"ref": ref},
+                    head={"sha": head*40, "repo": {"id": 1}})
+
+    def test_a_moved_base_retires_a_pass_without_testing_the_same_head_again(self):
+        self.job["state"] = "disabled_manually"
+        record = dict(self.job, mode="local", results={})
+        pr, posted = self.pull(), []
+        verify = Mock(return_value=self.sha)
+
+        def main_test(info, target, _):
+            # The old pass is already gone, on disk and on GitHub, while main is still running.
+            saved = json.loads(self.path.read_text())["results"].get("17", {})
+            self.assertNotEqual(saved.get("state"), "success")
+            if self.job["sha"] != self.sha and target is None:
+                self.assertEqual(posted[-1], "pending")
+            return self.job["sha"]
+
+        def poll():
+            verify.reset_mock()
+            ci["refresh"](self.path, record)
+            return [item.args[1] and item.args[1]["number"] for item in verify.call_args_list]
+
+        with patch.dict(module, pulls=lambda _: [pr], report=lambda *args, **_: posted.append(args[-1]), verify=verify):
+            verify.side_effect = main_test
+            self.assertEqual(poll(), [None, 17])
+            self.assertEqual(posted, ["pending", "success"])
+            self.job["sha"] = "c"*40
+            self.assertEqual(poll(), [None])
+            self.assertEqual(posted, ["pending", "success", "pending"])
+            self.assertEqual(record["results"]["17"]["state"], "base moved")
+            self.assertEqual(record["results"]["17"]["base"], self.sha)
+            # Neither another poll nor a general retry tests it or posts again.
+            self.assertEqual(poll(), [])
+            ci["refresh"](self.path, record, True)
+            self.assertEqual((verify.call_count, len(posted)), (0, 3))
+            # The old base coming back does not revive the pass. A new head runs.
+            self.job["sha"] = self.sha
+            self.assertEqual(poll(), [None])
+            self.assertEqual(record["results"]["17"]["state"], "base moved")
+            pr["head"]["sha"] = "d"*40
+            self.assertEqual(poll(), [17])
+            self.assertEqual(posted[-1], "success")
+
+    def test_a_retired_pass_survives_a_failed_status_and_a_pr_that_never_ran_still_runs(self):
+        self.job["state"] = "disabled_manually"
+        old = dict(sha="b"*40, base=self.sha, allowed=True, reported=True, runner="worker")
+        record = dict(self.job, mode="local", results={"17": dict(old, state="success"), "18": dict(old, state="waiting"),
+                                                       "19": dict(old, state="success")})
+        self.job["sha"] = "c"*40
+        verify = Mock(return_value=self.sha)
+        with patch.dict(module, pulls=Mock(side_effect=ValueError("offline")), verify=verify):
+            self.assertRaises(ValueError, ci["refresh"], self.path, record)
+            self.assertEqual(json.loads(self.path.read_text())["results"]["17"]["state"], "base moved")
+        verify.reset_mock()
+        with patch.dict(module, pulls=lambda _: [self.pull(), self.pull(18)], verify=verify,
+                        report=Mock(side_effect=ValueError("offline"))):
+            self.assertRaises(ValueError, ci["refresh"], self.path, record)
+        with patch.dict(module, pulls=lambda _: [self.pull(), self.pull(18)], verify=verify, report=(status := Mock())):
+            ci["refresh"](self.path, record)
+            self.assertEqual([c.args[-1] for c in status.call_args_list], ["pending", "pending", "success"])
+        self.assertEqual([item.args[1]["number"] for item in verify.call_args_list], [18])
+        self.assertEqual({k: v["state"] for k, v in record["results"].items()},
+                         {"main": "success", "17": "base moved", "18": "success"})  # 19 is closed.
+
+    def test_one_pr_can_be_tested_on_the_current_base(self):
+        pr = self.pull()
+        old = dict(sha="b"*40, base=self.sha, allowed=True, reported=True, state="success", runner="worker")
+        ci["save"](self.path, dict(self.job, mode="shadow", results={"17": old, "18": dict(old)}))
+        self.job["sha"] = "c"*40
+        verify = Mock(side_effect=lambda info, pull, receipt: receipt.update(tree="e"*40) or "e"*40)
+        applies = Mock(return_value=False)
+        with patch.dict(module, api=lambda _: pr, verify=verify, applies=applies), patch("builtins.print") as output:
+            ci["test_pull"]("pickforge/test", "ci.yml", 17)
+            shown = " ".join(str(arg) for item in output.call_args_list for arg in item.args)
+            for sha in "bce":
+                self.assertIn(sha*40, shown)
+            results = json.loads(self.path.read_text())["results"]
+            self.assertEqual((results["17"]["state"], results["17"]["base"]), ("success", "c"*40))
+            self.assertEqual(results["18"]["state"], "base moved")
+            self.assertEqual(verify.call_count, 1)
+            ci["test_pull"]("pickforge/test", "ci.yml", 17)  # The same head, base and recipe need no second run.
+            self.assertEqual(verify.call_count, 1)
+            for change in (dict(state="closed"), dict(user={"login": "other"})):
+                with patch.dict(pr, change), self.assertRaisesRegex(ValueError, "unsupported PR"):
+                    ci["test_pull"]("pickforge/test", "ci.yml", 17)
+            self.job["sha"] = "f"*40
+            verify.side_effect = ValueError("worker failed (1)")
+            with self.assertRaisesRegex(ValueError, "no pass"):
+                ci["test_pull"]("pickforge/test", "ci.yml", 17)
+
+            def push_during_the_test(info, pull, receipt):
+                pr["head"] = dict(pr["head"], sha="d"*40)
+                return "e"*40
+
+            verify.side_effect = push_during_the_test
+            with self.assertRaisesRegex(ValueError, "moved during"):
+                ci["test_pull"]("pickforge/test", "ci.yml", 17)
+
+    def test_a_pr_outside_the_workflow_paths_is_not_applicable_and_never_a_success(self):
+        job = dict(self.job, blob=ci["PICKDECK_APP"], mode="local", results={})
+        files = lambda *names: Mock(return_value=dict(files=[dict(filename=n) for n in names]))
+        verify = Mock(return_value=self.sha)
+        renamed = Mock(return_value=dict(files=[dict(filename="docs/a.md", previous_filename="app/a.md")]))
+        cases = [(files("docs/a.md", "apps/x"), "not applicable"), (files("docs/a.md", "app/lib/a.dart"), "success"),
+                 (renamed, "success"), (files(), "success"), (files(*["docs/a.md"]*300), "success"),
+                 (Mock(side_effect=ValueError("offline")), "success"), (Mock(return_value={}), "success")]
+        for api, state in cases:
+            verify.reset_mock()
+            with patch.dict(module, api=api, verify=verify, report=(status := Mock())):
+                result = ci["attempt"](job, self.pull(), False)
+                self.assertEqual((result["state"], verify.called, status.called), (state, state == "success", state == "success"))
+                self.assertEqual(ci["attempt"](job, None, False)["state"], "success")  # Main has no filter.
+        api = files("README.md")
+        with patch.dict(module, api=api, verify=verify):
+            ci["attempt"](dict(job, blob=ci["PICKDECK_CHECK"]), self.pull(), False)
+        api.assert_not_called()
+
+    def test_path_patterns_follow_github(self):
+        for glob, name, match in (("**/bun.lock", "bun.lock", True), ("**/bun.lock", "a/b/bun.lock", True),
+                                  ("**/bun.lock", "a/xbun.lock", False), ("app/**", "app/a/b.dart", True),
+                                  ("app/**", "apps/a", False), ("packages/*/tokens/**", "packages/ui/tokens/a.json", True),
+                                  ("packages/*/tokens/**", "packages/a/b/tokens/a.json", False),
+                                  ("scripts/check-starters.mjs", "scripts/check-startersXmjs", False)):
+            self.assertEqual(bool(ci["re"].fullmatch(ci["path_pattern"](glob), name)), match, (glob, name))
+        for blob, paths in ci["PULL_PATHS"].items():
+            self.assertIn(blob, ci["JOBS"])
+            self.assertFalse([p for p in paths if set(p) & set("!?+[]")])
+
+    def test_limits_fit_the_worker(self):
+        for (cpus, memory), job, build, single in (
+                ((8, 15900), ["--cpus=4", "--memory=6144m"], ["--cpus=3", "--memory=5120m"], False),
+                ((4, 7800), ["--cpus=4", "--memory=5752m"], ["--cpus=3", "--memory=5120m"], True),
+                ((2, 3900), ["--cpus=2", "--memory=1852m"], ["--cpus=2", "--memory=1852m"], True),
+                ((8, 7800), ["--cpus=4", "--memory=5752m"], ["--cpus=3", "--memory=5120m"], True)):
+            call = Mock(return_value=f"{cpus} {memory * 1024**2}")
+            with patch.dict(module, call=call, capacity=ci["capacity"], worker_capacity=None):
+                self.assertEqual((ci["limits"](ci["JOB_SIZE"]), ci["limits"](ci["BUILD_SIZE"])), (job, build))
+                self.assertIs(ci["boat_slot"](), ci["single_slot" if single else "double_slot"])
+                call.assert_called_once()
+                with patch("subprocess.run", return_value=Mock(returncode=0)) as run:
+                    ci["run_container"](tempfile.TemporaryFile(), "other", self.sha, "image", "true")
+                self.assertTrue(set(job) <= set(ci["shlex"].split(run.call_args.args[0][-1])))
+        for answer in ("", "0 0", "4 1073741824"):
+            with patch.dict(module, call=Mock(return_value=answer), capacity=ci["capacity"], worker_capacity=None):
+                self.assertRaises(ValueError, ci["limits"], ci["JOB_SIZE"])
+
+    def test_a_small_boat_runs_one_job_while_the_mac_works(self):
+        import threading
+        for name, blob in (("a", ci["LINT"]), ("b", ci["LINT"]), ("c", ci["PICKDECK_APP"])):
+            ci["save"](self.root / f"{name}.json", dict(self.job, blob=blob))
+        mac, lock, running, most = threading.Event(), threading.Lock(), [], []
+
+        def worker(*_):
+            with lock:
+                running.append(1)
+                most.append(len(running))
+            self.assertTrue(mac.wait(5))  # The Mac job must finish while Boat is busy.
+            ci["time"].sleep(0.05)
+            with lock:
+                running.pop()
+
+        def process(path, _):
+            ci["execute"](None, json.loads(path.read_text())["blob"], self.sha)
+            return 0
+
+        for size, peak in (((4, 7800), 1), ((8, 15900), 2)):
+            mac.clear(), most.clear()
+            with patch.dict(module, capacity=lambda: size, process=process, ensure_boat=Mock(), require_boat=Mock(),
+                            run_worker=worker, run_mac=lambda _: mac.set() or True, boat_waits=[]):
+                ci["batch"](Mock(command="poll"))
+            self.assertEqual((max(most), len(most)), (peak, 2))
+
+    def test_a_job_cut_by_a_stopped_boat_waits_and_runs_only_once_more(self):
+        def run(state, code=255):
+            boat = Mock(return_value=dict(state=state))
+            if state is None:
+                boat.side_effect = ValueError("offline")
+            with patch.dict(module, boat_ready=True, ensure_boat=Mock(), boat_status=boat, boat_waits=[],
+                            remote=lambda: ["ssh", "t3-boat-vm"], job_image=lambda _: "image", verify=verify), \
+                    patch("subprocess.run", return_value=Mock(returncode=code)):
+                record["results"]["main"] = ci["attempt"](record, None, False)
+                return record["results"]["main"]["state"], module["boat_ready"]
+
+        def verify(info, *_):
+            ci["execute"](tempfile.TemporaryFile(), info["blob"], self.sha)
+            return self.sha
+
+        for state, code, outcome in (("idle", 255, "failure"), (None, 255, "failure"), ("stopped", 1, "failure"),
+                                     ("stopped", 0, "success")):
+            record = dict(self.job, mode="shadow", results={})
+            self.assertEqual(run(state, code), (outcome, True))
+        record = dict(self.job, mode="shadow", results={})
+        self.assertEqual(run("stopped"), ("waiting", False))
+        with patch.dict(module, verify=Mock(side_effect=ci["Unavailable"]("off")), boat_waits=[]):
+            record["results"]["main"] = ci["attempt"](record, None, False)  # A poll with Boat off keeps the count.
+        self.assertEqual(run("stopping")[0], "failure")
+        self.assertIn("Boat stopped", record["results"]["main"]["reason"])
+
+    def test_only_display_code_and_comments_keep_the_results(self):
+        source = Path(ci["__file__"]).read_text()
+        same = ci["tool_hash"](source)
+        self.assertEqual(same, ci["TOOL"])
+        self.assertEqual(same, ci["tool_hash"](source.replace('print("coverage", archive)', 'print("report", archive)')))
+        self.assertEqual(same, ci["tool_hash"](source + "\n# A comment\n"))
+        for old, new in (('"--pids-limit=512"', '"--pids-limit=511"'), ("cargo fmt --check", "cargo fmt"),
+                         ("HEADROOM = 2048", "HEADROOM = 1024"), ('"app/**", ', ""), ("def show(", "def show2(")):
+            self.assertIn(old, source)
+            self.assertNotEqual(same, ci["tool_hash"](source.replace(old, new)), old)
+        self.assertEqual(ci["DISPLAY_ONLY"], {"show"})
+        self.assertEqual(source.count("show("), 2)  # Its definition and the status command.
+
+    def test_the_log_says_why_the_mac_was_skipped(self):
+        error = ValueError("brontes-mac wake failed (1)")
+        error.stderr = b"Traceback\nbrontes-mac: \x1b[31mO ambiente do chat mudou.\n\n"
+        for cause, code, text in ((error, 0, "brontes-mac: [31mO ambiente do chat mudou."), (ValueError("Mac offline"), 0, "Mac offline"),
+                                  (KeyError("private"), 0, "KeyError"), (None, 255, "connection lost")):
+            target = Mock(side_effect=cause, return_value="user@mac")
+            with patch.dict(module, mac_target=target), patch("subprocess.run", return_value=Mock(returncode=code)), \
+                    patch("builtins.print") as output:
+                self.assertFalse(ci["run_mac"](tempfile.TemporaryFile()))
+            line = " ".join(output.call_args.args)
+            self.assertIn("using Boat: " + text, line)
+            self.assertNotIn("private", line)
+            self.assertNotIn("\x1b", line)
 
     def test_failed_coverage_receipt_and_interrupted_transfer(self):
         info = dict(self.job, mode="local", results={}, blob=ci["COVERAGE"])
