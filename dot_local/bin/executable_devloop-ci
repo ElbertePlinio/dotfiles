@@ -170,7 +170,12 @@ flutter test --concurrency=4"""),
     ],
     # The gate lists tracked files, and the archive has no .git directory.
     PICKDECK_CHECK: [
-        ("check", "pickdeck", """git init -q
+        # The design check compares with the base. Move it out before the gate lists the files.
+        ("check", "pickdeck", """if [ -d .ci-base ]; then
+  mv .ci-base /tmp/ci-base
+  export DESIGN_BASE_DIR=/tmp/ci-base
+fi
+git init -q
 git add -A
 tools/check.sh --ci
 # The Mac skips these. Run them here so the two jobs cover the whole suite.
@@ -818,7 +823,7 @@ def checkout(directory, info, pull):
     if pull or sp.run(["git", "cat-file", "-e", revision + "^{commit}"], cwd=directory,
                       stderr=sp.DEVNULL).returncode:
         git("-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential",
-            "fetch", "--quiet", "--no-tags", *(["--depth=1"] if not pull else []),
+            "fetch", "--quiet", "--no-tags", *(["--depth=2"] if not pull else []),
             "https://github.com/" + info["repo"] + ".git", *refs)
     if pull:
         revision = git("merge-tree", "--write-tree", *refs)
@@ -826,6 +831,23 @@ def checkout(directory, info, pull):
     require(git("ls-tree", "--object-only", revision, ".github/workflows/" + info["workflow"]) == info["blob"],
             "workflow changed in tested tree")
     return revision
+
+
+# What the design check of PickDeck reads. Keep it in step with `paths` in its design-system.json.
+BASE_PATHS = ("app/lib", "app/pubspec.yaml", "plugin/desktop/src", "design-system.json")
+
+
+def with_base(directory, revision, base):
+    """The tested tree, plus the design files of its base in .ci-base/. The archive has no history to compare with."""
+    env = {**os.environ, "GIT_INDEX_FILE": str(Path(directory, "with-base"))}
+    def git(*args, **kwargs):
+        return sp.run(["git", "--no-replace-objects", *args], cwd=directory, env=env, check=True,
+                      capture_output=True, timeout=60, **kwargs).stdout.decode()
+    git("read-tree", revision)
+    entries = git("ls-tree", "-rz", base, "--", *BASE_PATHS)
+    git("update-index", "-z", "--index-info", input="".join(
+        entry.replace("\t", "\t.ci-base/", 1) + "\0" for entry in entries.split("\0") if entry).encode())
+    return git("write-tree").strip()
 
 
 @contextlib.contextmanager
@@ -858,7 +880,10 @@ def verify(info, pull=None, receipt=None):
         if JOBS[info["blob"]][1] == AUDIT:
             paths = [":(exclude)*." + ext for ext in ("png", "jpg", "ogg", "wav", "ttf", "glb")]
         with local_step():
-            sp.run(["git", "archive", "--format=tar.gz", revision, "--", *paths], cwd=directory, stdout=source,
+            packed = revision
+            if info["blob"] == PICKDECK_CHECK:
+                packed = with_base(directory, revision, info["sha"] if pull else info["sha"] + "^")
+            sp.run(["git", "archive", "--format=tar.gz", packed, "--", *paths], cwd=directory, stdout=source,
                    stderr=sp.DEVNULL, check=True, timeout=120)
         require(0 < source.tell() <= 512 * 1024**2, "invalid source archive size")
         sent = time.monotonic()
