@@ -164,6 +164,11 @@ test never falls back. The Mac skips the tests that need Linux, so `check.yml`
 runs those files in its Boat container after `tools/check.sh --ci`. Both results
 are needed for full coverage.
 
+The archive has no Git history. For `check.yml` it also carries the design files
+of the base in `.ci-base/`. The recipe moves them out and sets `DESIGN_BASE_DIR`,
+so the design check of PickDeck can tell new drift from old. On main the base is
+the parent commit.
+
 Each poll queues `check.yml` before every other workflow, so it usually gets Boat first.
 
 Track the two workflows in shadow mode. The result of each owner PR covers its
