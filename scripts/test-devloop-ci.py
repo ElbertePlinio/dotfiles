@@ -343,7 +343,7 @@ with f.ThreadPoolExecutor(1) as pool:
         done = ci["sp"].run([ci["sys"].executable, "-c", code, tool], capture_output=True, text=True, timeout=10)
         self.assertEqual((done.returncode, done.stdout), (143, "released l-1\n"))
 
-    def test_a_stopped_boat_is_retried_without_repeating_a_pr_status(self):
+    def test_a_stopped_boat_leaves_one_pending_status_until_a_later_poll_finishes(self):
         for state, startable, runs in (("stopped", False, False), ("stopping", True, False), ("stopped", True, True),
                                        ("idle", False, True)):
             status = json.dumps({"workers": [{"name": "boat", "boat": {"state": state, "startable": startable}}]})
@@ -361,14 +361,21 @@ with f.ThreadPoolExecutor(1) as pool:
         with patch.dict(module, verify=off):
             pr = dict(number=2, user={"login": "ElbertePlinio"}, base={"ref": "main"},
                       head={"sha": "c"*40, "repo": {"id": 1}})
-            for mode, target, runs in (("shadow", None, 2), ("shadow", pr, 2), ("local", None, 2), ("local", pr, 1)):
+            for mode, target in (("shadow", None), ("shadow", pr), ("local", None), ("local", pr)):
                 off.reset_mock()
                 record, key = dict(self.job, mode=mode, results={}), "2" if target else "main"
-                with patch.dict(module, report=Mock()):
+                with patch.dict(module, report=(status := Mock())):
                     for _ in range(2):
                         record["results"][key] = ci["attempt"](record, target, False)
-                self.assertEqual((off.call_count, record["results"][key]["state"]),
-                                 (runs, "waiting" if runs == 2 else "failure"))
+                    self.assertEqual((off.call_count, record["results"][key]["state"]), (2, "waiting"))
+                    if not target:
+                        ci["save"](self.path, dict(record, mode="local"))
+                        self.assertRaisesRegex(ValueError, "untested revision", ci["gate"], record["repo"], self.sha)
+                    posted = ["pending"] if (mode, target) == ("local", pr) else []
+                    self.assertEqual([c.args[-1] for c in status.call_args_list], posted)
+                    with patch.dict(module, verify=Mock(return_value=self.sha)):
+                        record["results"][key] = ci["attempt"](record, target, False)
+                    self.assertEqual([c.args[-1] for c in status.call_args_list], posted and ["pending", "success"])
 
     def test_status_reads_while_a_poll_holds_the_lock(self):
         import fcntl

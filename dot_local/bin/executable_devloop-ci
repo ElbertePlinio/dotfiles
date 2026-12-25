@@ -895,7 +895,9 @@ def attempt(record, pr, retry):
         if previous.get("reported") and (not retry or previous["state"] == "success"):
             return previous
     publish = record["mode"] == "local" and pr is not None
-    if publish and allowed:
+    # A waiting result already posted this status. Do not repeat it on every poll.
+    waiting = previous.get("state") == "waiting" and (previous["sha"], previous["base"]) == (sha, record["sha"])
+    if publish and allowed and not waiting:
         report(record, sha, "pending")
     result = dict(sha=sha, base=record["sha"], allowed=allowed, state="error", checked=time.time(), runner=runner)
     if allowed:
@@ -908,14 +910,13 @@ def attempt(record, pr, retry):
                           reason=str(error) if type(error) in (ValueError, Unavailable) else type(error).__name__)
     else:
         result["reason"] = "unsupported PR source or base"
-    if publish:
-        report(record, sha, result["state"])
-    # An absent worker leaves no verdict, so the next poll tries again. A status already
-    # posted on a PR stays until a retry, so polls do not repeat it.
+    # An absent worker leaves no verdict. The PR status stays pending and the next poll tries again.
     absent = result.pop("unavailable", False)
-    result["reported"] = not absent or publish
-    if not result["reported"]:
+    result["reported"] = not absent
+    if absent:
         result["state"] = "waiting"
+    elif publish:
+        report(record, sha, result["state"])
     return result
 
 

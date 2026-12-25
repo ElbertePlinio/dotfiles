@@ -58,7 +58,9 @@ untrusted content. The controller never unpacks it.
 The archive must be smaller than 32 MiB. A failed coverage check still fails CI.
 
 Run `devloop-ci retry OWNER/REPO` for a failed check after fixing a worker.
-Failures stay recorded until you retry or change the revision. Restore Actions for contributions from other authors and
+Failures stay recorded until you retry or change the revision. A PR check that
+waits for Boat stays `pending` on GitHub and a later poll finishes it. Pending
+never passes the nightly gate. Restore Actions for contributions from other authors and
 rerun their checks there. CI refuses those PRs. For owner PRs it tests the
 merge tree and records both revisions locally. The coverage workflow also tests
 owner PRs into `develop` against its latest commit. Its push trigger covers only
