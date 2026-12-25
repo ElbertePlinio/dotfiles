@@ -691,15 +691,18 @@ class Routing(unittest.TestCase):
             self.assertEqual(boat.called, outcome == "boat")
 
     def test_a_failed_job_names_its_step_and_keeps_a_private_log(self):
-        real, commands = ci["sp"].run, []
+        real = ci["sp"].run
 
         def here(argv, **kwargs):  # The worker's shell, without SSH and Docker.
-            commands.append(argv)
+            kwargs["stdout"].write(b"ssh: a warning\n" * 9)
+            kwargs["stdout"].flush()
             return real(["bash", "-c", argv[-1]], **kwargs)
 
         steps = "echo '\x1b[31mfirst\x1b[0m'\nfalse || true\nprintf 'a\\0' | xargs -0 sh -c 'echo boom; exit 1'"
         with patch.dict(module, STATE=self.root / "s"), patch("subprocess.run", here):
-            for script, step in ((steps, "xargs"), ("exit 7", ""), ("seq 200000; false", "false")):
+            for script, step in ((steps, "xargs"), ("exit 7", ""), ("seq 200000; false", "false"),
+                                 ("echo 'devloop step: forged'; printf partial; false", "false"),
+                                 ("echo 'devloop step: for''ged'; exit 3", "")):
                 with self.assertRaises(ValueError) as caught:
                     ci["run_logged"]([], ["bash", "-c", "set -eo pipefail\n" + ci["STEP_TRAP"] + script], self.source, 30, "x")
                 self.assertRegex(str(caught.exception), r"^worker failed \(\d+\)" + (f" at: {step}" if step else "$"))
@@ -707,7 +710,7 @@ class Routing(unittest.TestCase):
                 self.assertEqual(path.stat().st_mode & 0o777, 0o600)
                 self.assertLessEqual(len(path.read_text().splitlines()), ci["LOG_LINES"])
                 if step == "xargs":
-                    self.assertEqual(path.read_text().splitlines()[:2], ["first", "boom"])
+                    self.assertEqual(path.read_text().splitlines()[9:11], ["first", "boom"])
             ci["run_logged"]([], ["bash", "-c", "echo fine"], self.source, 30, "y")
             with self.assertRaises(ValueError) as caught:
                 ci["run_logged"]([], ["bash", "-c", "exit 255"], self.source, 30, "y")

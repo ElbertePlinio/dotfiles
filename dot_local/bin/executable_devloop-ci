@@ -187,8 +187,9 @@ grep -rlZ --include='*_test.dart' 'Platform.isLinux' test | xargs -0 flutter tes
 }
 # app.yml runs on the Grok Bot Mac first. It is faster and spends no Boat hours.
 # Names the command that stopped the job, for the log and the reason.
-STEP_TRAP = """set -E
-trap 'echo "devloop step: $BASH_COMMAND" | head -n 1' ERR
+STEP_TRAP = r"""set -E
+step_failed() { printf '\ndevloop step: %s\n' "$1" >&2; }
+trap 'step_failed "$BASH_COMMAND"' ERR
 """
 MAC_APP = """set -eo pipefail
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin CI=true FLUTTER_SUPPRESS_ANALYTICS=true
@@ -215,6 +216,8 @@ job=$!
 guard=$!
 rc=0
 wait "$job" || rc=$?
+# A process that a test left behind would hold the output open.
+kill -KILL -- "-$job" 2>/dev/null || true
 kill -KILL -- "-$guard" 2>/dev/null || true
 exit "$rc"
 """
@@ -699,9 +702,15 @@ def run_logged(prefix, cmd, source, timeout, name, what="worker"):
         code = sp.run([*prefix, shlex.join(["bash", "-o", "pipefail", "-c", script])], stdin=source, stdout=output,
                       stderr=sp.STDOUT, timeout=timeout).returncode
         if code and code != 255:
-            output.seek(0)
-            worker_passed(code, what, save_log(output.read(LOG_BYTES), name))
+            output.seek(max(0, output.seek(0, os.SEEK_END) - LOG_BYTES))
+            with log_lock:
+                step = save_log(output.read(), name)
+            # The job writes this text. Show it only when it is a command of the reviewed recipe.
+            worker_passed(code, what, step if step in cmd[-1] else "")
     worker_passed(code, what)
+
+
+log_lock = threading.Lock()
 
 
 def save_log(raw, name):
@@ -717,7 +726,7 @@ def save_log(raw, name):
     for old in sorted(logs.glob("*.log"), key=lambda p: p.stat().st_mtime_ns, reverse=True)[LOG_FILES:]:
         old.unlink(missing_ok=True)
     print("log", path, flush=True)
-    step = next((line for line in lines if line.startswith("devloop step: ")), "")
+    step = next((line for line in reversed(lines) if line.startswith("devloop step: ")), "")
     return step.removeprefix("devloop step: ")[:120]
 
 
