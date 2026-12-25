@@ -544,7 +544,7 @@ def ensure_boat():
     with boat_lock:
         if boat_ready is not None:
             if not boat_ready:
-                raise Unavailable("Boat unavailable, check the worker and retry")
+                raise Unavailable("Boat is unavailable, will try again")
             return
         boat_ready = False
         if not boat_can_run():
@@ -555,7 +555,13 @@ def ensure_boat():
         try:
             call(*remote(), probe, timeout=20)
         except (ValueError, sp.TimeoutExpired):
-            call("t3-workers", "start", "boat", timeout=1200)
+            try:
+                call("t3-workers", "start", "boat", timeout=1200)
+            except (ValueError, sp.TimeoutExpired):
+                # The budget can run out between the check above and the start.
+                if boat_can_run():
+                    raise
+                raise Unavailable("Boat is off and cannot start now, will try again") from None
             call(*remote(), "timeout 60 sh -c 'until docker info >/dev/null 2>&1; do sleep 2; done'", timeout=85)
         images = prepared_images()
         if images is None:

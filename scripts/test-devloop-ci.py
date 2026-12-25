@@ -121,6 +121,12 @@ class Routing(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     ci["ensure_boat"]()
             self.assertEqual(call.call_count, 2)
+            # Only a budget that ran out before the start leaves the check waiting.
+            for allowed, error in (([True, False], ci["Unavailable"]), ([True, True], ValueError)):
+                with patch.dict(module, boat_ready=None, boat_can_run=Mock(side_effect=allowed)):
+                    with self.assertRaises(ValueError) as raised:
+                        ci["ensure_boat"]()
+                    self.assertIs(type(raised.exception), error)
 
     def test_new_image_belongs_to_the_revision_that_actually_ran(self):
         worker = Mock(return_value="old")
