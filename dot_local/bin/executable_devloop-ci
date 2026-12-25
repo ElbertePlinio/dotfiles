@@ -4,6 +4,7 @@ import argparse
 import ast
 import atexit
 import concurrent.futures
+import contextlib
 import fcntl
 import hashlib
 import json
@@ -806,20 +807,36 @@ def checkout(directory, info, pull):
     return revision
 
 
+@contextlib.contextmanager
+def local_step():
+    """Git exits 128 when this PC or GitHub fails. That says nothing about the revision. A merge conflict exits 1."""
+    try:
+        yield
+    except (OSError, sp.SubprocessError) as error:
+        raise Unavailable(f"could not prepare the source here ({type(error).__name__})") from error
+    except ValueError as error:
+        if getattr(error, "code", None) == 128:
+            raise Unavailable("could not prepare the source here (git 128)") from error
+        raise
+
+
 def verify(info, pull=None, receipt=None):
     start = time.monotonic()
     if info["blob"] != PICKDECK_APP:  # The Mac can take this one.
         require_boat()
-    with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryFile() as source:
-        revision = checkout(directory, info, pull)
+    # /tmp is memory on this PC, and other work can fill it. These files belong on the disk.
+    with tempfile.TemporaryDirectory(dir="/var/tmp") as directory, tempfile.TemporaryFile(dir="/var/tmp") as source:
+        with local_step():
+            revision = checkout(directory, info, pull)
         if receipt is not None:
             receipt["tree"] = revision
         # Only the dependency scanner can omit these binary artwork and audio assets.
         paths = []
         if JOBS[info["blob"]][1] == AUDIT:
             paths = [":(exclude)*." + ext for ext in ("png", "jpg", "ogg", "wav", "ttf", "glb")]
-        sp.run(["git", "archive", "--format=tar.gz", revision, "--", *paths], cwd=directory, stdout=source,
-               stderr=sp.DEVNULL, check=True, timeout=120)
+        with local_step():
+            sp.run(["git", "archive", "--format=tar.gz", revision, "--", *paths], cwd=directory, stdout=source,
+                   stderr=sp.DEVNULL, check=True, timeout=120)
         require(0 < source.tell() <= 512 * 1024**2, "invalid source archive size")
         sent = time.monotonic()
         size = source.tell()
@@ -1332,7 +1349,7 @@ def batch(args):
         runs = [(mac if poll and blob == PICKDECK_APP else boat).submit(process, path, args) for path, blob in jobs]
         failed = sum(run.result() for run in runs)
     if boat_waits:
-        print(f"Boat is unavailable, {len(boat_waits)} check(s) wait for a later poll")
+        print(f"{len(boat_waits)} check(s) wait for a later poll")
     require(not failed, f"{failed} workflow(s) need attention")
 
 

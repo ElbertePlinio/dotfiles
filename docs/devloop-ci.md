@@ -136,8 +136,8 @@ managed checks together.
 
 `devloop-alert` runs every three minutes and starts a T3 thread when a default
 branch breaks. It reads the verdicts above and the latest GitHub push run of each
-workflow. A check that waits for Boat shows `waiting` in `devloop-ci status` and
-sends nothing. GitHub jobs that never started, for example over billing, send
+workflow. A check that waits for Boat, or for this PC to prepare its source, shows
+`waiting` in `devloop-ci status` and sends nothing. GitHub jobs that never started, for example over billing, send
 nothing either. Each failure is sent once, and again when a rerun fails.
 
 The message carries only the repository, workflow, revision and run number. The

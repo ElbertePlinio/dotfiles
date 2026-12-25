@@ -443,6 +443,16 @@ class Routing(unittest.TestCase):
         self.assertEqual(run("stopping")[0], "failure")
         self.assertIn("Boat stopped", record["results"]["main"]["reason"])
 
+    def test_a_source_that_this_pc_cannot_prepare_gives_no_verdict(self):
+        broken, conflict = ValueError("git merge-tree failed (128)"), ValueError("git merge-tree failed (1)")
+        broken.code, conflict.code = 128, 1
+        full = OSError(28, "No space left on device")
+        for error, state in ((broken, "waiting"), (full, "waiting"), (conflict, "failure"),
+                             (ValueError("workflow changed in tested tree"), "failure")):
+            record = dict(self.job, mode="shadow", results={})
+            with patch.dict(module, checkout=Mock(side_effect=error), require_boat=Mock(), boat_waits=[]):
+                self.assertEqual(ci["attempt"](record, None, False)["state"], state)
+
     def test_only_display_code_and_comments_keep_the_results(self):
         source = Path(ci["__file__"]).read_text()
         same = ci["tool_hash"](source)
@@ -625,7 +635,7 @@ with f.ThreadPoolExecutor(1) as pool:
             ci["batch"](args)
             ask.assert_called_once_with()
             checkout.assert_not_called()
-            output.assert_called_once_with("Boat is unavailable, 2 check(s) wait for a later poll")
+            output.assert_called_once_with("2 check(s) wait for a later poll")
             # The Mac can take the app, and a conflict must not start an available Boat.
             self.assertRaisesRegex(ValueError, "conflict", ci["verify"], dict(self.job, blob=ci["PICKDECK_APP"]))
             module["boat_ready"] = None
@@ -707,3 +717,7 @@ with f.ThreadPoolExecutor(1) as pool:
             read("workflow/disable", "PUT")
         self.assertEqual(read("workflow"), "new")
         self.assertEqual(fetch.call_count, 4)
+
+
+if __name__ == "__main__":
+    unittest.main()
