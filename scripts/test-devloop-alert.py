@@ -69,6 +69,8 @@ class Alert(unittest.TestCase):
     def test_an_answer_without_the_newest_runs_does_not_alert(self):
         self.runs = [self.gh("failure", days=3)]
         self.assertEqual(self.sent(), [])
+        self.runs = [self.gh("success", 2, days=3), self.gh("failure", attempt=2)]  # A rerun of an older commit.
+        self.assertEqual(self.sent(), [])
 
     def test_a_cancelled_run_does_not_hide_a_failure(self):
         self.runs = [self.gh("cancelled", 2), self.gh("failure")]

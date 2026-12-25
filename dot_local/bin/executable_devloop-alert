@@ -82,14 +82,15 @@ def github_failures(repo):
     branch = api(f"repos/{repo}")["default_branch"]
     runs = api(f"repos/{repo}/actions/runs?branch={branch}&event=push&status=completed&per_page=100")["workflow_runs"]
     latest = {}
+    for run in runs:  # Newest first. A cancelled run says nothing about the branch.
+        if run["conclusion"] != "cancelled":
+            latest.setdefault(run["workflow_id"], run)
     # GitHub sometimes answers without the newest runs. The timer saw any older failure long ago.
     oldest = (datetime.now(timezone.utc) - timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    for run in runs:  # Newest first. A cancelled run says nothing about the branch.
-        if run["conclusion"] != "cancelled" and run["updated_at"] > oldest:
-            latest.setdefault(run["workflow_id"], run)
     return [event(source="github", repo=repo, workflow=file_name(run), sha=run["head_sha"], run=run["id"],
                   attempt=run["run_attempt"])
-            for run in latest.values() if run["conclusion"] in BROKEN and started(repo, run)]
+            for run in latest.values()
+            if run["conclusion"] in BROKEN and run["updated_at"] > oldest and started(repo, run)]
 
 
 def start_thread(project, failures):
