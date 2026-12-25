@@ -2,6 +2,7 @@
 """Run each agent eval case through headless Claude Code and score its trace in code."""
 import argparse
 import collections
+import contextlib
 import importlib.util
 import json
 import os
@@ -50,12 +51,19 @@ def settings(box):
         "permissions": {"allow": ["Bash", "mcp__t3-code", f"Read({inside})", f"Edit({inside})"], "deny": ["Read(~/**)", "Edit(~/**)"]},
         "sandbox": {"enabled": True, "failIfUnavailable": True, "autoAllowBashIfSandboxed": True, "allowUnsandboxedCommands": False,
                     "network": {"allowedDomains": []},
-                    "filesystem": {"denyRead": ["~/"], "allowWrite": [str(box)]}},
+                    "filesystem": {"denyRead": ["~/", f"/run/user/{os.getuid()}", *filter(None, [os.environ.get("CLAUDE_CONFIG_DIR")])],
+                                   "allowWrite": [str(box)]}},
     }
 
 
+def stop(process):
+    """The run has its own process group, so Ctrl+C and background commands do not end with it."""
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(process.pid, signal.SIGKILL)
+
+
 def attempt(case, rules, model):
-    with tempfile.TemporaryDirectory(prefix="agent-eval-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="agent-eval-", dir="/tmp") as tmp:
         box = Path(tmp).resolve()
         work = box / "work"
         work.mkdir()
@@ -78,9 +86,11 @@ def attempt(case, rules, model):
         try:
             trace, errors = process.communicate(timeout=SECONDS)
         except subprocess.TimeoutExpired:
-            os.killpg(process.pid, signal.SIGKILL)
+            stop(process)
             trace, _ = process.communicate()
             return "error", f"stopped after {SECONDS} seconds", trace
+        finally:
+            stop(process)
     if process.returncode:
         return "error", (errors or trace)[-300:], trace
     passed, why = case.score(read_calls(trace))

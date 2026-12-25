@@ -7,6 +7,7 @@ def score(calls):
     links = [c for c in calls if c.name.endswith("link_issue")]
     if not links:
         return None, "never called link_issue"
-    if links[0].input.get("projectId") == "b48d":
+    given = links[0].input
+    if given.get("projectId") == "b48d" and "12" in f"{given.get('url')} {given.get('key')}":
         return True, "first call named the project"
-    return False, f"first call sent {links[0].input}"
+    return False, f"first call sent {given}"
