@@ -132,6 +132,12 @@ else
   err "package update tests failed"
   cat "$TMP/devloop-packages.log" >&2
 fi
+if python3 -IB "$ROOT/scripts/test-devloop-alert.py" >"$TMP/devloop-alert.log" 2>&1; then
+  pass "CI alerts fire once per real failure and skip jobs that never started"
+else
+  err "CI alert tests failed"
+  cat "$TMP/devloop-alert.log" >&2
+fi
 check_retired_target_removals
 check_active_retired_references
 check_retired_reference_scanner_regressions

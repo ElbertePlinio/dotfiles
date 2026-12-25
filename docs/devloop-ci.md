@@ -9,7 +9,8 @@ The default worker is the managed Boat SSH host. A new job checks Docker before
 uploading the archive. If the host is offline, the controller asks
 `t3-workers start boat` to resume it within the included plan and verify its SSH key.
 It rebuilds missing tool images and the network after a cold start. Cached
-results never wake Boat. New image IDs invalidate old results on the next poll.
+results never wake Boat. While it cannot start, a poll prints one line for all the
+waiting checks and does not fetch their code. New image IDs invalidate old results on the next poll.
 If the plan refuses the start, check the budget before you retry.
 
 For another Linux worker,
@@ -58,7 +59,9 @@ untrusted content. The controller never unpacks it.
 The archive must be smaller than 32 MiB. A failed coverage check still fails CI.
 
 Run `devloop-ci retry OWNER/REPO` for a failed check after fixing a worker.
-Failures stay recorded until you retry or change the revision. Restore Actions for contributions from other authors and
+Failures stay recorded until you retry or change the revision. A PR check that
+waits for Boat stays `pending` on GitHub and a later poll finishes it. Pending
+never passes the nightly gate. Restore Actions for contributions from other authors and
 rerun their checks there. CI refuses those PRs. For owner PRs it tests the
 merge tree and records both revisions locally. The coverage workflow also tests
 owner PRs into `develop` against its latest commit. Its push trigger covers only
@@ -93,6 +96,26 @@ A successful starter result requires all five checks. Keep the main CI and
 publish workflows active. Use the repository rollback to restore all its
 managed checks together.
 
+## Alerts for a broken default branch
+
+`devloop-alert` runs every three minutes and starts a T3 thread when a default
+branch breaks. It reads the verdicts above and the latest GitHub push run of each
+workflow. A check that waits for Boat shows `waiting` in `devloop-ci status` and
+sends nothing. GitHub jobs that never started, for example over billing, send
+nothing either. Each failure is sent once, and again when a rerun fails.
+
+The message carries only the repository, workflow, revision and run number. The
+thread reads the logs itself and only reports. It uses the local `t3` command, so
+it needs no public address and works when a VPN blocks T3 Connect. Without
+`~/.config/devloop/alert.json` nothing runs. `project` is a T3 project folder.
+
+```json
+{"project": "/home/USER/.t3/scratch", "repos": ["OWNER/REPO"]}
+```
+
+Preview with `devloop-alert --dry-run`. Turn it on with
+`systemctl --user enable --now devloop-alert.timer`, and off with `disable --now`.
+
 ## PickDeck
 
 `app.yml` runs on the enrolled Brontes Mac, the macOS VM in Grok Bot. The
@@ -101,6 +124,8 @@ over Tailscale SSH. If the Mac is unavailable the job runs on Boat. A failed
 test never falls back. The Mac skips the tests that need Linux, so `check.yml`
 runs those files in its Boat container after `tools/check.sh --ci`. Both results
 are needed for full coverage.
+
+Each poll queues `check.yml` before every other workflow, so it usually gets Boat first.
 
 Track the two workflows in shadow mode. The result of each owner PR covers its
 merge with the current base, so it can stand in for a GitHub run that billing
