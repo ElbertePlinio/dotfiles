@@ -196,6 +196,7 @@ run_ssh() {
   prepare_sync_inputs "$dir"
   local pick_fd=""
   if routing_enabled; then
+    command -v jq >/dev/null 2>&1 || { cleanup_sync_tmp; die "jq is required to choose a worker"; }
     exec {pick_fd}>"${XDG_RUNTIME_DIR:-/tmp}/boat-dev-pick-$(id -u).lock"
     flock "$pick_fd"
     pick_worker || { cleanup_sync_tmp; return 75; }

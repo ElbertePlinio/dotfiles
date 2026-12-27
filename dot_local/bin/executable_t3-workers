@@ -1483,7 +1483,7 @@ def plan_wave(pending, here, rows, cfg, pace, parallel):
     budget = {
         "remoteFirst": prefers_remote(cfg),
         "used": {},
-        "free": {r["name"]: min(parallel, r["slots"]) for r in rows if r["eligible"]},
+        "free": {r["name"]: min(parallel, r["slots"] - r["lifecycle"]["activeLeases"]) for r in rows if r["eligible"]},
         # One local job at a time by default keeps this PC responsive.
         "local": 0 if here["busy"] else min(parallel, cfg.get("local", {}).get("slots", 1)),
         "sandboxes": (eph or {}).get("maxSandboxes", 4) if eph and cfg.get("allowStarts", True) else 0,
@@ -1531,7 +1531,7 @@ def prepare_wave(cfg, pending, started):
     rows = workers_state(cfg, True, pace, pin=True)
     if started:
         return pace, here, rows, started
-    ready = {r["name"] for r in rows if r["eligible"]}
+    ready = {r["name"] for r in rows if r["eligible"] and lease_load(r) < 1}
     homeless = (here["busy"] or prefers_remote(cfg)) and not ready and any(not j.get("pin") for j in pending)
     waiting_pins = {j["pin"] for j in pending if j.get("pin") and j["pin"] not in ready}
     if not homeless and not waiting_pins:

@@ -212,6 +212,19 @@ class Workers(unittest.TestCase):
         self.assertEqual(self.cli("queue", "run", config=cfg).returncode, 0)
         self.assertEqual(self.jobs()["away-1"]["worker"], "boat")  # The lease on minipc counts here too.
 
+    def test_prefer_remote_queue_wakes_a_worker_when_the_running_one_is_full(self):
+        cfg = self.cfg(prefer="remote")
+        cfg["workers"][0]["slots"] = 1
+        cfg["workers"][1]["provider"]["autoStart"] = True
+        self.links(boat="unreachable", mini="reachable")
+        self.assertEqual(self.cli("acquire", "minipc", "--work-id", "w1", "--json", config=cfg).returncode, 0)
+        picked = self.route(config=cfg)
+        self.assertEqual((picked["decision"], picked["worker"]["name"]), ("start", "boat"))
+        self.add("true", key="full-1")
+        res = self.cli("queue", "run", config=cfg)
+        self.assertNotEqual(self.jobs()["full-1"].get("worker"), "minipc", res.stderr)
+        self.assertIn("resume", self.read("resume-calls"))
+
     def test_prefer_remote_reports_a_stopped_worker_it_may_start(self):
         cfg = self.cfg(prefer="remote")
         cfg["workers"][1]["provider"]["autoStart"] = True
