@@ -87,7 +87,7 @@ UBUNTU = "ubuntu@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e790424
 UV = "ghcr.io/astral-sh/uv@sha256:b1e699368d24c57cda93c338a57a8c5a119009ba809305cc8e86986d4a006754"
 BUN_1_4_4 = "oven/bun@sha256:1d22548f177f4ff38e0c15baa3c2c46c6c2060ba2d1bc573bb4720b407548f1d"  # 1.4.4
 NIMBO_POSTGRES = "pgvector/pgvector@sha256:63e9cea029fb69c2afb405eadc3e39e40d0619028d7745d203c04fd3352d3f2d"  # 1.0.0-pg18-trixie
-NIMBO_CHECK = "9725b6a4aeb3dce70d96118364f6f82ca2a2f3ba"
+NIMBO_CHECK = "dc72b3f516c8e774ebae283ee4b49571c9d1d4b2"
 PICKDECK_FILES = {
     "app.yml": "d8bb2a4c19a76ac4bbd19e3625194906943442e4",
     "check.yml": "4cea6219a90960f9041878682ee3206fed625799",
@@ -382,6 +382,7 @@ def platform_recipe(profile):
         return (f"""FROM {BUN_1_4_4} AS bun
 FROM {NIMBO_POSTGRES}
 COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
+RUN apt-get update && apt-get install -y --no-install-recommends age && rm -rf /var/lib/apt/lists/*
 RUN useradd --uid 1000 --user-group --no-create-home ci
 USER 1000:1000
 """, """test "$(bun --version)" = 1.4.4
@@ -390,6 +391,8 @@ test "${server_version%%.*}" = 18
 test "$(pg_dump --version | awk '{print $3}')" = "$server_version"
 test "$(pg_restore --version | awk '{print $3}')" = "$server_version"
 grep -Eq "^default_version = '1[.]0[.]0'$" "$(pg_config --sharedir)/extension/vector.control"
+age --version >/dev/null
+age-keygen --version >/dev/null
 """)
     if profile == "flutter":
         return (f"""FROM {NODE} AS node
