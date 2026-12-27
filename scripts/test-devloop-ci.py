@@ -80,6 +80,32 @@ class Routing(unittest.TestCase):
         with self.assertRaises(ValueError):
             ci["same_job"](self.job, dict(self.job, blob="e"*40))
 
+    def test_nimbo_requires_the_reviewed_workflow_location_and_blob(self):
+        blob = ci["NIMBO_CHECK"]
+        github = Mock(side_effect=[{"object": {"sha": self.sha}}, {"sha": blob},
+                                   {"id": 7, "state": "active", "path": ".github/workflows/check.yml"}])
+        with patch.dict(module, owned=lambda _: {"id": 1, "default_branch": "main"}, api=github):
+            info = ci["describe"]("ElbertePlinio/nimbo", "check.yml")
+            self.assertEqual(info["blob"], blob)
+            for repo, workflow, actual in (
+                    ("ElbertePlinio/other", "check.yml", blob),
+                    ("ElbertePlinio/nimbo", "other.yml", blob),
+                    ("ElbertePlinio/nimbo", "check.yml", "e" * 40)):
+                github.side_effect = [{"object": {"sha": self.sha}}, {"sha": actual}]
+                with self.assertRaisesRegex(ValueError, "unreviewed workflow"):
+                    ci["describe"](repo, workflow)
+
+    def test_nimbo_runs_one_linux_job_with_local_postgres(self):
+        blob = ci["NIMBO_CHECK"]
+        image = Mock(return_value="nimbo-image")
+        run = Mock()
+        with patch.dict(module, platform_image=image, run_container=run):
+            ci["run_worker"](self.source, blob, self.sha)
+        image.assert_called_once_with("nimbo")
+        run.assert_called_once_with(self.source, blob, self.sha, "nimbo-image",
+                                    "export NIMBO_TEST_POSTGRES=local\nbun install --frozen-lockfile\nbun run check")
+        self.assertNotIn(blob, ci["MIXED"])
+
     def test_failed_pr_cannot_starve_main_or_loop_forever(self):
         pr = dict(number=17, user={"login": "ElbertePlinio"}, base={"ref": "main", "sha": "d" * 40},
                   head={"sha": "b" * 40, "repo": {"id": 1}})
