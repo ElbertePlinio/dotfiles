@@ -20,7 +20,7 @@ Usage:
   t3-workers allowed-files DIR [--null]
 
 Workers come from ~/.config/t3-workers.json, in order of preference:
-  {"allowStarts": true, "reserve": 0.1,
+  {"allowStarts": true, "reserve": 0.1, "prefer": "remote",
    "workers": [{"name": "minipc", "environmentId": "<T3 id>", "sshHost": "minipc",
                 "provider": {"kind": "always-on"}},
                {"name": "boat", "environmentId": "<T3 id>", "sshHost": "boat-worker", "slots": 4,
@@ -856,11 +856,21 @@ def workers_state(cfg, with_probe, pace=None, pin=False):
     return rows
 
 
+def prefers_remote(cfg):
+    return cfg.get("prefer") == "remote"
+
+
 def decide(cfg, with_probe):
     here = local_state(cfg)
-    rows = workers_state(cfg, with_probe) if here["busy"] else []
-    pick = next((r for r in rows if r["eligible"]), None)
-    decision = "local" if not here["busy"] else "remote" if pick else "queue"
+    away = here["busy"] or prefers_remote(cfg)
+    rows = workers_state(cfg, with_probe) if away else []
+    ready = [r for r in rows if r["eligible"]]
+    # The least loaded worker wins. Ties keep the config order.
+    pick = min(ready, key=lambda r: r["lifecycle"]["activeLeases"] / max(r["slots"], 1), default=None)
+    decision = "remote" if pick else "queue" if here["busy"] else "local"
+    if not pick and prefers_remote(cfg):
+        pick = next((r for r in rows if (r.get("boat") or {}).get("startable")), None)
+        decision = "start" if pick else decision
     return {"decision": decision, "local": here, "worker": pick, "workers": rows}
 
 
@@ -1452,10 +1462,11 @@ def take_sandbox(job, budget, pace):
 def pick_target(job, rows, budget, pace):
     if job.get("pin"):
         return take_worker(rows, budget["free"], lambda r: r["name"] == job["pin"])
-    if budget["local"] > 0:
+    target = take_worker(rows, budget["free"], lambda r: True) if budget["remoteFirst"] else None
+    if not target and budget["local"] > 0:
         budget["local"] -= 1
         return ("local", None)
-    target = take_worker(rows, budget["free"], lambda r: True)
+    target = target or take_worker(rows, budget["free"], lambda r: True)
     if target or not job.get("ephemeral"):
         return target
     return take_sandbox(job, budget, pace)
@@ -1464,6 +1475,7 @@ def pick_target(job, rows, budget, pace):
 def plan_wave(pending, here, rows, cfg, pace, parallel):
     eph = cfg.get("ephemeral")
     budget = {
+        "remoteFirst": prefers_remote(cfg),
         "free": {r["name"]: min(parallel, r["slots"]) for r in rows if r["eligible"]},
         # One local job at a time by default keeps this PC responsive.
         "local": 0 if here["busy"] else min(parallel, cfg.get("local", {}).get("slots", 1)),
@@ -1513,7 +1525,7 @@ def prepare_wave(cfg, pending, started):
     if started:
         return pace, here, rows, started
     ready = {r["name"] for r in rows if r["eligible"]}
-    homeless = here["busy"] and not ready and any(not j.get("pin") for j in pending)
+    homeless = (here["busy"] or prefers_remote(cfg)) and not ready and any(not j.get("pin") for j in pending)
     waiting_pins = {j["pin"] for j in pending if j.get("pin") and j["pin"] not in ready}
     if not homeless and not waiting_pins:
         return pace, here, rows, started

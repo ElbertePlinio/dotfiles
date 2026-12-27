@@ -199,6 +199,27 @@ class Workers(unittest.TestCase):
         self.assertEqual(busy["decision"], "queue")
         self.assertIn("game mode: test game", busy["local"]["reasons"])
 
+    def test_prefer_remote_leaves_a_free_pc_and_falls_back_to_it(self):
+        cfg = self.cfg(prefer="remote")
+        self.assertEqual(self.route(config=cfg)["decision"], "local")  # Nothing else can run.
+        self.links(boat="reachable", mini="reachable")
+        self.boat(state="running")
+        cfg["workers"][0]["slots"] = cfg["workers"][1]["slots"] = 2
+        self.assertEqual(self.route(config=cfg)["worker"]["name"], "minipc")
+        self.assertEqual(self.cli("acquire", "minipc", "--work-id", "w1", "--json", config=cfg).returncode, 0)
+        self.assertEqual(self.route(config=cfg)["worker"]["name"], "boat")
+        self.add("true", key="away-1")
+        self.assertEqual(self.cli("queue", "run", config=cfg).returncode, 0)
+        self.assertEqual(self.jobs()["away-1"]["target"], "remote")
+
+    def test_prefer_remote_reports_a_stopped_worker_it_may_start(self):
+        cfg = self.cfg(prefer="remote")
+        cfg["workers"][1]["provider"]["autoStart"] = True
+        picked = self.route(config=cfg)
+        self.assertEqual((picked["decision"], picked["worker"]["name"]), ("start", "boat"))
+        cfg["allowStarts"] = False
+        self.assertEqual(self.route(config=cfg)["decision"], "local")
+
     def test_running_boat_needs_plan_checks_but_not_pace(self):
         self.game()
         self.links(boat="reachable", mini=None)

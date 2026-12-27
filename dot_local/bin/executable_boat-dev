@@ -45,6 +45,16 @@ controller_enabled() {
   ' "$T3_WORKERS_CFG" >/dev/null 2>&1
 }
 
+# Follow the router to the least loaded worker, unless the caller or the config file named one.
+pick_worker() {
+  local picked name host
+  [ -z "${BOAT_DEV_WORKER:-}${BOAT_DEV_SSH_HOST:-}" ] && controller_enabled || return 0
+  picked=$("$T3_WORKERS_BIN" route 2>/dev/null | jq -r '.worker // empty | [.name, .sshHost] | @tsv' 2>/dev/null) || return 0
+  IFS=$'\t' read -r name host <<<"$picked"
+  [ -n "$name" ] && [ -n "$host" ] || return 0
+  CONTROLLER_WORKER="$name" SSH_HOST="$host"
+}
+
 boat_signed_in() {
   command -v boat >/dev/null 2>&1 || return 1
   local st
@@ -172,6 +182,7 @@ run_ssh() {
 
   # Fail closed BEFORE acquiring any lease or touching the network.
   prepare_sync_inputs "$dir"
+  pick_worker
   local abs_dir="$SYNC_ABS_DIR"
   local file_list="$SYNC_FILE_LIST"
   local run_tmp="$SYNC_TMP_DIR"

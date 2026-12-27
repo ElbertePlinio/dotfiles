@@ -12,8 +12,13 @@ Each row that is not ready names every reason, for example a stopped sandbox or 
 
 Run `t3-workers route` before heavy work. It prints `local`, `remote` with the chosen worker, or `queue`.
 This PC counts as busy in game mode (`$XDG_RUNTIME_DIR/modo-jogo`), under high load or with low free RAM.
-Work stays local while this PC is free. Busy work goes to the first ready worker in the config order.
-With no ready worker, keep light work local and queue the heavy step.
+Work stays local while this PC is free. Busy work goes to the ready worker with the fewest leases per slot.
+Ties follow the config order. With no ready worker, keep light work local and queue the heavy step.
+
+With `"prefer": "remote"` in the config, work goes to a worker even while this PC is free.
+`route` then prints `start` when the only usable worker is stopped. Run `t3-workers acquire` on it first.
+When no worker can run, a free PC still takes the work. The queue follows the same order.
+`boat-dev run` uses the routed worker unless `BOAT_DEV_WORKER` or `BOAT_DEV_SSH_HOST` names one.
 
 ## Queue
 
@@ -121,7 +126,7 @@ A separate delegate is new work on the worker. `t3_thread_handoff` moves a whole
 
 `~/.config/t3-workers.json` lists workers in order of preference. It stays on this machine.
 
-    {"allowStarts": true, "reserve": 0.1,
+    {"allowStarts": true, "reserve": 0.1, "prefer": "remote",
      "workers": [
       {"name": "minipc", "environmentId": "<T3 environment id>", "sshHost": "minipc",
        "provider": {"kind": "always-on"}},
@@ -151,6 +156,7 @@ Retire Boat by removing its row and the `ephemeral` block, then stop the sandbox
 
 ## Rollback
 
+Remove `"prefer"` to keep work on this PC while it is free.
 Set `"allowStarts": false` to stop every Boat resume and every fresh sandbox at once.
 Set `"guard": {"autoStop": false}` to disable automatic pausing of idle controller-started VMs.
 Set `BOAT_DEV_CONTROLLER=0` in the shell or `~/.config/boat-dev.env` to bypass controller lease management in `boat-dev`.
