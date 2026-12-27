@@ -860,17 +860,20 @@ def prefers_remote(cfg):
     return cfg.get("prefer") == "remote"
 
 
+def lease_load(row, extra=0):
+    return (row["lifecycle"]["activeLeases"] + extra) / max(row["slots"], 1)
+
+
 def decide(cfg, with_probe):
     here = local_state(cfg)
     away = here["busy"] or prefers_remote(cfg)
-    rows = workers_state(cfg, with_probe) if away else []
-    ready = [r for r in rows if r["eligible"]]
+    rows = workers_state(cfg, with_probe, pin=with_probe) if away else []
     # The least loaded worker wins. Ties keep the config order.
-    pick = min(ready, key=lambda r: r["lifecycle"]["activeLeases"] / max(r["slots"], 1), default=None)
+    pick = min((r for r in rows if r["eligible"]), key=lease_load, default=None)
     decision = "remote" if pick else "queue" if here["busy"] else "local"
-    if not pick and prefers_remote(cfg):
-        pick = next((r for r in rows if (r.get("boat") or {}).get("startable")), None)
-        decision = "start" if pick else decision
+    if prefers_remote(cfg) and (not pick or lease_load(pick) >= 1):
+        stopped = next((r for r in rows if (r.get("boat") or {}).get("startable")), None)
+        pick, decision = (stopped, "start") if stopped else (pick, decision)
     return {"decision": decision, "local": here, "worker": pick, "workers": rows}
 
 
@@ -1442,11 +1445,14 @@ def start_still_allowed(cfg, rate, seconds, own, min_hours=0):
     return not paid_risk(limits) and fresh.take(rate, seconds)
 
 
-def take_worker(rows, free, match):
-    row = next((r for r in rows if match(r) and free.get(r["name"], 0) > 0), None)
+def take_worker(rows, budget, match):
+    free, used = budget["free"], budget["used"]
+    row = min((r for r in rows if match(r) and free.get(r["name"], 0) > 0),
+              key=lambda r: lease_load(r, used.get(r["name"], 0)), default=None)
     if not row:
         return None
     free[row["name"]] -= 1
+    used[row["name"]] = used.get(row["name"], 0) + 1
     return ("remote", row)
 
 
@@ -1461,12 +1467,12 @@ def take_sandbox(job, budget, pace):
 
 def pick_target(job, rows, budget, pace):
     if job.get("pin"):
-        return take_worker(rows, budget["free"], lambda r: r["name"] == job["pin"])
-    target = take_worker(rows, budget["free"], lambda r: True) if budget["remoteFirst"] else None
+        return take_worker(rows, budget, lambda r: r["name"] == job["pin"])
+    target = take_worker(rows, budget, lambda r: True) if budget["remoteFirst"] else None
     if not target and budget["local"] > 0:
         budget["local"] -= 1
         return ("local", None)
-    target = target or take_worker(rows, budget["free"], lambda r: True)
+    target = target or take_worker(rows, budget, lambda r: True)
     if target or not job.get("ephemeral"):
         return target
     return take_sandbox(job, budget, pace)
@@ -1476,6 +1482,7 @@ def plan_wave(pending, here, rows, cfg, pace, parallel):
     eph = cfg.get("ephemeral")
     budget = {
         "remoteFirst": prefers_remote(cfg),
+        "used": {},
         "free": {r["name"]: min(parallel, r["slots"]) for r in rows if r["eligible"]},
         # One local job at a time by default keeps this PC responsive.
         "local": 0 if here["busy"] else min(parallel, cfg.get("local", {}).get("slots", 1)),

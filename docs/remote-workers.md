@@ -16,9 +16,10 @@ Work stays local while this PC is free. Busy work goes to the ready worker with 
 Ties follow the config order. With no ready worker, keep light work local and queue the heavy step.
 
 With `"prefer": "remote"` in the config, work goes to a worker even while this PC is free.
-`route` then prints `start` when the only usable worker is stopped. Run `t3-workers acquire` on it first.
+`route` then prints `start` when every running worker is full or unusable and a stopped one may start. Run `t3-workers acquire` on it first.
 When no worker can run, a free PC still takes the work. The queue follows the same order.
 `boat-dev run` uses the routed worker unless `BOAT_DEV_WORKER` or `BOAT_DEV_SSH_HOST` names one.
+With no usable worker it stops with exit 75, so run the command here or queue it.
 
 ## Queue
 

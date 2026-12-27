@@ -210,7 +210,7 @@ class Workers(unittest.TestCase):
         self.assertEqual(self.route(config=cfg)["worker"]["name"], "boat")
         self.add("true", key="away-1")
         self.assertEqual(self.cli("queue", "run", config=cfg).returncode, 0)
-        self.assertEqual(self.jobs()["away-1"]["target"], "remote")
+        self.assertEqual(self.jobs()["away-1"]["worker"], "boat")  # The lease on minipc counts here too.
 
     def test_prefer_remote_reports_a_stopped_worker_it_may_start(self):
         cfg = self.cfg(prefer="remote")
@@ -1591,6 +1591,27 @@ class Workers(unittest.TestCase):
         if extra_env:
             env.update(extra_env)
         return env
+
+    def test_boat_dev_follows_the_router_and_spreads_parallel_jobs(self):
+        cfg = self.cfg(prefer="remote")
+        cfg["workers"][0]["slots"] = cfg["workers"][1]["slots"] = 2
+        self.links(boat="reachable", mini="reachable")
+        self.boat(state="running")
+        env = self._boat_dev_env(cfg, self._write_boat_dev_stubs())
+        del env["BOAT_DEV_SSH_HOST"], env["BOAT_DEV_WORKER"]
+        run = ["bash", str(BOAT_DEV_SCRIPT), "run", "--dir", "none", "--"]
+        jobs = [subprocess.Popen([*run, "sleep 4"], stderr=subprocess.PIPE, text=True, env=env, cwd=self.project)
+                for _ in range(2)]
+        for job in jobs:
+            _, err = job.communicate(timeout=40)
+            self.assertEqual(job.returncode, 0, err)
+        calls = self.read("bd-ssh-calls")
+        self.assertEqual((calls.count("boat-worker bash"), calls.count("minipc bash")), (1, 1), calls)
+        # With no usable worker the job must not reach the default host.
+        self.links(boat=None, mini=None)
+        refused = subprocess.run([*run, "true"], capture_output=True, text=True, env=env, cwd=self.project)
+        self.assertEqual(refused.returncode, 75, refused.stderr)
+        self.assertEqual(self.read("bd-ssh-calls"), calls)
 
     def _write_boat_dev_stubs(self):
         bd = self.tmp / "bd-bin"

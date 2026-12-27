@@ -46,13 +46,25 @@ controller_enabled() {
 }
 
 # Follow the router to the least loaded worker, unless the caller or the config file named one.
+# The caller holds PICK_LOCK until its lease exists, so parallel jobs see each other's leases.
 pick_worker() {
-  local picked name host
-  [ -z "${BOAT_DEV_WORKER:-}${BOAT_DEV_SSH_HOST:-}" ] && controller_enabled || return 0
-  picked=$("$T3_WORKERS_BIN" route 2>/dev/null | jq -r '.worker // empty | [.name, .sshHost] | @tsv' 2>/dev/null) || return 0
-  IFS=$'\t' read -r name host <<<"$picked"
-  [ -n "$name" ] && [ -n "$host" ] || return 0
-  CONTROLLER_WORKER="$name" SSH_HOST="$host"
+  local routed name host
+  routed=$("$T3_WORKERS_BIN" route --probe 2>/dev/null) || routed=""
+  IFS=$'\t' read -r name host < <(jq -r '.worker // empty | [.name, .sshHost] | @tsv' <<<"$routed" 2>/dev/null) || true
+  if [ -n "${name:-}" ] && [ -n "${host:-}" ]; then
+    CONTROLLER_WORKER="$name" SSH_HOST="$host"
+  elif jq -e '.prefer == "remote"' "$T3_WORKERS_CFG" >/dev/null 2>&1; then
+    echo "boat-dev: blocked (no worker can take this now; run it here or queue it)" >&2
+    return 75
+  fi
+}
+
+routing_enabled() {
+  case "${CONTROLLER_MODE,,}" in
+    0|off|false|no) return 1 ;;
+  esac
+  [ -z "${BOAT_DEV_WORKER:-}${BOAT_DEV_SSH_HOST:-}" ] && [ -f "$T3_WORKERS_CFG" ] \
+    && command -v "$T3_WORKERS_BIN" >/dev/null 2>&1
 }
 
 boat_signed_in() {
@@ -182,7 +194,12 @@ run_ssh() {
 
   # Fail closed BEFORE acquiring any lease or touching the network.
   prepare_sync_inputs "$dir"
-  pick_worker
+  local pick_fd=""
+  if routing_enabled; then
+    exec {pick_fd}>"${XDG_RUNTIME_DIR:-/tmp}/boat-dev-pick-$(id -u).lock"
+    flock "$pick_fd"
+    pick_worker || { cleanup_sync_tmp; return 75; }
+  fi
   local abs_dir="$SYNC_ABS_DIR"
   local file_list="$SYNC_FILE_LIST"
   local run_tmp="$SYNC_TMP_DIR"
@@ -214,6 +231,7 @@ run_ssh() {
     acq_json=$("$T3_WORKERS_BIN" acquire "$CONTROLLER_WORKER" --purpose "boat-dev" --work-id "$work_id" --pid "$$" --json)
     acq_rc=$?
     set -e
+    [ -z "$pick_fd" ] || { exec {pick_fd}>&-; pick_fd=""; }
     if [ "$acq_rc" -ne 0 ]; then
       local reason
       reason=$(printf '%s' "$acq_json" | jq -r '.reason // "blocked by local controller"' 2>/dev/null || echo "blocked by local controller")
@@ -242,6 +260,7 @@ run_ssh() {
     ) </dev/null >/dev/null 2>&1 &
     hb_pid=$!
   fi
+  [ -z "$pick_fd" ] || exec {pick_fd}>&-
 
   release_controller() {
     local rc="$1" st_name="success"
