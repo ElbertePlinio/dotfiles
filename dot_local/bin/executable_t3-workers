@@ -20,7 +20,7 @@ Usage:
   t3-workers allowed-files DIR [--null]
 
 Workers come from ~/.config/t3-workers.json, in order of preference:
-  {"allowStarts": true, "reserve": 0.1,
+  {"allowStarts": true, "reserve": 0.1, "prefer": "remote",
    "workers": [{"name": "minipc", "environmentId": "<T3 id>", "sshHost": "minipc",
                 "provider": {"kind": "always-on"}},
                {"name": "boat", "environmentId": "<T3 id>", "sshHost": "boat-worker", "slots": 4,
@@ -856,11 +856,24 @@ def workers_state(cfg, with_probe, pace=None, pin=False):
     return rows
 
 
+def prefers_remote(cfg):
+    return cfg.get("prefer") == "remote"
+
+
+def lease_load(row, extra=0):
+    return (row["lifecycle"]["activeLeases"] + extra) / max(row["slots"], 1)
+
+
 def decide(cfg, with_probe):
     here = local_state(cfg)
-    rows = workers_state(cfg, with_probe) if here["busy"] else []
-    pick = next((r for r in rows if r["eligible"]), None)
-    decision = "local" if not here["busy"] else "remote" if pick else "queue"
+    away = here["busy"] or prefers_remote(cfg)
+    rows = workers_state(cfg, with_probe, pin=with_probe) if away else []
+    # The least loaded worker wins. Ties keep the config order.
+    pick = min((r for r in rows if r["eligible"]), key=lease_load, default=None)
+    decision = "remote" if pick else "queue" if here["busy"] else "local"
+    if prefers_remote(cfg) and (not pick or lease_load(pick) >= 1):
+        stopped = next((r for r in rows if (r.get("boat") or {}).get("startable")), None)
+        pick, decision = (stopped, "start") if stopped else (pick, decision)
     return {"decision": decision, "local": here, "worker": pick, "workers": rows}
 
 
@@ -1432,11 +1445,14 @@ def start_still_allowed(cfg, rate, seconds, own, min_hours=0):
     return not paid_risk(limits) and fresh.take(rate, seconds)
 
 
-def take_worker(rows, free, match):
-    row = next((r for r in rows if match(r) and free.get(r["name"], 0) > 0), None)
+def take_worker(rows, budget, match):
+    free, used = budget["free"], budget["used"]
+    row = min((r for r in rows if match(r) and free.get(r["name"], 0) > 0),
+              key=lambda r: lease_load(r, used.get(r["name"], 0)), default=None)
     if not row:
         return None
     free[row["name"]] -= 1
+    used[row["name"]] = used.get(row["name"], 0) + 1
     return ("remote", row)
 
 
@@ -1451,11 +1467,12 @@ def take_sandbox(job, budget, pace):
 
 def pick_target(job, rows, budget, pace):
     if job.get("pin"):
-        return take_worker(rows, budget["free"], lambda r: r["name"] == job["pin"])
-    if budget["local"] > 0:
+        return take_worker(rows, budget, lambda r: r["name"] == job["pin"])
+    target = take_worker(rows, budget, lambda r: True) if budget["remoteFirst"] else None
+    if not target and budget["local"] > 0:
         budget["local"] -= 1
         return ("local", None)
-    target = take_worker(rows, budget["free"], lambda r: True)
+    target = target or take_worker(rows, budget, lambda r: True)
     if target or not job.get("ephemeral"):
         return target
     return take_sandbox(job, budget, pace)
@@ -1464,7 +1481,9 @@ def pick_target(job, rows, budget, pace):
 def plan_wave(pending, here, rows, cfg, pace, parallel):
     eph = cfg.get("ephemeral")
     budget = {
-        "free": {r["name"]: min(parallel, r["slots"]) for r in rows if r["eligible"]},
+        "remoteFirst": prefers_remote(cfg),
+        "used": {},
+        "free": {r["name"]: min(parallel, r["slots"] - r["lifecycle"]["activeLeases"]) for r in rows if r["eligible"]},
         # One local job at a time by default keeps this PC responsive.
         "local": 0 if here["busy"] else min(parallel, cfg.get("local", {}).get("slots", 1)),
         "sandboxes": (eph or {}).get("maxSandboxes", 4) if eph and cfg.get("allowStarts", True) else 0,
@@ -1512,8 +1531,8 @@ def prepare_wave(cfg, pending, started):
     rows = workers_state(cfg, True, pace, pin=True)
     if started:
         return pace, here, rows, started
-    ready = {r["name"] for r in rows if r["eligible"]}
-    homeless = here["busy"] and not ready and any(not j.get("pin") for j in pending)
+    ready = {r["name"] for r in rows if r["eligible"] and lease_load(r) < 1}
+    homeless = (here["busy"] or prefers_remote(cfg)) and not ready and any(not j.get("pin") for j in pending)
     waiting_pins = {j["pin"] for j in pending if j.get("pin") and j["pin"] not in ready}
     if not homeless and not waiting_pins:
         return pace, here, rows, started
