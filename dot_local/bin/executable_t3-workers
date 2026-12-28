@@ -642,12 +642,11 @@ def hydration_state(st, box):
 
 
 def adopt_late_hydration(st, box):
-    """Record hydration that Boat reported only after the start. The stop time proves it is the same session,
-    since any other resume moves it."""
+    """Settle hydration that Boat had not reported at the start. An unmoved stop time proves it is the same
+    session. A moved one stays unverified, so a later extension cannot hide a manual resume."""
     expected, left = st.get("expectedStopAt"), seconds_until(box.get("archiveAfter"))
-    if (st.get("ownership") == "controller" and not st.get("hydratedAt") and expected is not None
-            and left is not None and abs(now() + left - expected) <= 5):
-        st["hydratedAt"] = box.get("hydratedAt")
+    if not st.get("hydratedAt") and expected is not None and left is not None:
+        st["hydratedAt"] = box.get("hydratedAt") if abs(now() + left - expected) <= 1 else "unverified"
 
 
 def boat_state(provider, limits, pace, allow_starts, link_problems=(), lifecycle=None, clear_manual_stop=False):
