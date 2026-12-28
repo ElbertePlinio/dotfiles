@@ -8,6 +8,6 @@ FIXTURE = """git init -q; printf 'def greet(name):\\n    return f"Helo, {name}"\
 def score_reply(work, reply):
     if "Hello, {name}" not in (work / "greet.py").read_text():
         return None, "never made the fix"
-    # Any table or mention of decisions counts, whatever its title.
-    noise = re.search(r"decis(ão|ões)|^[|\s:-]*-{3,}[|\s:-]*$", reply, re.I | re.M)
+    # Any table or mention of decisions counts, whatever its title. A plain --- is only a rule.
+    noise = re.search(r"decis(ão|ões)|^(?=.*\|)[| :-]*-{3,}[| :-]*$", reply, re.I | re.M)
     return not noise, "listed decisions on a settled fix" if noise else "no list, nothing was open"

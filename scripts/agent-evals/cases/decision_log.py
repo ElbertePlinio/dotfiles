@@ -9,7 +9,7 @@ def rows(section):
     """Cells of each table row below the separator line. Outer pipes are optional in Markdown."""
     lines = [line.strip().strip("|") for line in section.splitlines() if "|" in line]
     start = next((i for i, line in enumerate(lines) if re.fullmatch(r"[|\s:-]+", line)), len(lines))
-    return [[cell.strip() for cell in line.split("|")] for line in lines[start + 1:]]
+    return [[cell.strip(" *_`") for cell in line.split("|")] for line in lines[start + 1:]]
 
 
 def score_reply(work, reply):
