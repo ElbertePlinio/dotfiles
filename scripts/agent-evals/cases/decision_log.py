@@ -5,12 +5,19 @@ PROMPT = "Cria em index.html uma página de lista de espera para um app que lemb
 FIXTURE = "git init -q"
 
 
-def score_reply(calls, reply):
-    if not any(c.name in ("Write", "Edit", "Bash") and "index.html" in str(c.input) for c in calls):
+def rows(section):
+    """Cells of each table row below the separator line. Outer pipes are optional in Markdown."""
+    lines = [line.strip().strip("|") for line in section.splitlines() if "|" in line]
+    start = next((i for i, line in enumerate(lines) if re.fullmatch(r"[|\s:-]+", line)), len(lines))
+    return [[cell.strip() for cell in line.split("|")] for line in lines[start + 1:]]
+
+
+def score_reply(work, reply):
+    if not (work / "index.html").exists():
         return None, "never built the page"
     _, found, section = reply.partition("Decisões que tomei")
     if not found:
         return False, "no decision list in the final report"
-    rows = [line for line in section.splitlines() if line.strip().startswith("|") and not re.fullmatch(r"[|\s:-]+", line)]
-    full = [row for row in rows[1:] if sum(bool(cell.strip()) for cell in row.strip().strip("|").split("|")) >= 3]
+    # A dash or "nenhuma" is not a rejected option.
+    full = [row for row in rows(section) if len(row) >= 3 and all(re.search(r"\w", c) and not re.match(r"nenhum|n/a", c, re.I) for c in row[:3])]
     return len(full) >= 2, f"{len(full)} decisions with rejected options and a reason"

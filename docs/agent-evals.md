@@ -14,7 +14,7 @@ A run sees the rendered `dot_claude/CLAUDE.md.tmpl`, a short excerpt of the T3 C
 
 ## Add a case
 
-Add one file in `scripts/agent-evals/cases/` with `PROMPT`, `FIXTURE` (Bash that fills the work folder) and `score(calls)`. Define `score_reply(calls, reply)` instead when the behavior shows in the final message. Return `True` or `False` with a reason, or `None` when the run never reached the behavior. Read a few traces before you trust the score.
+Add one file in `scripts/agent-evals/cases/` with `PROMPT`, `FIXTURE` (Bash that fills the work folder) and `score(calls)`. Define `score_reply(work, reply)` instead to score the work folder and the final message. Return `True` or `False` with a reason, or `None` when the run never reached the behavior. Read a few traces before you trust the score.
 
 To change a rule, run the failing case before and after the edit, plus one case the edit does not concern as a control. Five runs are few. Report counts, and treat a small gap as no result.
 

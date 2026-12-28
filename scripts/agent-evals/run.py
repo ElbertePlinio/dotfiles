@@ -112,10 +112,10 @@ def attempt(case, rules, model):
         finally:
             RUNNING.discard(process)
             stop(process)
-    if process.returncode:
-        return "error", (errors or trace)[-300:], trace
-    calls = read_calls(trace)
-    passed, why = case.score_reply(calls, read_reply(trace)) if hasattr(case, "score_reply") else case.score(calls)
+        if process.returncode:
+            return "error", (errors or trace)[-300:], trace
+        # Score before the work folder is gone.
+        passed, why = case.score_reply(work, read_reply(trace)) if hasattr(case, "score_reply") else case.score(read_calls(trace))
     return {True: "pass", False: "fail", None: "not exercised"}[passed], why, trace
 
 
