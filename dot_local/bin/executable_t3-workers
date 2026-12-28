@@ -641,6 +641,15 @@ def hydration_state(st, box):
     return "match" if recorded == current else "changed"
 
 
+def adopt_late_hydration(st, box):
+    """Record hydration that Boat reported only after the start. The stop time proves it is the same session,
+    since any other resume moves it."""
+    expected, left = st.get("expectedStopAt"), seconds_until(box.get("archiveAfter"))
+    if (st.get("ownership") == "controller" and not st.get("hydratedAt") and expected is not None
+            and left is not None and abs(now() + left - expected) <= 5):
+        st["hydratedAt"] = box.get("hydratedAt")
+
+
 def boat_state(provider, limits, pace, allow_starts, link_problems=(), lifecycle=None, clear_manual_stop=False):
     sandbox = provider.get("sandbox", "")
     info = load_json(sh([BOAT, "info", sandbox, "--json", "--no-update"]).stdout) or {}
@@ -1955,6 +1964,7 @@ def guard_worker(cfg, w, g, _unused_jobs=None):
                 if st.get("manualObservedAt") is None:
                     st["manualObservedAt"] = now()
             else:
+                adopt_late_hydration(st, box)
                 hyd = hydration_state(st, box)
                 if hyd == "changed":
                     # A newer hydration not recorded by controller means a manual start occurred.
