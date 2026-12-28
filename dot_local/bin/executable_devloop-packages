@@ -21,22 +21,21 @@ PLATFORM = HOME / "Projects/Pickforge/pickforge-platform"
 PLATFORM_SLUG = "pickforge/pickforge-platform"
 PLATFORM_URL = "https://github.com/" + PLATFORM_SLUG
 TITLE = "chore(deps): update Pickforge packages"
+BRAND = "@pickforge/brand"
+CONFIG = "design-system.json"
 MANIFESTS = {
     "pickforge-cli-ui": "packages/cli_ui/Cargo.toml",
     "pickforge-ui-tokens": "packages/ui_tokens/Cargo.toml",
     "pickforge_brand": "packages/flutter_brand/pubspec.yaml",
+    # The design checker and its tokens. Apps pin them in design-system.json.
+    BRAND: "packages/brand/package.json",
 }
-# Checkout, repository and the file that pins each package.
+# Checkout, repository and the packages it uses.
 APPS = {
-    "brontes": ("Pickforge/pickforge", "pickforge/brontes", {
-        "pickforge-cli-ui": "crates/pickforge-cli/Cargo.toml",
-        "pickforge-ui-tokens": "crates/pickforge-viewer/Cargo.toml"}),
-    "lalia": ("Pickforge/pickscribe", "pickforge/lalia", {
-        "pickforge-cli-ui": "Cargo.toml",
-        "pickforge-ui-tokens": "Cargo.toml",
-        "pickforge_brand": "mobile/pubspec.yaml"}),
-    "talanton": ("Pickforge/pickcheck", "pickforge/talanton", {"pickforge-cli-ui": "Cargo.toml"}),
-    "pickdeck": ("Personal/pickdeck", "ElbertePlinio/pickdeck", {"pickforge_brand": "app/pubspec.yaml"}),
+    "brontes": ("Pickforge/pickforge", "pickforge/brontes", ("pickforge-cli-ui", "pickforge-ui-tokens")),
+    "lalia": ("Pickforge/pickscribe", "pickforge/lalia", ("pickforge-cli-ui", "pickforge-ui-tokens", "pickforge_brand")),
+    "talanton": ("Pickforge/pickcheck", "pickforge/talanton", ("pickforge-cli-ui",)),
+    "pickdeck": ("Personal/pickdeck", "ElbertePlinio/pickdeck", ("pickforge_brand",)),
 }
 
 
@@ -83,36 +82,58 @@ def semver(text):
 
 def version(sha, package):
     text = git(PLATFORM, "show", f"{sha}:{MANIFESTS[package]}")
-    match = re.search(r'^version(?: = "|: )([^"\s]+)', text, re.M)
+    match = re.search(r'^(?:version(?: = "|: )|  "version": ")([^"\s]+)', text, re.M)
     require(match, "missing package version")
     return match[1]
 
 
 def pin(text, package, new=None):
     """Return the pinned commit, or the text with a new one."""
-    pattern = (rf'^({package} = \{{[^}}\n]*\brev = ")([0-9a-f]{{40}})(?=")' if "-" in package else
+    pattern = (r'^(  "platform": ")([0-9a-f]{40})(?=")' if package == BRAND else
+               rf'^({package} = \{{[^}}\n]*\brev = ")([0-9a-f]{{40}})(?=")' if "-" in package else
                rf'^(  {package}:\n    git:\n(?:      .*\n)*?      ref: "?)([0-9a-f]{{40}})')
     found = re.findall(pattern, text, re.M)
     require(len(found) == 1, f"{package} pin not found")
     return re.sub(pattern, lambda m: m[1] + new, text, flags=re.M) if new else found[0][1]
 
 
+def pinned(repo, base, packages):
+    """Every file that pins each package. A repository can hold several manifests."""
+    names = git(repo, "ls-tree", "-r", "--name-only", base).splitlines()
+    files = {}
+    for package in packages:
+        kind = Path(MANIFESTS[package]).name
+        entry = re.compile(rf"^{package} = \{{.*\brev = " if "-" in package else rf"^  {package}:$", re.M)
+        files[package] = [name for name in names if Path(name).name == kind
+                          and entry.search(git(repo, "show", f"{base}:{name}"))]
+        require(files[package], f"{package} pin not found")
+    if CONFIG in names:
+        files[BRAND] = [CONFIG]
+    return files
+
+
 def find_updates(repo, base, files, declined):
-    pins = {p: pin(git(repo, "show", f"{base}:{file}"), p) for p, file in files.items()}
+    pins = {}
+    for package, paths in files.items():
+        found = {pin(git(repo, "show", f"{base}:{file}"), package) for file in paths}
+        require(len(found) == 1, f"{package} has different pins, align them by hand")
+        pins[package] = found.pop()
     main = tip(PLATFORM, "main")
     fetch(PLATFORM, main, *set(pins.values()))
+    versions = {p: (version(old, p), version(main, p)) for p, old in pins.items()}
+    newer = [p for p, (before, after) in versions.items() if semver(before) < semver(after) and (
+             p not in declined or semver(declined[p]) < semver(after))]
+    # The design check wants every pin of an app at one commit, so there they all move together.
+    # Elsewhere only Rust crates share one.
+    groups = [list(pins)] if newer and BRAND in pins else [
+        [p for p in newer if MANIFESTS[p].endswith(kind)] for kind in ("Cargo.toml", "pubspec.yaml")]
     updates = {}
-    for package, old in pins.items():
-        before, after = version(old, package), version(main, package)
-        if semver(before) < semver(after) and (
-                package not in declined or semver(declined[package]) < semver(after)):
-            updates[package] = {"old": old, "before": before, "after": after}
-    for kind in ("Cargo.toml", "pubspec.yaml"):
-        # Rust crates that move together share one commit.
-        group = [p for p in updates if MANIFESTS[p].endswith(kind)]
+    for group in filter(None, groups):
         folders = [str(Path(MANIFESTS[p]).parent) for p in group]
-        for package in group:
-            updates[package]["new"] = git(PLATFORM, "log", "-1", "--first-parent", "--format=%H", main, "--", *folders)
+        new = git(PLATFORM, "log", "-1", "--first-parent", "--format=%H", main, "--", *folders)
+        for p in group:
+            updates[p] = {"old": pins[p], "before": versions[p][0], "after": versions[p][1], "new": new,
+                          "again": versions[p][0] != versions[p][1] and p not in newer}
     return updates
 
 
@@ -159,17 +180,23 @@ def build(path, files, updates, base, prior):
     """Commit the new pins and lockfiles on top of the default branch."""
     changed = set()
     for package, update in updates.items():
-        file = path / files[package]
-        file.write_text(pin(file.read_text(), package, update["new"]))
-        changed.add(files[package])
-    rust = [p for p in updates if "-" in p]
+        for name in files[package]:
+            file = path / name
+            file.write_text(pin(file.read_text(), package, update["new"]))
+            changed.add(name)
+    rust = [p for p in updates if MANIFESTS[p].endswith("Cargo.toml")]
     if rust:
         update_lock(path, "Cargo.lock", rust, updates, "cargo", "update", "--workspace")
         changed.add("Cargo.lock")
-    if "pickforge_brand" in updates:
-        lock = str(Path(files["pickforge_brand"]).with_suffix(".lock"))
+    for name in files["pickforge_brand"] if "pickforge_brand" in updates else ():
+        lock = str(Path(name).with_suffix(".lock"))
         update_lock(path, lock, ["pickforge_brand"], updates, "fvm", "flutter", "pub", "get")
         changed.add(lock)
+    if BRAND in updates:
+        # Token blocks belong to one platform revision. The app's own script refreshes them.
+        script = next((s for s in ("scripts/design-check.sh", "tools/design-check.sh") if (path / s).is_file()), None)
+        require(script, "design-check.sh not found")
+        changed.update(line.removeprefix("wrote ") for line in run("sh", script, "--write", cwd=path).splitlines())
     git(path, "add", "--", *sorted(changed))
     parents = [arg for sha in (prior, base) if sha for arg in ("-p", sha)]
     head = git(path, "commit-tree", git(path, "write-tree"), *parents, "-m", TITLE)
@@ -198,6 +225,9 @@ def describe(slug, updates):
         # Code spans stop mentions, issue links and closing keywords. Public PRs never name private apps.
         hidden = slug.startswith("pickforge/") and private(subject)
         lines.append(f"- [{sha[:8]}]({PLATFORM_URL}/commit/{sha})" + ("" if hidden else f" `{subject.replace('`', '')}`"))
+    again = [f"{p} {u['after']}" for p, u in updates.items() if u["again"]]
+    if again:
+        lines += ["", f"You declined {', '.join(again)} before. It is back because the design check wants every pin at one commit."]
     if "pickforge-cli-ui" in updates:
         lines += ["", "`scripts/install.*` hold snippets generated by pickforge-cli-ui. They may need regenerating."]
     return "\n".join(lines) + "\n"
@@ -252,7 +282,7 @@ def conflicts(repo, base, head):
 
 
 def sync(app, preview):
-    folder, slug, files = APPS[app]
+    folder, slug, packages = APPS[app]
     repo, file = HOME / "Projects" / folder, STATE / (app + ".json")
     check_origin(repo, slug)
     check_origin(PLATFORM, PLATFORM_SLUG)
@@ -268,6 +298,7 @@ def sync(app, preview):
     # Read the default branch after the PR, so a merge seen above is already in it.
     base = tip(repo, "main")
     fetch(repo, base)
+    files = pinned(repo, base, packages)
     updates = find_updates(repo, base, files, record["declined"])
     url = f"https://github.com/{slug}/pull/{record.get('number')}"
     if not updates:

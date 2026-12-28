@@ -227,6 +227,35 @@ class Packages(unittest.TestCase):
         self.remote("merge-tree", "--write-tree", "main", self.head())
         self.assertEqual(len(self.prs), 1)
 
+    def test_app_with_the_design_check_moves_every_pin_to_one_commit(self):
+        brand = lambda version, note="": self.commit("platform", {"packages/brand/package.json": f'{{\n  "name": "@pickforge/brand",\n  "version": "{version}"\n}}\n', "packages/brand/note": note})
+        first = brand("0.1.0")
+        author = self.home / "author/lalia"
+        old = self.git(self.home / "author/platform", "rev-parse", first + "~1")
+        move = lambda name: (author / name).read_text().replace(old, first)
+        tokens = next(line for line in move("Cargo.toml").splitlines() if "ui-tokens" in line) + "\n"
+        script = "echo tokens > page.css\necho wrote page.css\n"
+        self.pin("lalia", {"Cargo.toml": move("Cargo.toml"), "mobile/pubspec.yaml": move("mobile/pubspec.yaml")})
+        self.commit("lalia", {"crates/cursor/Cargo.toml": tokens, "page.css": "", "scripts/design-check.sh": script,
+                              "design-system.json": f'{{\n  "platform": "{first}",\n  "paths": ["src/**"]\n}}\n'})
+        self.assertEqual(self.sync(), "lalia no update\n")
+        # Only the checker has a new version, and the unchanged packages still follow it.
+        new = brand("0.2.0", "checker")
+        self.assertIn("lalia/pull/1", self.sync())
+        head = self.head()
+        self.assertEqual(self.remote("diff", "--name-only", "main", head).split(), [
+            "Cargo.lock", "Cargo.toml", "crates/cursor/Cargo.toml", "design-system.json", "mobile/pubspec.lock", "mobile/pubspec.yaml", "page.css"])
+        for name, count in {"Cargo.toml": 2, "crates/cursor/Cargo.toml": 1, "design-system.json": 1, "mobile/pubspec.yaml": 1}.items():
+            text = self.remote("show", f"{head}:{name}")
+            self.assertEqual((name, text.count(new), text.count(first)), (name, count, 0))
+        self.close(1)
+        self.assertEqual(self.sync(), "lalia no update\n")
+        self.release("0.2.0", "pickforge-cli-ui")
+        self.assertIn("lalia/pull/2", self.sync())
+        self.assertIn("You declined @pickforge/brand 0.2.0 before", self.prs[1]["body"])
+        self.commit("lalia", {"crates/cursor/Cargo.toml": tokens.replace(first, old)})
+        self.assertIn("different pins", self.sync(code=1))
+
     def test_foreign_push_stops(self):
         self.release("0.2.0", "pickforge_brand")
         self.sync()

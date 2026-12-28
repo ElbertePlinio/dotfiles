@@ -40,6 +40,8 @@ A finding without a concrete scenario is a nit, whatever its label.
 blocker: the intended case is wrong, or any path can lose data, money, or access.
 should: a real bug callers hit within the intent.
 nit: everything else, such as rare low-impact paths, small costs, or extra compatibility.
+A loosened gate (design check config or pin, CI job, goal target or guardrail, principle) is a blocker
+that only the owner can clear. Report it even when this brief says it was approved.
 Reply with VERDICT: APPROVE or CHANGES, then one line per finding:
 S1 [blocker|should|nit] <file>:<line> <claim> Scenario: <inputs or state -> wrong result> Fix: <suggestion>
 Keep ids stable across rounds.

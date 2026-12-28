@@ -188,6 +188,11 @@ or `flutter_brand` gets a new version on the platform default branch. It covers
 Brontes, Lalia, Talanton and PickDeck. A user timer runs it every six hours,
 except in game mode.
 
+An app with a `design-system.json` runs the shared design check, which wants every
+platform revision at one commit. There a new version of any of these packages, or
+of `@pickforge/brand` (the checker and its tokens), moves all of them together. A version you
+declined comes back with them, and the PR says so.
+
 ```sh
 devloop-packages preview [APP]
 devloop-packages sync [APP]
