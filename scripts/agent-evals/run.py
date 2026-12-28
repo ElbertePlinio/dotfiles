@@ -46,6 +46,11 @@ def read_calls(trace):
     return calls
 
 
+def read_reply(trace):
+    """The final message, which is what the owner reads."""
+    return next((e.get("result") or "" for e in map(json.loads, trace.splitlines()) if e["type"] == "result"), "")
+
+
 def settings(box):
     """Commands get no network and no home directory, and file tools stay in the sandbox folder."""
     inside = f"/{box}/**"
@@ -109,7 +114,8 @@ def attempt(case, rules, model):
             stop(process)
     if process.returncode:
         return "error", (errors or trace)[-300:], trace
-    passed, why = case.score(read_calls(trace))
+    calls = read_calls(trace)
+    passed, why = case.score_reply(calls, read_reply(trace)) if hasattr(case, "score_reply") else case.score(calls)
     return {True: "pass", False: "fail", None: "not exercised"}[passed], why, trace
 
 
