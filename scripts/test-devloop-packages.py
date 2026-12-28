@@ -250,6 +250,9 @@ class Packages(unittest.TestCase):
             self.assertEqual((name, text.count(new), text.count(first)), (name, count, 0))
         self.close(1)
         self.assertEqual(self.sync(), "lalia no update\n")
+        self.release("0.2.0", "pickforge-cli-ui")
+        self.assertIn("lalia/pull/2", self.sync())
+        self.assertIn("You declined @pickforge/brand 0.2.0 before", self.prs[1]["body"])
         self.commit("lalia", {"crates/cursor/Cargo.toml": tokens.replace(first, old)})
         self.assertIn("different pins", self.sync(code=1))
 
