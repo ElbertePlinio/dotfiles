@@ -1226,6 +1226,30 @@ class Workers(unittest.TestCase):
         self.cli("guard", config=cfg, now_ts=NOW + 5000)
         self.assertEqual(self.read("stopped"), "")
 
+    def test_guard_adopts_late_hydration_only_for_its_own_session(self):
+        cfg = self.ondemand_cfg(graceSeconds=60, autoStop=True)
+        late = "2026-12-23T08:05:00Z"
+        # A manual stop and resume moves the stop time. Extending that session must not make it ours.
+        for moved, extended, paused in ((2, False, False), (600, True, False), (0, True, True), (0, False, True)):
+            with self.subTest(moved=moved, extended=extended):
+                (self.stub / "stopped").unlink(missing_ok=True)
+                (self.stub / "extended").unlink(missing_ok=True)
+                self.boat(state="stopped", now_ts=NOW, stops_in=3600, hydrated_at=None, used=0)
+                self.links(boat="unreachable", mini=None, boat_urls=["https://t3-boat-vm.example"])
+                start = self.cli("start", "boat", "--clear-manual-stop", config=cfg, now_ts=NOW)
+                self.assertEqual(start.returncode, 0, start.stderr)
+                stop = 3600 + moved
+                if extended:
+                    self.threads("running")
+                    self.boat(state="running", now_ts=NOW, stops_in=stop, hydrated_at=None, used=0)
+                    self.cli("guard", config=cfg, now_ts=NOW + stop - 600)
+                self.assertEqual(bool(self.read("extended")), extended)
+                self.threads("completed")
+                self.boat(state="running", now_ts=NOW, stops_in=stop, hydrated_at=late, used=0)
+                for left in (500, 400):
+                    self.cli("guard", config=cfg, now_ts=NOW + stop - left)
+                self.assertEqual(bool(self.read("stopped")), paused)
+
     def test_missing_pid_uses_ttl_heartbeat_not_transient_parent(self):
         cfg = self.ondemand_cfg(graceSeconds=60, autoStop=True, leaseTtlSeconds=300)
         self.links(boat="unreachable", mini=None, boat_urls=["https://t3-boat-vm.example"])
