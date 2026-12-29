@@ -70,7 +70,7 @@ BUN_COVERAGE = "oven/bun@sha256:8956c7667fa17beb6e3c664115e66bdacfe502da5d996036
 LINT_FILES = {"linting.yaml": LINT, "tests.yaml": "840b061ac82aa1db19a2e2592f6caf4afe906718"}
 RUST_FILES = {
     "cli-ui.yml": CLI_UI, "ui-tokens.yml": UI_TOKENS,
-    "ci.yml": "7ab10c94c8393c681d3c40678c1ed28e2946cfeb",
+    "ci.yml": "6c7af2262d4970fc1d9cdf6b880526125e93ae42",
     "brand-examples.yml": "4b6ecde6c3338ac912a050537cf288da42dd1d38",
     "flutter-brand.yml": "5f645f9673c93a18c39a86424931e593226ffe8f",
     "publish.yml": "04e3355722e9a21b9a4f3635b51f6642969c37d3",
@@ -137,6 +137,12 @@ cd "$RUNNER_TEMP/app"
 """
 
 
+def flutter_machine(steps):
+    # Keep setup output on the diagnostic channel. Only flutter test owns stdout.
+    setup, test = steps.rsplit("\n", 1)
+    return "{\n" + setup + "\n} >&2\n" + test + " --machine"
+
+
 # Each leg gets its own clean container, including the two generated Rust projects.
 PLATFORM = {
     GALLERY: [
@@ -151,8 +157,8 @@ cargo test --locked
 cargo build --locked"""),
     ],
     FLUTTER: [
-        ("brand", "flutter", "cd packages/flutter_brand\n" + FLUTTER_GET +
-         "fvm dart run tool/sync_tokens.dart --check\n" + FLUTTER_TEST),
+        ("brand", "flutter", flutter_machine("cd packages/flutter_brand\n" + FLUTTER_GET +
+         "fvm dart run tool/sync_tokens.dart --check\n" + FLUTTER_TEST)),
     ],
     STARTERS: [
         ("instructions", "gtk", "node scripts/check-starters.mjs"),
@@ -163,11 +169,11 @@ cargo build --locked"""),
         ("web", "gtk", BRAND + scaffold("web") + WEB_INSTALL),
     ],
     PICKDECK_APP: [
-        ("app", "pickdeck", """cd app
+        ("app", "pickdeck", flutter_machine("""cd app
 test "$(jq -er .flutter .fvmrc)" = 3.50.2
 flutter pub get --enforce-lockfile
 flutter analyze
-flutter test --concurrency=4"""),
+flutter test --concurrency=4""")),
     ],
     # The gate lists tracked files, and the archive has no .git directory.
     PICKDECK_CHECK: [
@@ -396,7 +402,9 @@ def worker_state(host=None):
     with worker_states_lock:
         st = worker_states.get(host)
         if st is None:
-            st = dict(lock=threading.Lock(), ready=None, lease=None, capacity=None,
+            # Cold preparation reads capacity while holding the readiness lock.
+            st = dict(lock=threading.Lock(), ready=None, lease=None,
+                      capacity_lock=threading.Lock(), capacity=None,
                       single=threading.Semaphore(1), double=threading.Semaphore(2),
                       cache_prepared=False)
             worker_states[host] = st
@@ -578,7 +586,7 @@ def capacity():
                 worker_capacity = cpus, memory // 1024**2
             return worker_capacity
     st = worker_state(host)
-    with st["lock"]:
+    with st["capacity_lock"]:
         if st["capacity"] is None:
             answer = call(*remote(), "docker info --format '{{.NCPU}} {{.MemTotal}}'", timeout=30)
             require(re.fullmatch("[1-9][0-9]* [1-9][0-9]*", answer), "cannot read the worker size")
@@ -891,15 +899,166 @@ def is_infra_oom_or_disk(code, raw_output):
     return "No space left on device" in text or "ENOSPC" in text
 
 
-def run_logged(prefix, cmd, source, timeout, name, what="worker", blob=None):
+FLUTTER_REPORT_BYTES = 16 * 1024 * 1024
+
+
+def flutter_receipt(stream, code, diagnostics=None):
+    """Read one bounded Flutter machine stream. Keep only exact, path-qualified test hashes."""
+    incomplete = dict(version=1, complete=False, cases={})
+    if code not in (0, 1) or stream.seek(0, os.SEEK_END) > FLUTTER_REPORT_BYTES:
+        return incomplete
+    stream.seek(0)
+
+    def check(condition):
+        require(condition, "invalid Flutter report")
+
+    def identifier(value):
+        check(type(value) is int and value >= 0)
+        return value
+
+    def unique(pairs):
+        obj = dict(pairs)
+        check(len(obj) == len(pairs))
+        return obj
+
+    started = False
+    expected = success = None
+    suites, groups, remaining, tests, results = {}, {}, {}, {}, {}
+    errors, hooks = set(), set()
+    names, prints, disk = {}, {}, set()
+    try:
+        while line := stream.readline(256 * 1024):
+            check(line.endswith(b"\n"))
+            if not line.strip():
+                continue
+            event = json.loads(line.decode(), object_pairs_hook=unique)
+            check(success is None)
+            if isinstance(event, list):  # Flutter's VM service notifications are not test results.
+                check(started and len(event) == 1 and event[0]["event"] == "test.startedProcess")
+                continue
+            kind = event["type"]
+            if not started:
+                check(kind == "start" and event["protocolVersion"] == "0.1.1")
+                started = True
+            elif kind == "allSuites":
+                check(expected is None)
+                expected = identifier(event["count"])
+            elif kind == "suite":
+                suite = event["suite"]
+                sid, path = identifier(suite["id"]), suite["path"]
+                check(sid not in suites and isinstance(path, str) and len(path) <= 4096)
+                parts = path.removeprefix("/").split("/")
+                check((path.startswith("/") or path.startswith("test/")) and path.endswith(".dart"))
+                check(not {"", ".", ".."}.intersection(parts) and "\n" not in path and "\r" not in path)
+                suites[sid] = "/".join(parts[parts.index("test"):])
+            elif kind == "group":
+                group = event["group"]
+                gid, sid = identifier(group["id"]), identifier(group["suiteID"])
+                check(sid in suites and gid not in groups)
+                if group["parentID"] is None:
+                    check(sid not in remaining)
+                    remaining[sid] = identifier(group["testCount"])
+                else:
+                    check(groups[identifier(group["parentID"])] == sid)
+                groups[gid] = sid
+            elif kind == "testStart":
+                test = event["test"]
+                tid, sid, name = identifier(test["id"]), identifier(test["suiteID"]), test["name"]
+                check(tid not in tests and sid in suites and isinstance(name, str) and name)
+                check(isinstance(test["groupIDs"], list) and all(groups[identifier(g)] == sid for g in test["groupIDs"]))
+                if name.endswith(("(setUpAll)", "(tearDownAll)")):
+                    hooks.add(tid)
+                key = hashlib.sha256((suites[sid] + "\n" + name).encode()).hexdigest()
+                tests[tid] = sid, key
+                if code == 1:
+                    names[tid] = name[:500]
+            elif kind in ("testDone", "error", "print"):
+                tid = identifier(event["testID"])
+                check(tid in tests)
+                if kind == "print" and code == 1 and diagnostics is not None:
+                    # Widget failures carry the cause on the print channel before
+                    # an opaque error. Only classify messages from the failing test.
+                    message = event.get("message", "")
+                    check(isinstance(message, str))
+                    prints[tid] = (prints.get(tid, "") + message[:2048] + "\n")[-2048:]
+                    if is_infra_oom_or_disk(code, line):
+                        disk.add(tid)
+                elif kind == "error":
+                    errors.add(tid)  # Errors can arrive even after a successful testDone.
+                    if code == 1 and diagnostics is not None:
+                        # The first error may be followed by thousands of passing tests.
+                        # Retain bounded diagnostics for the private log, not the evidence.
+                        if len(diagnostics) < 8:
+                            entry = [names[tid], prints.get(tid, ""), event.get("error", ""), event.get("stackTrace", "")]
+                            diagnostics.append(json.dumps(entry, ensure_ascii=False).encode(errors="replace")[:4096])
+                        if (tid in disk or is_infra_oom_or_disk(code, line)) and b"ENOSPC" not in diagnostics:
+                            diagnostics.append(b"ENOSPC")
+                elif kind == "testDone":
+                    result, hidden, skipped = event["result"], event["hidden"], event["skipped"]
+                    check(tid not in results and type(hidden) is bool and type(skipped) is bool)
+                    check(result in ("success", "failure", "error"))
+                    check((result == "success") == (tid not in errors))
+                    check(result == "success" or not (hidden or skipped))
+                    if not hidden:
+                        check(tid not in hooks)
+                        remaining[tests[tid][0]] -= 1
+                    results[tid] = None if hidden else "skipped" if skipped else "passed"
+            elif kind == "done":
+                success = event["success"]
+                check(type(success) is bool)
+            else:
+                return incomplete
+        check(success is (code == 0) and success == (not errors))
+        check(expected == len(suites) and tests.keys() == results.keys())
+        check(not any(remaining.values()) and {sid for sid, _ in tests.values()} == suites.keys())
+    except (ValueError, KeyError, TypeError, RecursionError):
+        return incomplete
+
+    cases = {}
+    for tid, (_, key) in tests.items():
+        outcome = "failed" if tid in errors else results[tid]
+        if outcome is not None:
+            if key in cases or (not success and outcome == "passed"):
+                outcome = "ambiguous"
+            cases[key] = outcome
+    return dict(version=1, complete=True, cases=cases)
+
+
+def run_logged(prefix, cmd, source, timeout, name, what="worker", blob=None, receipt=None):
     """Run a job. Of a failed one, keep the end of the output on this PC and name the step in the error."""
-    # The worker cuts the output, so a loud job cannot fill this disk.
-    script = shlex.join(cmd) + f" 2>&1 | tail -c {LOG_BYTES}"
-    with tempfile.TemporaryFile(dir="/var/tmp") as output:
-        code = sp.run([*prefix, shlex.join(["bash", "-o", "pipefail", "-c", script])], stdin=source, stdout=output,
-                      stderr=sp.STDOUT, timeout=timeout).returncode
+    machine = blob in (FLUTTER, PICKDECK_APP)
+    # Drain both pipes to EOF so large output cannot SIGPIPE the test or mask its status.
+    # The extra byte distinguishes a truncated report from one exactly at the limit.
+    if machine:
+        script = (f"{{ {shlex.join(cmd)} 2>&1 >&3 3>&- | tail -c {LOG_BYTES} >&2; }} 3>&1 "
+                  f"| tail -c {FLUTTER_REPORT_BYTES + 1}")
+    else:
+        script = shlex.join(cmd) + f" 2>&1 | tail -c {LOG_BYTES}"
+    with (tempfile.TemporaryFile(dir="/var/tmp") as output,
+          (tempfile.TemporaryFile(dir="/var/tmp") if machine else contextlib.nullcontext()) as report):
+        code = sp.run([*prefix, shlex.join(["bash", "-o", "pipefail", "-c", script])], stdin=source,
+                      stdout=report if machine else output, stderr=output if machine else sp.STDOUT,
+                      timeout=timeout).returncode
+        if machine:
+            diagnostics = []
+            tests = flutter_receipt(report, code, diagnostics)
+            if receipt is not None and code != 255:
+                receipt["tests"] = tests
+            if not code:
+                if tests["complete"] and all(v == "skipped" for v in tests["cases"].values()):
+                    raise ValueError("zero-work guard: suite executed 0 tests")
+                if not tests["complete"]:
+                    report.seek(max(0, report.seek(0, os.SEEK_END) - LOG_BYTES))
+                    check_zero_work(report.read(), blob)
         output.seek(max(0, output.seek(0, os.SEEK_END) - LOG_BYTES))
         tail = output.read()
+        if code == 0 and blob is not None and not (machine and tests["complete"]):
+            check_zero_work(tail, blob)
+        if machine and code == 1:
+            if not diagnostics:  # Invalid or incomplete stream. Keep the end for diagnosis.
+                report.seek(max(0, report.seek(0, os.SEEK_END) - LOG_BYTES // 2))
+                diagnostics.append(report.read())
+            tail = tail[-LOG_BYTES // 2:] + b"\n" + b"\n".join(diagnostics)
         if code and code != 255:
             with log_lock:
                 step = save_log(tail, name)
@@ -907,8 +1066,6 @@ def run_logged(prefix, cmd, source, timeout, name, what="worker", blob=None):
                 raise Lost(f"{what} infrastructure fault (exit {code}, OOM or disk full), retry on clean worker")
             # The job writes this text. Show it only when it is a command of the reviewed recipe.
             worker_passed(code, what, step if step in cmd[-1] else "")
-        if code == 0 and blob is not None:
-            check_zero_work(tail, blob)
     worker_passed(code, what)
 
 
@@ -982,7 +1139,7 @@ def one_line(error):
     return "".join(c for c in text if c.isprintable())[:200]
 
 
-def run_mac(source, revision):
+def run_mac(source, revision, receipt=None):
     """Return False when the Mac cannot take the job. A failed check still raises."""
     reason = "connection lost or SDK download failed (255)"
     try:
@@ -994,7 +1151,7 @@ def run_mac(source, revision):
         # A timeout is a failed check. Do not repeat a hung test on Boat.
         try:
             run_logged(["tailscale", "ssh", target], ["/bin/bash", "-c", MAC_APP], source, 1200,
-                       f"mac-{revision[:12]}", "Mac", blob=PICKDECK_APP)
+                       f"mac-{revision[:12]}", "Mac", blob=PICKDECK_APP, receipt=receipt)
             return True
         except ValueError as error:
             if getattr(error, "code", None) != 255:
@@ -1071,81 +1228,67 @@ def ensure_worker_cache(repo=None, trusted=False):
 
 
 @contextlib.contextmanager
-def cross_process_worker_lock(host, max_slots=1):
+def cross_process_worker_lock(host, max_slots=1, timeout=60):
     """Bound container concurrency per worker across independent devloop-ci / devloop-land processes."""
     if not STATE.is_dir():
         yield
         return
     h = hashlib.sha256(host.encode()).hexdigest()[:12]
-    # Try non-blocking acquisition across 0..max_slots-1, then block on slot 0 if all busy.
-    fp = None
-    for idx in range(max_slots):
-        cand = (STATE / f"worker-{h}-slot-{idx}.lock").open("a")
-        try:
-            fcntl.flock(cand, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            fp = cand
-            break
-        except BlockingIOError:
-            cand.close()
-    if fp is None:
-        fp = (STATE / f"worker-{h}-slot-0.lock").open("a")
-        fcntl.flock(fp, fcntl.LOCK_EX)
-    try:
-        yield
-    finally:
-        fcntl.flock(fp, fcntl.LOCK_UN)
-        fp.close()
+    # A busy worker can defer this check to the next poll. Never evict its current jobs.
+    deadline = time.monotonic() + timeout
+    while True:
+        for idx in range(max_slots):
+            with (STATE / f"worker-{h}-slot-{idx}.lock").open("a") as slot:
+                try:
+                    fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    continue
+                yield
+                return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise Unavailable("Worker slots are busy, will try again")
+        time.sleep(min(1, remaining))
 
 
-def execute(source, blob, revision, receipt=None, repo=None, trusted=False):
+def execute(source, blob, revision, receipt=None, repo=None, trusted=False, slot_timeout=60):
     started = time.monotonic()
-    if blob == PICKDECK_APP:
-        if run_mac(source, revision):
-            if receipt is not None:
-                receipt.update(platform="macos", mac_fallback=False, worker="brontes-mac",
-                               duration_s=round(time.monotonic() - started, 2))
+    host = "brontes-mac" if blob == PICKDECK_APP else None
+    try:
+        if host and run_mac(source, revision, receipt):
             return
-        if receipt is not None:
-            receipt.update(platform="linux", mac_fallback=True)
-    with boat_step():
-        ensure_boat()
-        slot = boat_slot()
-        max_slots = 1 if slot in (single_slot, worker_state(remote()[-1])["single"]) else 2
-    host = remote()[-1]
-    with slot, cross_process_worker_lock(host, max_slots=max_slots), boat_step():  # Mark a stopped Boat before the slot is free.
-        require_boat()  # It can stop while this job waits for the slot.
-        try:
-            run_worker(source, blob, revision, repo=repo, trusted=trusted)
-        except TypeError:
-            run_worker(source, blob, revision)
-    if receipt is not None:
-        receipt.setdefault("platform", "linux")
-        receipt.setdefault("mac_fallback", False)
-        receipt["worker"] = host
-        receipt["duration_s"] = round(time.monotonic() - started, 2)
+        host = remote()[-1]
+        with boat_step():
+            ensure_boat()
+            slot = boat_slot()
+            max_slots = 1 if slot in (single_slot, worker_state(host)["single"]) else 2
+        with slot, cross_process_worker_lock(host, max_slots, slot_timeout), boat_step():
+            require_boat()  # It can stop while this job waits for the slot.
+            run_worker(source, blob, revision, repo=repo, trusted=trusted, receipt=receipt)
+    finally:
+        # A failed job must be identifiable even if the next poll uses another worker.
+        if receipt is not None and host:
+            mac = host == "brontes-mac"
+            receipt.update(platform="macos" if mac else "linux", worker=host,
+                           mac_fallback=blob == PICKDECK_APP and not mac,
+                           duration_s=round(time.monotonic() - started, 2))
 
 
-def run_worker(source, blob, revision, repo=None, trusted=False):
+def run_worker(source, blob, revision, repo=None, trusted=False, receipt=None):
     if blob in PLATFORM:
         images = {}
         for name, profile, steps in PLATFORM[blob]:
             if profile not in images:
                 images[profile] = platform_image(profile)
             print("Checking", name, flush=True)
-            try:
-                run_container(source, blob, revision, images[profile], steps, repo=repo, trusted=trusted)
-            except TypeError:
-                run_container(source, blob, revision, images[profile], steps)
+            run_container(source, blob, revision, images[profile], steps, repo=repo, trusted=trusted, receipt=receipt)
         return
     image = job_image(blob)
     require(image is not None, "run devloop-ci prepare")
-    try:
-        run_container(source, blob, revision, image, JOBS[blob][1], repo=repo, trusted=trusted)
-    except TypeError:
-        run_container(source, blob, revision, image, JOBS[blob][1])
+    run_container(source, blob, revision, image, JOBS[blob][1], repo=repo, trusted=trusted)
 
 
-def run_container(source, blob, revision, image, steps, repo=None, trusted=False):
+def run_container(source, blob, revision, image, steps, repo=None, trusted=False, receipt=None):
     if blob == COVERAGE:
         steps = """trap 'if test -s coverage/lcov.info; then tar -czf - coverage || exit 125; fi' EXIT
 (
@@ -1169,7 +1312,7 @@ tar -xzf -
     if blob == COVERAGE:
         return collect_coverage([*remote(), shlex.join(cmd)], source, revision)
     # The worker receives the archive on stdin, never a GitHub token or .git directory.
-    run_logged(remote(), cmd, source, 1320, f"{blob[:12]}-{revision[:12]}", blob=blob)
+    run_logged(remote(), cmd, source, 1320, f"{blob[:12]}-{revision[:12]}", blob=blob, receipt=receipt)
 
 
 def checkout(directory, info, pull, local_repo_dir=None):
@@ -1243,7 +1386,7 @@ def local_step():
         raise
 
 
-def verify(info, pull=None, receipt=None, local_repo_dir=None, trusted=None):
+def verify(info, pull=None, receipt=None, local_repo_dir=None, trusted=None, slot_timeout=60):
     start = time.monotonic()
     if info["blob"] != PICKDECK_APP:  # The Mac can take this one.
         require_boat()
@@ -1254,10 +1397,7 @@ def verify(info, pull=None, receipt=None, local_repo_dir=None, trusted=None):
         with local_step():
             directory = files.enter_context(tempfile.TemporaryDirectory(dir="/var/tmp"))
             source = files.enter_context(tempfile.TemporaryFile(dir="/var/tmp"))
-            try:
-                revision = checkout(directory, info, pull, local_repo_dir=local_repo_dir)
-            except TypeError:
-                revision = checkout(directory, info, pull)
+            revision = checkout(directory, info, pull, local_repo_dir=local_repo_dir)
         if receipt is not None:
             receipt["tree"] = revision
         # Only the dependency scanner can omit these binary artwork and audio assets.
@@ -1273,10 +1413,7 @@ def verify(info, pull=None, receipt=None, local_repo_dir=None, trusted=None):
         require(0 < source.tell() <= 512 * 1024**2, "invalid source archive size")
         sent = time.monotonic()
         size = source.tell()
-        try:
-            execute(source, info["blob"], revision, receipt, repo=info["repo"], trusted=trusted)
-        except TypeError:
-            execute(source, info["blob"], revision)
+        execute(source, info["blob"], revision, receipt, repo=info["repo"], trusted=trusted, slot_timeout=slot_timeout)
     print(f"checkout {sent-start:.1f}s, {size} bytes, worker {time.monotonic()-sent:.1f}s")
     print(info["repo"], info["workflow"], revision[:12], "passed", flush=True)
     return revision
@@ -1353,6 +1490,27 @@ def has_rules(route):
     return any(json.loads(result.stdout))
 
 
+def verify_platform_queue(prefix):
+    """Only the reviewed merge queue may coexist with the five local, non-required jobs."""
+    sets = pages(prefix + "/rulesets?includes_parents=true")
+    require(len(sets) == 1, "platform rulesets changed")
+    item = sets[0]
+    require(item["target"] == "branch" and item["source_type"] == "Repository"
+            and item["enforcement"] == "active" and item["source"] == prefix.removeprefix("repos/"),
+            "unexpected platform ruleset")
+    rule_id = int(item["id"])
+    details = api(prefix + "/rulesets/" + str(rule_id))
+    require(details["conditions"] == {"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}}
+            and not details.get("bypass_actors") and len(details["rules"]) == 1
+            and details["rules"][0]["type"] == "merge_queue"
+            and details["rules"][0]["parameters"]["grouping_strategy"] == "ALLGREEN",
+            "reviewed merge queue changed")
+    applied = pages(prefix + "/rules/branches/main")
+    require(len(applied) == 1 and applied[0]["type"] == "merge_queue"
+            and applied[0]["ruleset_id"] == rule_id and applied[0]["ruleset_source_type"] == "Repository",
+            "active branch rules changed")
+
+
 def check_protection(info, prefix):
     protected = pages(prefix + "/branches?protected=true")
     blob = info["blob"]
@@ -1366,6 +1524,9 @@ def check_protection(info, prefix):
             require(set(checks["contexts"]) == required and
                     {item["context"] for item in checks["checks"]} == required,
                     "required checks changed")
+        if not coverage and prefix == "repos/pickforge/pickforge-platform":
+            require(info["branch"] == "main", "default branch changed")
+            return verify_platform_queue(prefix)
         if coverage:
             rulesets = pages(prefix + "/rulesets?includes_parents=true")
             require(len(rulesets) == 2, "unexpected rulesets")
@@ -1880,7 +2041,9 @@ def test_ref(repo, workflow, base, head, worker=None, repo_dir=None, as_json=Fal
             require(host is not None, f"unknown Boat worker: {worker}")
         ctx = use_worker(worker, host) if worker else contextlib.nullcontext()
         with ctx:
-            tree = verify(info, pull, receipt, local_repo_dir=repo_dir, trusted=False)
+            # Three landing attempts span a full 1320s poll job, leaving 920s
+            # per attempt inside the parent timeout. A poll itself defers after 60s.
+            tree = verify(info, pull, receipt, local_repo_dir=repo_dir, trusted=False, slot_timeout=480)
             receipt.update(tree=tree, state="success", runner=fingerprint(info))
     except (ValueError, sp.SubprocessError, OSError) as error:
         infra = isinstance(error, (Lost, Unavailable, OSError, sp.TimeoutExpired))
@@ -1949,9 +2112,38 @@ def green(repo, sha, allow_shadow=False):
     require(gate(repo, sha, allow_shadow=allow_shadow) == "local", "no complete local gate")
 
 
+def evidence(repo):
+    """Read atomic worker records without taking the poll lock. No logs, identities or source."""
+    rows = []
+    for path in sorted(STATE.glob("*.json")):
+        record = json.loads(path.read_text())
+        if (record.get("repo") != repo or record.get("mode") not in ("shadow", "local")
+                or record.get("blob") not in (PICKDECK_APP, FLUTTER)):
+            continue
+        for key, result in record["results"].items():
+            if (not key.isdecimal() or not result.get("allowed") or not result.get("tests")
+                    or result.get("state") not in ("success", "failure") or not result.get("tree")
+                    or result.get("unavailable") or result.get("base") != record["sha"]
+                    or not result_runner_matches(record, result)):
+                continue
+            rows.append(dict(repo=repo, number=int(key), head=result["sha"], base=result["base"],
+                             tree=result["tree"], blob=record["blob"], state=result["state"],
+                             checked=int(result["checked"] * 1000), tests=result["tests"]))
+    return rows
+
+
+def announce_poll():
+    # A local dashboard can watch this event. A missing observer must never hold up CI.
+    try:
+        save(STATE / "poll.completed", {"at": int(time.time())})
+    except OSError:
+        print("Could not record the poll time", file=sys.stderr)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("evidence", help="print current per-test receipts for one repository").add_argument("repo")
     for name in ("test", "test-ref", "track", "disable", "green", "gate", "status", "rollback", "poll", "retry", "prepare"):
         sub = commands.add_parser(name)
         if name == "retry":
@@ -1987,6 +2179,9 @@ def main():
     os.umask(0o077)
     STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
     require(not STATE.is_symlink() and STATE.stat().st_mode & 0o077 == 0, "unsafe CI state directory")
+    if args.command == "evidence":
+        print(json.dumps(evidence(args.repo), sort_keys=True))
+        return
     if args.command == "gate":
         print(gate(args.repo, args.sha, allow_shadow=args.allow_shadow))
         return
@@ -2011,7 +2206,11 @@ def main():
         elif args.command == "disable":
             enroll(args.repo, args.workflow, args.apply)
         else:
-            batch(args)
+            try:
+                batch(args)
+            finally:
+                if args.command == "poll":
+                    announce_poll()
 
 
 if __name__ == "__main__":
