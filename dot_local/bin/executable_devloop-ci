@@ -925,7 +925,7 @@ def flutter_receipt(stream, code, diagnostics=None):
     expected = success = None
     suites, groups, remaining, tests, results = {}, {}, {}, {}, {}
     errors, hooks = set(), set()
-    names = {}
+    names, prints, disk = {}, {}, set()
     try:
         while line := stream.readline(256 * 1024):
             check(line.endswith(b"\n"))
@@ -975,15 +975,23 @@ def flutter_receipt(stream, code, diagnostics=None):
             elif kind in ("testDone", "error", "print"):
                 tid = identifier(event["testID"])
                 check(tid in tests)
-                if kind == "error":
+                if kind == "print" and code == 1 and diagnostics is not None:
+                    # Widget failures carry the cause on the print channel before
+                    # an opaque error. Only classify messages from the failing test.
+                    message = event.get("message", "")
+                    check(isinstance(message, str))
+                    prints[tid] = (prints.get(tid, "") + message[:2048] + "\n")[-2048:]
+                    if is_infra_oom_or_disk(code, line):
+                        disk.add(tid)
+                elif kind == "error":
                     errors.add(tid)  # Errors can arrive even after a successful testDone.
                     if code == 1 and diagnostics is not None:
                         # The first error may be followed by thousands of passing tests.
                         # Retain bounded diagnostics for the private log, not the evidence.
                         if len(diagnostics) < 8:
-                            entry = [names[tid], event.get("error", ""), event.get("stackTrace", "")]
+                            entry = [names[tid], prints.get(tid, ""), event.get("error", ""), event.get("stackTrace", "")]
                             diagnostics.append(json.dumps(entry, ensure_ascii=False).encode(errors="replace")[:4096])
-                        if is_infra_oom_or_disk(code, line) and b"ENOSPC" not in diagnostics:
+                        if (tid in disk or is_infra_oom_or_disk(code, line)) and b"ENOSPC" not in diagnostics:
                             diagnostics.append(b"ENOSPC")
                 elif kind == "testDone":
                     result, hidden, skipped = event["result"], event["hidden"], event["skipped"]

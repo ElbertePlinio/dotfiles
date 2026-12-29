@@ -951,6 +951,21 @@ class Routing(unittest.TestCase):
             self.assertTrue(receipt["tests"]["complete"])
             self.assertNotIn("group caf", json.dumps(receipt))
             self.assertNotIn("No space left", json.dumps(receipt))
+            for extra in (0, 300):
+                widget = self.flutter_stream("failure")
+                widget[6]["group"]["testCount"] += extra
+                widget[-3]["error"] = "Test failed. See exception logs above."
+                widget.insert(-3, dict(type="print", testID=3, message="FileSystemException: No space left on device"))
+                if extra:
+                    widget[-1:-1] = failed[-601:-1]
+                with self.assertRaises(ci["Lost"]):
+                    run(self.flutter_bytes(widget), 1)
+                self.assertTrue(receipt["tests"]["complete"])
+                self.assertIn("No space left", (self.root / "logs/app.log").read_text())
+                self.assertNotIn("No space left", json.dumps(receipt))
+            widget[11]["testID"] = 4  # This message belongs to another test.
+            with self.assertRaisesRegex(ValueError, "worker failed"):
+                run(self.flutter_bytes(widget), 1)
             with self.assertRaisesRegex(ValueError, "zero-work"):
                 run(b"0 tests ran")
             with patch.dict(module, FLUTTER_REPORT_BYTES=200):
