@@ -946,7 +946,8 @@ with f.ThreadPoolExecutor(1) as pool:
 
     def test_test_ref_emits_receipt_and_shadow_gate_requires_complete_workflow_set(self):
         base, head, tree = "a" * 40, "b" * 40, "c" * 40
-        def fake_verify(info, pull, receipt):
+        def fake_verify(info, pull, receipt, local_repo_dir=None, trusted=None):
+            self.assertIs(trusted, False)
             receipt.update(platform="linux", mac_fallback=True, worker="t3-boat-vm-2", duration_s=1.2)
             return tree
         with patch.dict(module, verify=fake_verify, fingerprint=lambda *a, **kw: "fp-1"):

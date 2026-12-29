@@ -266,6 +266,85 @@ class DevloopLandTests(unittest.TestCase):
         self.assertEqual(res_drop["action"], "recovered_after_push_error")
         self.assertEqual(conn.execute("SELECT status FROM items WHERE id = 'it-4'").fetchone()["status"], "landed")
 
+    def test_r3_regressions_batch_revert_no_flipflop_immutable_order_and_no_empty_green(self):
+        conn = land["connect_db"](self.state)
+        self.addCleanup(conn.close)
+        # 1. O-S28: repo with NO configured workflows resolves to landed_unverified and NEVER writes a green receipt!
+        s_u = self.make_commit("unv", "pkg/u.py", "u = 1\n", "feat: u")
+        git(self.work, "push", "origin", f"{s_u}:refs/heads/main")
+        conn.execute(
+            """INSERT INTO items (id, repo, base, mode, head_sha, land_ref, intent, tier, core_solo,
+               loosened_gate, touches_state, requires_macos, files_json, review_json, status, landed_sha, landed_at, created_at, updated_at)
+               VALUES ('u-1', 'ElbertePlinio/nowf', 'main', 'envelope-mq', ?, 'refs/land/u', 'u', 'T1', 0, 0, 0, 0, '["pkg/u.py"]', '{}', 'landed', ?, 10.0, 10.0, 10.0)""",
+            (s_u, s_u),
+        )
+        conn.commit()
+        empty_pol = dict(mode="envelope-mq", base="main", remote="origin", checkout=str(self.work),
+                         tier1_workflows=[], tier2_workflows=[], auto_revert_tier2=True)
+        res_u = land["drain_tier2"](conn, "ElbertePlinio/nowf", empty_pol, lambda *a: (True, False, []), state_dir=self.state)
+        self.assertEqual(res_u["results"][0]["action"], "landed_unverified")
+        with self.assertRaisesRegex(ValueError, "no verified green receipt"):
+            land["check_green_receipt"]("ElbertePlinio/nowf", s_u, state_dir=self.state)
+
+        # 2. O-S11 / A-S6: Fetching Tier-1 receipts for A MUST NOT promote B when B later hits infra fault!
+        s_a = self.make_commit("ord-a", "pkg/oa.py", "oa=1\n", "feat: oa")
+        s_b = self.make_commit("ord-b", "pkg/ob.py", "ob=1\n", "feat: ob")
+        for iid, sha, lt in (("ord-a", s_a, 100.0), ("ord-b", s_b, 200.0)):
+            conn.execute(
+                """INSERT INTO items (id, repo, base, mode, head_sha, land_ref, intent, tier, core_solo,
+                   loosened_gate, touches_state, requires_macos, files_json, review_json, status, landed_sha, landed_at, created_at, updated_at)
+                   VALUES (?, 'ElbertePlinio/ord', 'main', 'envelope-mq', ?, 'refs/land/x', 'x', 'T1', 0, 0, 0, 0, '["pkg/x.py"]', '{}', 'landed', ?, ?, ?, ?)""",
+                (iid, sha, sha, lt, lt, lt),
+            )
+        conn.commit()
+        ord_pol = dict(mode="envelope-mq", base="main", remote="origin", checkout=str(self.work),
+                       tier1_workflows=["check.yml"], tier2_workflows=["app.yml"], auto_revert_tier2=True)
+
+        def ord_ver(repo, sha, wfs):
+            if sha == s_b:
+                return False, True, []  # B hits transient infra error
+            return True, False, [{"workflow": w, "state": "success", "platform": "linux"} for w in wfs]
+
+        land["drain_tier2"](conn, "ElbertePlinio/ord", ord_pol, ord_ver, state_dir=self.state)
+        st_ord = {r["id"]: r["status"] for r in conn.execute("SELECT id, status FROM items WHERE repo = 'ElbertePlinio/ord'").fetchall()}
+        self.assertEqual(st_ord, {"ord-a": "promoted", "ord-b": "landed"})
+
+        # 3. O-S11b / A-S27: Batch [bad, good] reverts ENTIRE batch back to batch_base_sha, AND failing auto-revert freezes lane!
+        base_before = git(self.work, "rev-parse", "origin/main")
+        s_bad = self.make_commit("b-bad", "pkg/bad.py", "bad=1\n", "feat: bad")
+        s_good = self.make_commit("b-good", "pkg/good.py", "good=1\n", "feat: good")
+        chain = land["compose_linear_chain"](self.work, base_before, [
+            dict(id="b1", head_sha=s_bad, intent="feat: bad"),
+            dict(id="b2", head_sha=s_good, intent="feat: good"),
+        ])
+        git(self.work, "push", "origin", f"{chain[-1][1]}:refs/heads/main")
+        conn.execute(
+            """INSERT INTO items (id, repo, base, mode, head_sha, land_ref, intent, tier, core_solo,
+               loosened_gate, touches_state, requires_macos, files_json, review_json, batch_id, batch_base_sha, is_batch_tip, status, landed_sha, landed_at, created_at, updated_at)
+               VALUES ('b1', 'ElbertePlinio/bat', 'main', 'direct-cas', ?, 'refs/local/b1', 'bad', 'T1', 0, 0, 0, 0, '["pkg/bad.py"]', '{}', 'batch-1', ?, 0, 'landed_batched', ?, 10.0, 10.0, 10.0)""",
+            (s_bad, base_before, chain[0][1]),
+        )
+        conn.execute(
+            """INSERT INTO items (id, repo, base, mode, head_sha, land_ref, intent, tier, core_solo,
+               loosened_gate, touches_state, requires_macos, files_json, review_json, batch_id, batch_base_sha, is_batch_tip, status, landed_sha, landed_at, created_at, updated_at)
+               VALUES ('b2', 'ElbertePlinio/bat', 'main', 'direct-cas', ?, 'refs/local/b2', 'good', 'T1', 0, 0, 0, 0, '["pkg/good.py"]', '{}', 'batch-1', ?, 1, 'landed', ?, 11.0, 11.0, 11.0)""",
+            (s_good, base_before, chain[1][1]),
+        )
+        conn.commit()
+        bat_pol = dict(mode="direct-cas", base="main", remote="origin", checkout=str(self.work),
+                       tier1_workflows=["check.yml"], tier2_workflows=["app.yml"], auto_revert_tier2=True)
+        rev_out = land["handle_tier2_result"](conn, "ElbertePlinio/bat", "main", chain[1][1], [], [], False, bat_pol, state_dir=self.state)
+        self.assertEqual(rev_out["action"], "auto_revert_queued")
+        # Verify BOTH bad.py AND good.py are removed in the revert commit!
+        rev_files = set(git(self.work, "ls-tree", "-r", "--name-only", rev_out["revert_sha"]).splitlines())
+        self.assertNotIn("pkg/bad.py", rev_files)
+        self.assertNotIn("pkg/good.py", rev_files)
+        # Verify if the auto-revert commit ITSELF fails Tier-2, it FREEZES the lane instead of flipping back!
+        conn.execute("UPDATE items SET status = 'landed', landed_sha = ? WHERE id = ?", (rev_out["revert_sha"], rev_out["revert_id"]))
+        conn.commit()
+        freeze_out = land["handle_tier2_result"](conn, "ElbertePlinio/bat", "main", rev_out["revert_sha"], [], [], False, bat_pol, state_dir=self.state)
+        self.assertEqual(freeze_out["action"], "frozen")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -430,6 +430,11 @@ def connect_db(state_dir=STATE):
             target_base TEXT,
             target_sha TEXT,
             landed_sha TEXT,
+            landed_at REAL,
+            batch_id TEXT,
+            batch_base_sha TEXT,
+            is_batch_tip INTEGER NOT NULL DEFAULT 1,
+            is_auto_revert INTEGER NOT NULL DEFAULT 0,
             reason TEXT,
             created_at REAL NOT NULL,
             updated_at REAL NOT NULL
@@ -455,10 +460,17 @@ def connect_db(state_dir=STATE):
     """)
     # Safe additive schema migration for existing DBs
     cols = {r["name"] for r in conn.execute("PRAGMA table_info(items)").fetchall()}
-    if "infra_retries" not in cols:
-        conn.execute("ALTER TABLE items ADD COLUMN infra_retries INTEGER NOT NULL DEFAULT 0")
-    if "tier1_receipts_json" not in cols:
-        conn.execute("ALTER TABLE items ADD COLUMN tier1_receipts_json TEXT NOT NULL DEFAULT '[]'")
+    for col, spec in (
+        ("infra_retries", "INTEGER NOT NULL DEFAULT 0"),
+        ("tier1_receipts_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ("landed_at", "REAL"),
+        ("batch_id", "TEXT"),
+        ("batch_base_sha", "TEXT"),
+        ("is_batch_tip", "INTEGER NOT NULL DEFAULT 1"),
+        ("is_auto_revert", "INTEGER NOT NULL DEFAULT 0"),
+    ):
+        if col not in cols:
+            conn.execute(f"ALTER TABLE items ADD COLUMN {col} {spec}")
     return conn
 
 
@@ -530,6 +542,7 @@ def check_green_receipt(repo, sha, state_dir=STATE):
     data = json.loads(slug_file.read_text())
     require(data.get("repo") == repo and data.get("sha") == sha,
             f"green receipt mismatch (have {data.get('sha', 'none')[:12]}, want {sha[:12]})")
+    require(bool(data.get("tier1") or data.get("tier2")), "empty green receipt has no workflow evidence")
     return data
 
 
@@ -726,9 +739,10 @@ def recover_publishing(conn, repo, base, repo_dir, remote, state_dir=STATE):
             landed = chk.returncode == 0
         now = time.time()
         if landed:
+            land_status = "landed" if row["is_batch_tip"] else "landed_batched"
             conn.execute(
-                "UPDATE items SET status = 'landed', landed_sha = ?, updated_at = ? WHERE id = ?",
-                (tsha, now, row["id"]),
+                "UPDATE items SET status = ?, landed_sha = ?, landed_at = COALESCE(landed_at, ?), updated_at = ? WHERE id = ?",
+                (land_status, tsha, now, now, row["id"]),
             )
             append_ledger(dict(event="recovered_landed", id=row["id"], repo=repo, base=base,
                                landed_sha=tsha, tier=row["tier"]), state_dir)
@@ -764,37 +778,53 @@ def filter_ready_dependencies(conn, rows, state_dir=STATE, mutate=True):
                                    tier=r["tier"], reason=reason), state_dir)
                 conn.commit()
             continue
-        if dep["status"] in ("landed", "landed_batched", "promoted"):
+        if dep["status"] in ("landed", "landed_batched", "promoted", "noop", "superseded"):
             ready.append(r)
     return ready
 
 
 def ensure_candidate_objects_per_item(repo_dir, remote, items):
-    """Fetch land_ref per item. Returns (ready_items, bounced_items, infra_failed_items)."""
+    """Validate/fetch candidate ref per item. Returns (ready_items, bounced_items, infra_failed_items)."""
     ready, bounced, infra_failed = [], [], []
     for item in items:
+        ref = item["land_ref"]
+        # For published remote refs, verify remote ref still matches head_sha unless explicitly local-only.
+        if ref.startswith("refs/land/"):
+            try:
+                ls = run_cmd("git", "ls-remote", "--refs", remote, ref, cwd=repo_dir, timeout=30)
+            except sp.SubprocessError:
+                infra_failed.append(item)
+                continue
+            except ValueError:
+                infra_failed.append(item)
+                continue
+            if ls:
+                remote_sha = ls.split()[0]
+                if remote_sha != item["head_sha"]:
+                    bounced.append((item, f"remote {ref} SHA mismatch ({remote_sha[:12]} != {item['head_sha'][:12]})"))
+                    continue
+                chk = sp.run(["git", "cat-file", "-e", item["head_sha"] + "^{commit}"],
+                             cwd=repo_dir, stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+                if chk.returncode == 0:
+                    ready.append(item)
+                    continue
+                try:
+                    run_cmd("git", "fetch", "--quiet", remote, ref, cwd=repo_dir, timeout=60)
+                    fetched = run_cmd("git", "rev-parse", "FETCH_HEAD", cwd=repo_dir, timeout=30)
+                    if fetched != item["head_sha"]:
+                        bounced.append((item, f"remote {ref} SHA mismatch ({fetched[:12]} != {item['head_sha'][:12]})"))
+                    else:
+                        ready.append(item)
+                except (ValueError, sp.SubprocessError):
+                    infra_failed.append(item)
+                continue
+        # Fallback for local-only objects (e.g. --no-push-ref or watchdog auto-revert commits).
         chk = sp.run(["git", "cat-file", "-e", item["head_sha"] + "^{commit}"],
                      cwd=repo_dir, stdout=sp.DEVNULL, stderr=sp.DEVNULL)
         if chk.returncode == 0:
             ready.append(item)
-            continue
-        try:
-            run_cmd("git", "fetch", "--quiet", remote, item["land_ref"], cwd=repo_dir, timeout=60)
-            fetched = run_cmd("git", "rev-parse", "FETCH_HEAD", cwd=repo_dir, timeout=30)
-        except ValueError as exc:
-            stderr = (getattr(exc, "stderr", "") or str(exc)).lower()
-            if "couldn't find remote ref" in stderr or "not found" in stderr or "invalid refspec" in stderr:
-                bounced.append((item, f"missing remote ref {item['land_ref']}"))
-            else:
-                infra_failed.append(item)
-            continue
-        except sp.SubprocessError:
-            infra_failed.append(item)
-            continue
-        if fetched != item["head_sha"]:
-            bounced.append((item, f"remote {item['land_ref']} SHA mismatch ({fetched[:12]} != {item['head_sha'][:12]})"))
         else:
-            ready.append(item)
+            bounced.append((item, f"missing candidate object and remote ref {ref}"))
     return ready, bounced, infra_failed
 
 
@@ -937,6 +967,8 @@ def drain_direct_cas(conn, repo, policy, verify_chain_fn, state_dir=STATE, obser
 
     parked_ids = fetch_parked + record_infra_faults(infra_failed)
 
+    noop_ids = []
+    bounced_ids = [i["id"] for i, _ in fetch_bounced]
     for item, reason in bounced:
         status_val = "noop" if reason.startswith("no-op:") else "bounced"
         conn.execute(
@@ -948,6 +980,9 @@ def drain_direct_cas(conn, repo, policy, verify_chain_fn, state_dir=STATE, obser
                 "INSERT INTO outcomes (repo, item_id, outcome, strategy, duration_s, recorded_at) VALUES (?, ?, ?, ?, ?, ?)",
                 (repo, item["id"], "bounced", strategy, dur, now),
             )
+            bounced_ids.append(item["id"])
+        else:
+            noop_ids.append(item["id"])
         append_ledger(dict(event=status_val, id=item["id"], repo=repo, base=base,
                            tier=item["tier"], reason=reason[:300]), state_dir)
 
@@ -955,14 +990,15 @@ def drain_direct_cas(conn, repo, policy, verify_chain_fn, state_dir=STATE, obser
     if clean:
         require(len(verified_chain) == len(clean), "missing verified commit chain")
         final_sha = verified_chain[-1][1]
-        # Bind Tier-1 receipts ONLY to the exact verified tip SHA (never intermediate batch commits!).
+        batch_id = "batch-" + secrets.token_hex(6)
+        # Bind Tier-1 receipts, batch_id, batch_base_sha, and is_batch_tip BEFORE remote push!
         for idx, (item_id, csha, _) in enumerate(verified_chain):
-            is_tip = (idx == len(verified_chain) - 1)
+            is_tip = 1 if idx == len(verified_chain) - 1 else 0
             rec_json = json.dumps(verified_receipts) if is_tip else "[]"
             conn.execute(
                 "UPDATE items SET status = 'publishing', target_base = ?, target_sha = ?, "
-                "tier1_receipts_json = ?, updated_at = ? WHERE id = ?",
-                (base_sha, csha, rec_json, now, item_id),
+                "batch_id = ?, batch_base_sha = ?, is_batch_tip = ?, tier1_receipts_json = ?, updated_at = ? WHERE id = ?",
+                (base_sha, csha, batch_id, base_sha, is_tip, rec_json, now, item_id),
             )
         conn.commit()
         try:
@@ -972,7 +1008,7 @@ def drain_direct_cas(conn, repo, policy, verify_chain_fn, state_dir=STATE, obser
             post_landed = []
             for (cid, _, _) in verified_chain:
                 row_st = conn.execute("SELECT status FROM items WHERE id = ?", (cid,)).fetchone()
-                if row_st is not None and row_st["status"] == "landed":
+                if row_st is not None and row_st["status"] in ("landed", "landed_batched"):
                     post_landed.append(cid)
             if post_landed:
                 return dict(action="recovered_after_push_error", strategy=strategy, landed=post_landed)
@@ -980,11 +1016,10 @@ def drain_direct_cas(conn, repo, policy, verify_chain_fn, state_dir=STATE, obser
 
         for idx, ((item_id, csha, tree_sha), item) in enumerate(zip(verified_chain, clean)):
             is_tip = (idx == len(verified_chain) - 1)
-            # Intermediate commits in a batch wait on the verified tip's promotion ('landed_batched').
             land_status = "landed" if is_tip else "landed_batched"
             conn.execute(
-                "UPDATE items SET status = ?, landed_sha = ?, updated_at = ? WHERE id = ?",
-                (land_status, csha, now, item_id),
+                "UPDATE items SET status = ?, landed_sha = ?, landed_at = ?, updated_at = ? WHERE id = ?",
+                (land_status, csha, now + idx * 1e-6, now, item_id),
             )
             conn.execute(
                 "INSERT INTO outcomes (repo, item_id, outcome, strategy, duration_s, recorded_at) VALUES (?, ?, ?, ?, ?, ?)",
@@ -992,8 +1027,8 @@ def drain_direct_cas(conn, repo, policy, verify_chain_fn, state_dir=STATE, obser
             )
             append_ledger(dict(
                 event="landed", id=item_id, repo=repo, base=base, base_sha=base_sha,
-                landed_sha=csha, tree_sha=tree_sha, verified_tip=is_tip, tier=item["tier"],
-                issue=item["issue_number"], strategy=strategy, review=item["review"],
+                landed_sha=csha, tree_sha=tree_sha, batch_id=batch_id, verified_tip=is_tip,
+                tier=item["tier"], issue=item["issue_number"], strategy=strategy, review=item["review"],
             ), state_dir)
             landed_ids.append(item_id)
             sp.run(["git", "push", "--quiet", remote, f":{item['land_ref']}"], cwd=repo_dir,
@@ -1001,14 +1036,14 @@ def drain_direct_cas(conn, repo, policy, verify_chain_fn, state_dir=STATE, obser
 
     conn.commit()
     return dict(action="drained", strategy=strategy, landed=landed_ids,
-                bounced=[i["id"] for i, _ in (fetch_bounced + bounced)],
+                bounced=bounced_ids, noop=noop_ids,
                 deferred=[i["id"] for i in deferred],
                 requeued=[i["id"] for i in infra_failed if i["id"] not in parked_ids],
                 parked=parked_ids)
 
 
 def handle_tier2_result(conn, repo, base, sha, tier1_receipts, tier2_receipts, passed, policy, state_dir=STATE):
-    """Promote refs/devloop/green on full pass, auto-revert safe T0/T1 in direct-cas, or freeze lane."""
+    """Promote refs/devloop/green on verified pass, revert entire failed batch safely, or freeze lane."""
     now = time.time()
     item = conn.execute(
         "SELECT * FROM items WHERE repo = ? AND base = ? AND landed_sha = ?",
@@ -1018,8 +1053,9 @@ def handle_tier2_result(conn, repo, base, sha, tier1_receipts, tier2_receipts, p
         req_mac = bool(item["requires_macos"]) if item else False
         all_receipts = list(tier1_receipts) + list(tier2_receipts)
         expected = list(policy["tier1_workflows"]) + list(policy["tier2_workflows"])
-        if expected:
-            check_receipt_invariants(all_receipts, expected, requires_macos=req_mac)
+        # Fail closed: NEVER write a green receipt with zero workflow evidence!
+        require(bool(expected), "cannot write green receipt without configured workflows")
+        check_receipt_invariants(all_receipts, expected, requires_macos=req_mac)
         write_green_receipt(repo, sha, tier1_receipts, tier2_receipts, state_dir)
         conn.execute(
             """INSERT INTO lanes (repo, base, paused, paused_reason, last_green_sha, updated_at)
@@ -1027,21 +1063,34 @@ def handle_tier2_result(conn, repo, base, sha, tier1_receipts, tier2_receipts, p
                ON CONFLICT(repo, base) DO UPDATE SET last_green_sha = excluded.last_green_sha, updated_at = excluded.updated_at""",
             (repo, base, sha, now),
         )
-        # Promote the verified tip AND any earlier batched commits whose state is contained in sha.
-        conn.execute(
-            "UPDATE items SET status = 'promoted', updated_at = ? "
-            "WHERE repo = ? AND base = ? AND status IN ('landed', 'landed_batched') AND updated_at <= ?",
-            (now, repo, base, item["updated_at"] if item else now),
-        )
+        # Promote strictly this verified item AND its explicit batch members (never unrelated later items!).
+        if item:
+            if item["batch_id"]:
+                conn.execute(
+                    "UPDATE items SET status = 'promoted', updated_at = ? WHERE repo = ? AND base = ? AND batch_id = ? AND status IN ('landed', 'landed_batched')",
+                    (now, repo, base, item["batch_id"]),
+                )
+            else:
+                conn.execute("UPDATE items SET status = 'promoted', updated_at = ? WHERE id = ?", (now, item["id"]))
         append_ledger(dict(event="promoted_green", repo=repo, base=base, sha=sha), state_dir)
         conn.commit()
         return dict(action="promoted", sha=sha)
 
-    # Freeze lane for T2/state commits OR non-direct-cas repos (never orphan a direct-cas revert in MQ repos!).
+    # NEVER auto-revert an auto-revert (prevents infinite flip-flop!), T2/state commits, or non-direct-cas repos!
+    is_revert_itself = bool(item and (item["is_auto_revert"] or item["id"].startswith("rev-")))
     is_t2_or_state = (not item) or (item["tier"] == "T2") or bool(item["touches_state"])
     is_direct = policy.get("mode") == "direct-cas"
-    if is_t2_or_state or not is_direct or not policy.get("auto_revert_tier2", True):
-        reason = f"tier2 failure on {'T2/state' if is_t2_or_state else ('envelope-mq' if not is_direct else 'non-auto-revert')} commit {sha[:12]}"
+    # If this item is a batch tip, check if any batch member touched state/T2.
+    batch_has_state = False
+    if item and item["batch_id"]:
+        row_s = conn.execute(
+            "SELECT 1 FROM items WHERE batch_id = ? AND (tier = 'T2' OR touches_state = 1) LIMIT 1",
+            (item["batch_id"],),
+        ).fetchone()
+        batch_has_state = row_s is not None
+    if is_revert_itself or is_t2_or_state or batch_has_state or not is_direct or not policy.get("auto_revert_tier2", True):
+        why = "auto-revert-failure" if is_revert_itself else ("T2/state" if (is_t2_or_state or batch_has_state) else "policy")
+        reason = f"tier2 failure ({why}) on commit {sha[:12]}"
         conn.execute(
             """INSERT INTO lanes (repo, base, paused, paused_reason, updated_at)
                VALUES (?, ?, 1, ?, ?)
@@ -1056,10 +1105,11 @@ def handle_tier2_result(conn, repo, base, sha, tier1_receipts, tier2_receipts, p
     require(bool(repo_dir) and Path(repo_dir).exists(), "missing checkout for auto-revert")
     run_cmd("git", "fetch", "--quiet", policy["remote"], f"refs/heads/{base}", cwd=repo_dir, timeout=60)
     revert_id = "rev-" + secrets.token_hex(6)
-    parent_sha = run_cmd("git", "rev-parse", f"{sha}^", cwd=repo_dir)
+    # Revert the ENTIRE batch back to batch_base_sha (or sha^ for solo) so a bad earlier commit in the batch is removed!
+    revert_target_base = (item["batch_base_sha"] if item and item["batch_base_sha"] else run_cmd("git", "rev-parse", f"{sha}^", cwd=repo_dir))
     live = remote_head(repo_dir, policy["remote"], base)
     try:
-        revert_tree = run_cmd("git", "merge-tree", "--write-tree", "--merge-base", sha, live, parent_sha, cwd=repo_dir).splitlines()[0].strip()
+        revert_tree = run_cmd("git", "merge-tree", "--write-tree", "--merge-base", sha, live, revert_target_base, cwd=repo_dir).splitlines()[0].strip()
         require(re.fullmatch("[a-f0-9]{40}", revert_tree) is not None, "auto-revert conflict")
     except ValueError as exc:
         reason = f"auto-revert conflict for {sha[:12]}: {exc}"
@@ -1072,39 +1122,44 @@ def handle_tier2_result(conn, repo, base, sha, tier1_receipts, tier2_receipts, p
         conn.commit()
         return dict(action="frozen", sha=sha, reason=reason)
     revert_sha = run_cmd("git", "commit-tree", revert_tree, "-p", live, "-m", f"revert: auto-revert {sha[:12]} after Tier-2 failure", cwd=repo_dir)
-    land_ref = f"refs/land/{revert_id}"
+    land_ref = f"refs/local/{revert_id}"
     conn.execute(
         """INSERT INTO items (id, repo, base, mode, head_sha, land_ref, intent, tier, core_solo,
-           loosened_gate, touches_state, requires_macos, files_json, review_json, priority, status, created_at, updated_at)
-           VALUES (?, ?, ?, 'direct-cas', ?, ?, ?, 'T1', 1, 0, 0, 0, ?, ?, 0, 'queued', ?, ?)""",
+           loosened_gate, touches_state, requires_macos, files_json, review_json, priority, is_auto_revert, status, created_at, updated_at)
+           VALUES (?, ?, ?, 'direct-cas', ?, ?, ?, 'T1', 1, 0, 0, 0, ?, ?, 0, 1, 'queued', ?, ?)""",
         (revert_id, repo, base, revert_sha, land_ref, f"revert: auto-revert {sha[:12]} after Tier-2 failure",
          item["files_json"], json.dumps({"verdict": "approve", "families": 1, "model": "devloop-land-watchdog"}), now, now),
     )
-    conn.execute("UPDATE items SET status = 'reverted', updated_at = ? WHERE id = ?", (now, item["id"]))
-    # Mark descendants of this bad SHA as superseded so Tier-2 tests the post-revert tip instead of cascading reverts!
+    if item["batch_id"]:
+        conn.execute("UPDATE items SET status = 'reverted', updated_at = ? WHERE batch_id = ?", (now, item["batch_id"]))
+    else:
+        conn.execute("UPDATE items SET status = 'reverted', updated_at = ? WHERE id = ?", (now, item["id"]))
+    # Supersede descendants using immutable landed_at (never mutable updated_at!).
+    item_landed_at = item["landed_at"] or item["updated_at"]
     conn.execute(
         "UPDATE items SET status = 'superseded', updated_at = ? "
-        "WHERE repo = ? AND base = ? AND status = 'landed' AND updated_at > ?",
-        (now, repo, base, item["updated_at"]),
+        "WHERE repo = ? AND base = ? AND status = 'landed' AND COALESCE(landed_at, created_at) > ?",
+        (now, repo, base, item_landed_at),
     )
     conn.execute(
         "INSERT INTO outcomes (repo, item_id, outcome, strategy, duration_s, recorded_at) VALUES (?, ?, 'reverted', 'watchdog', 0, ?)",
         (repo, item["id"], now),
     )
-    append_ledger(dict(event="auto_revert_queued", repo=repo, base=base, bad_sha=sha, revert_id=revert_id), state_dir)
+    append_ledger(dict(event="auto_revert_queued", repo=repo, base=base, bad_sha=sha,
+                       revert_id=revert_id, revert_base=revert_target_base), state_dir)
     conn.commit()
     return dict(action="auto_revert_queued", bad_sha=sha, revert_id=revert_id, revert_sha=revert_sha)
 
 
 def drain_tier2(conn, repo, policy, verify_tier2_fn, state_dir=STATE, observe=False):
-    """Production Tier-2 verifier & green-SHA promoter for landed commits (isolated per item)."""
+    """Production Tier-2 verifier & green-SHA promoter (ordered by immutable landed_at)."""
     base = policy["base"]
     lane = conn.execute("SELECT * FROM lanes WHERE repo = ? AND base = ?", (repo, base)).fetchone()
     if lane and lane["paused"]:
         return dict(action="paused", reason=lane["paused_reason"])
     rows = conn.execute(
         "SELECT * FROM items WHERE repo = ? AND base = ? AND status = 'landed' AND landed_sha IS NOT NULL "
-        "ORDER BY updated_at ASC",
+        "ORDER BY COALESCE(landed_at, created_at) ASC",
         (repo, base),
     ).fetchall()
     if not rows:
@@ -1117,11 +1172,13 @@ def drain_tier2(conn, repo, policy, verify_tier2_fn, state_dir=STATE, observe=Fa
         sha = row["landed_sha"]
         tier1_receipts = json.loads(row["tier1_receipts_json"] or "[]")
         try:
-            # If no local workflows are configured (e.g. GitHub Actions-only public repo), mark promoted cleanly.
+            # No local workflows configured -> mark landed_unverified WITHOUT writing any green receipt!
             if not policy["tier1_workflows"] and not policy["tier2_workflows"]:
-                outcomes.append(handle_tier2_result(conn, repo, base, sha, [], [], True, policy, state_dir))
+                conn.execute("UPDATE items SET status = 'landed_unverified', updated_at = ? WHERE id = ?",
+                             (time.time(), row["id"]))
+                conn.commit()
+                outcomes.append(dict(action="landed_unverified", sha=sha))
                 continue
-            # If an envelope-mq merge landed without Tier-1 receipts, obtain them for the exact merged SHA first!
             missing_t1 = [w for w in policy["tier1_workflows"] if w not in {r.get("workflow") for r in tier1_receipts}]
             if missing_t1:
                 ok_t1, infra_t1, fetched_t1 = verify_tier2_fn(repo, sha, missing_t1)
@@ -1132,8 +1189,9 @@ def drain_tier2(conn, repo, policy, verify_tier2_fn, state_dir=STATE, observe=Fa
                     outcomes.append(handle_tier2_result(conn, repo, base, sha, tier1_receipts, [], False, policy, state_dir))
                     break
                 tier1_receipts = tier1_receipts + fetched_t1
-                conn.execute("UPDATE items SET tier1_receipts_json = ?, updated_at = ? WHERE id = ?",
-                             (json.dumps(tier1_receipts), time.time(), row["id"]))
+                # Do NOT touch landed_at or updated_at when caching receipts!
+                conn.execute("UPDATE items SET tier1_receipts_json = ? WHERE id = ?",
+                             (json.dumps(tier1_receipts), row["id"]))
                 conn.commit()
             if not policy["tier2_workflows"]:
                 outcomes.append(handle_tier2_result(conn, repo, base, sha, tier1_receipts, [], True, policy, state_dir))
@@ -1168,18 +1226,22 @@ def verify_pr_identity(repo, pr_num, expected_base, expected_head_sha):
 
 
 def repo_has_required_checks(repo, base):
-    """Refuse --auto merge on repos that have zero required status checks or merge queue."""
+    """Return True if repo has required status checks or merge queue; raise on transient non-404 API errors."""
     proc = sp.run(["gh", "api", f"repos/{repo}/branches/{base}/protection/required_status_checks"],
                   capture_output=True, text=True, timeout=20)
     if proc.returncode == 0:
         data = json.loads(proc.stdout)
         if data.get("contexts") or data.get("checks"):
             return True
+    elif "404" not in (proc.stderr or ""):
+        raise RuntimeError(f"transient GitHub API error checking protection: {proc.stderr.strip()[:160]}")
     rproc = sp.run(["gh", "api", f"repos/{repo}/rules/branches/{base}"], capture_output=True, text=True, timeout=20)
     if rproc.returncode == 0:
         rules = json.loads(rproc.stdout)
         if any(r.get("type") in ("required_status_checks", "merge_queue") for r in rules):
             return True
+    elif "404" not in (rproc.stderr or ""):
+        raise RuntimeError(f"transient GitHub API error checking branch rules: {rproc.stderr.strip()[:160]}")
     return False
 
 
@@ -1226,8 +1288,8 @@ def drain_envelope_mq(conn, repo, policy, state_dir=STATE, observe=False):
                     actions.append(dict(id=r["id"], pr=pr_num, status="bounced", reason="identity_mismatch"))
                     continue
                 msha = (pr.get("mergeCommit") or {}).get("oid") or pr["headRefOid"]
-                conn.execute("UPDATE items SET status = 'landed', landed_sha = ?, updated_at = ? WHERE id = ?",
-                             (msha, now, r["id"]))
+                conn.execute("UPDATE items SET status = 'landed', landed_sha = ?, landed_at = ?, updated_at = ? WHERE id = ?",
+                             (msha, now, now, r["id"]))
                 conn.execute("INSERT INTO outcomes (repo, item_id, outcome, strategy, duration_s, recorded_at) VALUES (?, ?, 'landed', 'envelope-mq', 0, ?)",
                              (repo, r["id"], now))
                 append_ledger(dict(event="landed", id=r["id"], repo=repo, base=base, pr=pr_num,
@@ -1247,6 +1309,11 @@ def drain_envelope_mq(conn, repo, policy, state_dir=STATE, observe=False):
                 conn.commit()
                 actions.append(dict(id=r["id"], pr=pr_num, status="bounced", reason="head_moved"))
             else:
+                # Re-enforce manual-only status on awaiting_owner gate PRs if auto-merge was re-enabled!
+                if r["status"] == "awaiting_owner" and r["loosened_gate"] and pr.get("autoMergeRequest"):
+                    sp.run(["gh", "pr", "merge", str(pr_num), "-R", repo, "--disable-auto"],
+                           capture_output=True, text=True, timeout=30)
+                    append_ledger(dict(event="disabled_re_enabled_automerge", id=r["id"], repo=repo, pr=pr_num), state_dir)
                 actions.append(dict(id=r["id"], pr=pr_num, status=r["status"]))
         except (ValueError, OSError, sp.SubprocessError) as exc:
             actions.append(dict(id=r["id"], pr=pr_num, status="reconcile_error", reason=str(exc)[:200]))
@@ -1308,14 +1375,34 @@ def drain_envelope_mq(conn, repo, policy, state_dir=STATE, observe=False):
                 actions.append(dict(id=r["id"], pr=pr_num, status="enqueued_mq"))
             else:
                 actions.append(dict(id=r["id"], pr=pr_num, status="waiting", detail=proc.stderr.strip()[:200]))
-        except (ValueError, OSError, sp.SubprocessError) as exc:
-            # Isolate per-item error so one bad PR never jams Tier-2 or other repos!
-            conn.execute("UPDATE items SET status = 'bounced', reason = ?, updated_at = ? WHERE id = ?",
-                         (str(exc)[:400], time.time(), r["id"]))
-            append_ledger(dict(event="bounced", id=r["id"], repo=repo, base=base, pr=pr_num,
-                               reason=str(exc)[:300]), state_dir)
+        except (RuntimeError, OSError, sp.SubprocessError) as exc:
+            # Transient GitHub API / network error -> bounded infra retry, NEVER permanent bounce!
+            tries = int(r["infra_retries"] or 0) + 1
+            if tries >= MAX_INFRA_RETRIES:
+                conn.execute("UPDATE items SET status = 'parked', infra_retries = ?, reason = ?, updated_at = ? WHERE id = ?",
+                             (tries, f"parked after {tries} transient MQ errors: {str(exc)[:200]}", time.time(), r["id"]))
+                actions.append(dict(id=r["id"], pr=pr_num, status="parked"))
+            else:
+                conn.execute("UPDATE items SET infra_retries = ?, updated_at = ? WHERE id = ?", (tries, time.time(), r["id"]))
+                actions.append(dict(id=r["id"], pr=pr_num, status="infra_retry", reason=str(exc)[:200]))
             conn.commit()
-            actions.append(dict(id=r["id"], pr=pr_num, status="bounced", reason=str(exc)[:200]))
+        except ValueError as exc:
+            msg = str(exc)
+            # Treat HTTP 5xx / gh transport failures as transient infra retries instead of permanent bounce.
+            if msg.startswith("gh ") and any(tok in msg for tok in ("502", "503", "504", "500", "timed out", "connection")):
+                tries = int(r["infra_retries"] or 0) + 1
+                status_next = "parked" if tries >= MAX_INFRA_RETRIES else "queued"
+                conn.execute("UPDATE items SET status = ?, infra_retries = ?, updated_at = ? WHERE id = ?",
+                             (status_next, tries, time.time(), r["id"]))
+                conn.commit()
+                actions.append(dict(id=r["id"], pr=pr_num, status="infra_retry" if status_next == "queued" else "parked"))
+                continue
+            conn.execute("UPDATE items SET status = 'bounced', reason = ?, updated_at = ? WHERE id = ?",
+                         (msg[:400], time.time(), r["id"]))
+            append_ledger(dict(event="bounced", id=r["id"], repo=repo, base=base, pr=pr_num,
+                               reason=msg[:300]), state_dir)
+            conn.commit()
+            actions.append(dict(id=r["id"], pr=pr_num, status="bounced", reason=msg[:200]))
 
     return dict(action="mq_drained", results=actions)
 

@@ -956,7 +956,7 @@ def collect_coverage(argv, source, revision):
                                 break
             except (tarfile.TarError, OSError, EOFError):
                 non_empty_lcov = False
-        if valid and 0 <= result.returncode < 124 and (result.returncode != 0 or non_empty_lcov):
+        if valid and non_empty_lcov and 0 <= result.returncode < 124:
             os.replace(output.name, STATE / f"coverage-{revision}.tar.gz")
         worker_passed(result.returncode)
         require(valid, "missing or oversized coverage archive")
@@ -1051,6 +1051,9 @@ def ensure_worker_cache(repo=None, trusted=False):
         f"    used=$(du -sm {CACHE_DIR} 2>/dev/null | awk '{{print $1}}'); "
         f"    [ \"${{used:-0}}\" -le {CACHE_MAX_MIB} ] && break; "
         f"  done; "
+        f"  if [ \"${{used:-0}}\" -gt {CACHE_MAX_MIB} ]; then "
+        f"    flock -nx \"{bucket_dir}/.inuse\" sh -c 'rm -rf \"$1\"/*/*' _ \"{bucket_dir}\" 2>/dev/null || true; "
+        f"  fi; "
         f"fi) 9>{CACHE_DIR}/.lock"
     )
     try:
@@ -1196,9 +1199,12 @@ def checkout(directory, info, pull, local_repo_dir=None):
         if sp.run(["git", "cat-file", "-e", ref + "^{commit}"], cwd=directory, stderr=sp.DEVNULL).returncode != 0
     ]
     if missing_refs:
-        git("-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential",
-            "fetch", "--quiet", "--no-tags", *(["--depth=2"] if not pull else []),
-            "https://github.com/" + info["repo"] + ".git", *missing_refs)
+        try:
+            git("-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential",
+                "fetch", "--quiet", "--no-tags", *(["--depth=2"] if not pull else []),
+                "https://github.com/" + info["repo"] + ".git", *missing_refs)
+        except ValueError as exc:
+            raise Unprepared(f"git fetch failed ({getattr(exc, 'code', 'err')})") from exc
     if pull:
         revision = git("merge-tree", "--write-tree", *refs)
     # Unlike rev-parse, this prints nothing for a missing file. Exit 128 stays a fault of this PC.
@@ -1848,10 +1854,15 @@ def batch(args):
     require(not failed, f"{failed} workflow(s) need attention")
 
 
+RELEASE_ONLY_WORKFLOWS = frozenset({
+    "release.yml", "release.yaml", "release-ata.yml", "release-panteao.yml",
+    "release-rust-cache.yml", "publish.yml", "publish.yaml", "refresh-update-manifest.yml",
+})
+
+
 def is_release_only_workflow(filename):
-    """Explicitly identify release/publish workflows (never skip test workflows like pre-release-tests.yml)."""
-    low = filename.lower()
-    return bool(re.fullmatch(r"(?:release(?:-[a-z0-9._-]+)?|publish(?:-[a-z0-9._-]+)?)\.ya?ml", low))
+    """Explicit allowlist of release/publish-only workflows (never skips test workflows like release-tests.yml)."""
+    return filename.lower() in RELEASE_ONLY_WORKFLOWS
 
 
 def test_ref(repo, workflow, base, head, worker=None, repo_dir=None, as_json=False):
@@ -1869,10 +1880,7 @@ def test_ref(repo, workflow, base, head, worker=None, repo_dir=None, as_json=Fal
             require(host is not None, f"unknown Boat worker: {worker}")
         ctx = use_worker(worker, host) if worker else contextlib.nullcontext()
         with ctx:
-            try:
-                tree = verify(info, pull, receipt, local_repo_dir=repo_dir, trusted=False)
-            except TypeError:
-                tree = verify(info, pull, receipt)
+            tree = verify(info, pull, receipt, local_repo_dir=repo_dir, trusted=False)
             receipt.update(tree=tree, state="success", runner=fingerprint(info))
     except (ValueError, sp.SubprocessError, OSError) as error:
         infra = isinstance(error, (Lost, Unavailable, OSError, sp.TimeoutExpired))
