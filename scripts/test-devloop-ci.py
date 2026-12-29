@@ -1,4 +1,5 @@
 """A GitHub substitute checks the transitions. No network, tokens or Docker."""
+import io
 import json
 import runpy
 import tempfile
@@ -39,6 +40,41 @@ class Routing(unittest.TestCase):
             self.writes.append(json.loads(self.path.read_text())["mode"])
             self.live["state"] = "active" if path.endswith("/enable") else "disabled_manually"
         return self.live
+
+    def test_receipts_exclude_unconfirmed_revisions_and_sensitive_fields(self):
+        tests = dict(version=1, complete=True, cases={"f" * 64: "passed"})
+        job = dict(self.job, mode="shadow", blob=ci["PICKDECK_APP"])
+        row = dict(sha="b" * 40, state="success", checked=123, allowed=True, base=self.sha,
+                   runner="worker", tests=tests, tree="d" * 40, reason="private")
+        ci["save"](self.path, dict(job, results={"main": row, "7": row, "8": dict(row, runner="old"),
+            "9": dict(row, base="c" * 40), "10": dict(row, state="waiting"), "11": dict(row, allowed=False)}))
+        self.assertEqual(ci["evidence"]("pickforge/other"), [])
+        self.assertEqual(ci["evidence"](job["repo"]), [
+            dict(repo=job["repo"], number=7, head=row["sha"], state="success", checked=123000,
+                 tests=tests, tree=row["tree"], base=self.sha, blob=job["blob"])])
+        ci["announce_poll"]()
+        self.assertEqual(set(json.loads((self.root / "poll.completed").read_text())), {"at"})
+
+    def test_queue_preserves_hosted_checks_and_rejects_policy_drift(self):
+        prefix = "repos/pickforge/pickforge-platform"
+        checks = ["check", "Gitleaks", "Dependency audit"]
+        branch = dict(name="main", protection=dict(required_status_checks=dict(
+            contexts=checks, checks=[dict(context=c) for c in checks])))
+        source = dict(id=9, source_type="Repository", source=prefix[6:], target="branch", enforcement="active")
+        active = [dict(type="merge_queue", ruleset_id=9, ruleset_source_type="Repository")]
+        definition = dict(conditions=dict(ref_name=dict(include=["~DEFAULT_BRANCH"], exclude=[])),
+                          rules=[dict(type="merge_queue", parameters=dict(grouping_strategy="ALLGREEN"))])
+        self.pages.side_effect = lambda route: ([branch] if "protected=true" in route else
+                                                [source] if "rulesets?" in route else active)
+        with patch.dict(module, api=lambda path: definition):
+            job = dict(self.job, blob=ci["FLUTTER"])
+            ci["check_protection"](job, prefix)
+            for key, other in [("rules", []), ("bypass_actors", [{}]), ("conditions", {})]:
+                with patch.dict(definition, {key: other}), self.assertRaises(ValueError):
+                    ci["check_protection"](job, prefix)
+            active.append(dict(type="pull_request"))
+            with self.assertRaises(ValueError):
+                ci["check_protection"](job, prefix)
 
     def test_only_switch_after_real_result_and_restore_only_this_target(self):
         with patch.dict(module, verify=Mock(side_effect=ValueError("failed"))):
@@ -115,6 +151,72 @@ class Routing(unittest.TestCase):
             self.assertEqual(call.call_args_list[1].args, ("t3-workers", "start", "boat"))
             self.assertEqual(call.call_count, 4)
             prepare.assert_called_once_with()
+
+    def test_secondary_boat_sizes_cold_build_and_reuses_warm_images(self):
+        host = "test-boat"
+        images = dict(audit="sha256:" + "a" * 64, rust="sha256:" + "b" * 64, coverage="sha256:" + "c" * 64)
+
+        def build():
+            self.assertEqual(ci["limits"](ci["BUILD_SIZE"]), ["--cpus=2", "--memory=2048m"])
+            ci["save"](ci["images_manifest_path"](), images)
+
+        class Guard:
+            # A recursive acquisition should fail the test immediately instead of hanging the suite.
+            def __enter__(self):
+                if not lock.acquire(blocking=False):
+                    raise AssertionError("recursive worker lock")
+
+            def __exit__(self, *_):
+                lock.release()
+
+        prepare = Mock(side_effect=build)
+        workers = [{"name": "boat-2", "sshHost": host}]
+        with ci["use_worker"]("boat-2", host), patch.dict(module, configured_boat_workers=lambda: workers,
+                boat_can_run=Mock(return_value=True), capacity=ci["capacity"], prepare=prepare):
+            for cold in (True, False):
+                call = Mock(side_effect=lambda *args, **_: "2 4294967296" if ".NCPU" in args[-1] else "")
+                with patch.dict(module, worker_states={}, call=call):
+                    state = ci["worker_state"]()
+                    lock, state["lock"] = state["lock"], Guard()
+                    ci["ensure_boat"]()
+                    ci["ensure_boat"]()
+                    self.assertIs(ci["boat_slot"](), state["single"])
+                    self.assertEqual(sum(".NCPU" in c.args[-1] for c in call.call_args_list), 1)
+                    self.assertEqual(any("docker image inspect" in c.args[-1] for c in call.call_args_list), not cold)
+                    prepare.assert_called_once_with()
+
+    def test_busy_worker_defers_until_next_poll_without_displacing_the_owner(self):
+        record = dict(self.job, mode="shadow", results={})
+        worker = Mock(return_value=self.sha)
+        slots = ci["cross_process_worker_lock"]
+        flock = ci["fcntl"].flock
+
+        def verify(*_):
+            with slots("test-boat"):
+                return worker()
+
+        def poll():
+            result = ci["attempt"](record, None, False)
+            record["results"]["main"] = result
+            return result["state"]
+
+        def nonblocking(file, operation):
+            self.assertTrue(operation & ci["fcntl"].LOCK_NB, "unbounded wait for a worker slot")
+            return flock(file, operation)
+
+        with patch.dict(module, verify=verify, boat_waits=[]):
+            with slots("test-boat"):
+                clock = Mock()
+                clock.monotonic.side_effect = [0, 59, 60]
+                with patch.dict(module, time=clock), patch.object(ci["fcntl"], "flock", nonblocking):
+                    self.assertEqual(poll(), "waiting")
+                    clock.sleep.assert_called_once_with(1)
+                worker.assert_not_called()
+                with slots("test-boat", max_slots=2):
+                    self.assertEqual(len(list(self.root.glob("*slot-1.lock"))), 1)
+            self.assertEqual(poll(), "success")
+            self.assertEqual(poll(), "success")
+            worker.assert_called_once_with()
 
     def test_refused_start_blocks_other_jobs_in_the_same_poll(self):
         call = Mock(side_effect=ValueError("not available"))
@@ -426,7 +528,7 @@ class Routing(unittest.TestCase):
             ci["save"](self.root / f"{name}.json", dict(self.job, blob=blob))
         mac, lock, running, most = threading.Event(), threading.Lock(), [], []
 
-        def worker(*_):
+        def worker(*_, **kwargs):
             with lock:
                 running.append(1)
                 most.append(len(running))
@@ -691,6 +793,123 @@ class Routing(unittest.TestCase):
             self.assertEqual(register.called, held)
             self.assertEqual(module["boat_lease"], "l-1" if held else None)
             module["boat_lease"] = None
+
+    def flutter_stream(self, result="success", path="/work/app/test/sub/example_test.dart"):
+        return [
+            dict(type="start", protocolVersion="0.1.1"),
+            dict(type="suite", suite=dict(id=0, path=path)),
+            dict(type="testStart", test=dict(id=1, name="loading", suiteID=0, groupIDs=[])),
+            dict(type="allSuites", count=1),
+            [dict(event="test.startedProcess", params={})],
+            dict(type="testDone", testID=1, result="success", hidden=True, skipped=False),
+            dict(type="group", group=dict(id=2, suiteID=0, parentID=None, testCount=2)),
+            dict(type="testStart", test=dict(id=3, name="group café", suiteID=0, groupIDs=[2])),
+            dict(type="testStart", test=dict(id=4, name="skip", suiteID=0, groupIDs=[2])),
+            dict(type="print", testID=3, message='{"type":"done","success":true}'),
+            dict(type="testDone", testID=4, result="success", hidden=False, skipped=True),
+            *([dict(type="error", testID=3, isFailure=True)] if result != "success" else []),
+            dict(type="testDone", testID=3, result=result, hidden=False, skipped=False),
+            dict(type="done", success=result == "success"),
+        ]
+
+    def flutter_bytes(self, events):
+        return b"".join(json.dumps(event).encode() + b"\n" for event in events)
+
+    def test_flutter_receipts_require_complete_consistent_machine_events(self):
+        def read(events, code=0):
+            return ci["flutter_receipt"](io.BytesIO(self.flutter_bytes(events)), code)
+
+        passed = ci["hashlib"].sha256("test/sub/example_test.dart\ngroup café".encode()).hexdigest()
+        skipped = ci["hashlib"].sha256(b"test/sub/example_test.dart\nskip").hexdigest()
+        events = self.flutter_stream()
+        good = dict(version=1, complete=True, cases={passed: "passed", skipped: "skipped"})
+        self.assertEqual(read(events), good)
+        self.assertEqual(read(self.flutter_stream(path="test/sub/example_test.dart")), good)
+        failed = self.flutter_stream("failure")
+        self.assertEqual(read(failed, 1)["cases"], {passed: "failed", skipped: "skipped"})
+        late = events[:-1] + [dict(type="error", testID=3, isFailure=False), dict(type="done", success=False)]
+        self.assertEqual(read(late, 1)["cases"][passed], "failed")
+        duplicate = self.flutter_stream()
+        duplicate[8]["test"]["name"] = "group café"
+        self.assertEqual(read(duplicate)["cases"], {passed: "ambiguous"})
+
+        bad = dict(version=1, complete=False, cases={})
+        for invalid in (events[1:], events[:-1], events + events, events[:-2] + events[-1:],
+                        events[:3] + events[4:], events[:-1] + events[-2:], events[:-1] + late[-2:],
+                        self.flutter_stream(path="test/../wrong_test.dart"), [dict(type="done", success=True)],
+                        failed, events[:7] + events[8:], events[:-2] + [dict(events[-2], testID=True)] + events[-1:],
+                        events[:8] + events[9:10] + events[11:]):
+            self.assertEqual(read(invalid), bad)
+        for code in (1, 137, 255):
+            self.assertEqual(read(events, code), bad)
+        for raw in (b"all tests passed", b"{", b"\xff", self.flutter_bytes(events) + b"{}"):
+            self.assertEqual(ci["flutter_receipt"](io.BytesIO(raw), 0), bad)
+        with patch.dict(module, FLUTTER_REPORT_BYTES=100):
+            self.assertEqual(read(events), bad)
+
+    def test_flutter_test_ref_and_poll_keep_the_final_worker_report(self):
+        def run(argv, stdout, **kwargs):
+            if argv[0] == "git":
+                stdout.write(b"archive")
+                return Mock(returncode=0)
+            self.assertIn("--machine", argv[-1])
+            self.assertEqual(kwargs["timeout"], 1200 if argv[0] == "tailscale" else 1320)
+            code = next(codes)
+            stdout.write(self.flutter_bytes(self.flutter_stream("failure" if code == 1 else "success")))
+            return Mock(returncode=code)
+
+        with patch.dict(module, ensure_boat=Mock(), require_boat=Mock(), ensure_worker_cache=lambda **_: ([], None),
+                        mac_target=lambda: "user@mac", platform_image=lambda _: "image", checkout=Mock(return_value=self.sha)), \
+                patch("subprocess.run", side_effect=run), patch("builtins.print") as output:
+            for blob, sequence, platform in ((ci["FLUTTER"], [0], "linux"), (ci["PICKDECK_APP"], [0], "macos"),
+                                             (ci["PICKDECK_APP"], [255, 0], "linux")):
+                self.job["blob"] = blob
+                codes = iter(sequence)
+                receipt = ci["test_ref"](self.job["repo"], "ci.yml", self.sha, self.sha, as_json=True)
+                self.assertEqual(receipt, json.loads(output.call_args.args[0]))
+                self.assertEqual(receipt["platform"], platform)
+                self.assertTrue(receipt["tests"]["complete"])
+                self.assertIn("passed", receipt["tests"]["cases"].values())
+                self.assertNotIn("group caf", json.dumps(receipt))
+                codes = iter(sequence[:-1] + [1])
+                result = ci["attempt"](dict(self.job, mode="shadow", results={}), None, False)
+                self.assertEqual(result["state"], "failure")
+                self.assertIn("failed", result["tests"]["cases"].values())
+                self.assertNotIn("passed", result["tests"]["cases"].values())
+            with patch.dict(module, run_container=(step := Mock(side_effect=TypeError("bug")))):
+                with self.assertRaises(TypeError):
+                    ci["verify"](dict(self.job, blob=ci["FLUTTER"]))
+                step.assert_called_once()
+
+    def test_flutter_pipes_isolate_setup_and_keep_exit_status_when_oversized(self):
+        real = ci["sp"].run
+
+        def here(argv, **kwargs):
+            return real(["bash", "-c", argv[-1]], **kwargs)
+
+        def run(data, status=0):
+            self.source.seek(0)
+            self.source.truncate()
+            self.source.write(data)
+            self.source.seek(0)
+            steps = ci["flutter_machine"]("flutter() { cat; return " + str(status) + "; }\necho setup\nflutter test")
+            ci["run_logged"]([], ["bash", "-c", steps], self.source, 10, "app", blob=ci["FLUTTER"], receipt=receipt)
+
+        receipt = {}
+        events = self.flutter_stream()
+        with patch("subprocess.run", side_effect=here):
+            run(self.flutter_bytes(events))
+            self.assertTrue(receipt["tests"]["complete"])
+            events[-2]["skipped"] = True
+            with self.assertRaisesRegex(ValueError, "zero-work"):
+                run(self.flutter_bytes(events))
+            with self.assertRaisesRegex(ValueError, "zero-work"):
+                run(b"0 tests ran")
+            with patch.dict(module, FLUTTER_REPORT_BYTES=200):
+                with self.assertRaisesRegex(ValueError, "worker failed .*7"):
+                    run(b"private" * 50000, 7)
+                self.assertEqual(receipt["tests"], dict(version=1, complete=False, cases={}))
+                self.assertEqual((self.root / "logs/app.log").read_text().strip(), "setup")
 
     def test_mac_runs_the_app_and_only_an_unavailable_mac_falls_back(self):
         blob, boat = ci["PICKDECK_APP"], Mock()
