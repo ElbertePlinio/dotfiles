@@ -410,13 +410,7 @@ class DevloopLandTests(unittest.TestCase):
         )
         self.assertEqual([r["id"] for r in sorted_rows], ["anc", "desc"])
 
-        # 5. N4: Shared transient classifier handles TLS/429/git 502 and ignores PR #1500!
-        self.assertTrue(land["is_transient_error"]("Post https://api.github.com: TLS handshake timeout"))
-        self.assertTrue(land["is_transient_error"]("gh pr view failed (1): HTTP 429 API rate limit exceeded"))
-        self.assertTrue(land["is_transient_error"]("git push failed (128): The requested URL returned error: 502"))
-        self.assertFalse(land["is_transient_error"]("PR #1500 head moved"))
-
-        # 6. S2 / N6: awaiting_owner reconciliation on unprotected PR MUST disable re-enabled auto-merge and verify result!
+        # 5. S2 / N6: awaiting_owner reconciliation on unprotected PR MUST disable re-enabled auto-merge and verify result!
         conn.execute(
             """INSERT INTO items (id, repo, base, mode, head_sha, land_ref, pr_number, intent, tier, core_solo,
                loosened_gate, touches_state, requires_macos, files_json, review_json, status, created_at, updated_at)
@@ -449,6 +443,51 @@ class DevloopLandTests(unittest.TestCase):
             res_mq = land["drain_envelope_mq"](conn, "pickforge/demo", pol_mq, state_dir=self.state)
         self.assertEqual(len(disabled_calls), 1)
         self.assertEqual(res_mq["results"][0]["status"], "awaiting_owner")
+
+    def test_r5_revert_backoff_and_transient_matcher(self):
+        conn = land["connect_db"](self.state)
+        self.addCleanup(conn.close)
+        # R5-2 / Astra N4: shared transient classifier covers gh/git/connect/EOF/deadline/429 and ignores PR #1500!
+        for sample in (
+            "Post https://api.github.com: TLS handshake timeout",
+            "gh pr view failed (1): HTTP 429 API rate limit exceeded",
+            "git push failed (128): The requested URL returned error: 502",
+            "git push failed (128): The requested URL returned error: 429",
+            "error connecting to api.github.com\ncheck your internet connection",
+            "Failed to connect to github.com port 443: Couldn't connect to server",
+            'Post "https://api.github.com/graphql": EOF',
+            "context deadline exceeded",
+            "No route to host",
+        ):
+            self.assertTrue(land["is_transient_error"](sample), f"expected transient: {sample}")
+        self.assertFalse(land["is_transient_error"]("PR #1500 head moved"))
+
+        # R5-1: Queued auto-revert in non-zero backoff MUST block regular queued work from jumping ahead!
+        s_rev = self.make_commit("rev-bk-c", "pkg/rbk.py", "rbk=1\n", "revert: bad")
+        s_inn = self.make_commit("innocent-r5", "pkg/inn.py", "inn=1\n", "feat: innocent")
+        git(self.work, "push", "-q", "origin", f"{s_inn}:refs/land/inn-r5")
+        conn.execute(
+            """INSERT INTO items (id, repo, base, mode, head_sha, land_ref, intent, tier, core_solo,
+               loosened_gate, touches_state, requires_macos, files_json, review_json, priority, local_only, is_auto_revert, status, created_at, updated_at)
+               VALUES ('rev-bk', 'ElbertePlinio/bk', 'main', 'direct-cas', ?, 'refs/local/rev-bk', 'revert', 'T1', 1, 0, 0, 0, '["pkg/rbk.py"]', '{}', 0, 1, 1, 'queued', 1.0, 1.0)""",
+            (s_rev,),
+        )
+        conn.execute(
+            """INSERT INTO items (id, repo, base, mode, head_sha, land_ref, intent, tier, core_solo,
+               loosened_gate, touches_state, requires_macos, files_json, review_json, priority, local_only, is_auto_revert, status, created_at, updated_at)
+               VALUES ('inn-bk', 'ElbertePlinio/bk', 'main', 'direct-cas', ?, 'refs/land/inn-r5', 'inn', 'T1', 0, 0, 0, 0, '["pkg/inn.py"]', '{}', 10, 0, 0, 'queued', 2.0, 2.0)""",
+            (s_inn,),
+        )
+        conn.commit()
+        pol_bk = dict(mode="direct-cas", base="main", remote="origin", checkout=str(self.work),
+                      tier1_workflows=["check.yml"], tier2_workflows=[], max_batch=3, direct_t2=False, auto_revert_tier2=True)
+        with patch.dict(land["drain_direct_cas"].__globals__, verify_repo_private=lambda r: {"private": True},
+                        verify_checkout_remote=lambda *a, **kw: "ElbertePlinio/bk",
+                        INFRA_BACKOFF_BASE_S=60.0):
+            land["drain_direct_cas"](conn, "ElbertePlinio/bk", pol_bk, lambda *a: (False, "oom", True, []), state_dir=self.state)
+            res_bk2 = land["drain_direct_cas"](conn, "ElbertePlinio/bk", pol_bk, lambda *a: (True, "", False, [{"workflow": "check.yml", "state": "success"}]), state_dir=self.state)
+        self.assertEqual(res_bk2["action"], "revert_backoff")
+        self.assertEqual(conn.execute("SELECT status FROM items WHERE id = 'inn-bk'").fetchone()["status"], "queued")
 
 
 if __name__ == "__main__":

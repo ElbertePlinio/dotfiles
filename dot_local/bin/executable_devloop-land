@@ -482,16 +482,22 @@ def connect_db(state_dir=STATE):
 
 _TRANSIENT_RE = re.compile(
     r"(?:\bhttp\s+(?:429|5\d\d)\b"
-    r"|\berror:\s*5\d\d\b"
-    r"|returned error:\s*5\d\d\b"
+    r"|\berror:\s*(?:429|5\d\d)\b"
+    r"|returned error:\s*(?:429|5\d\d)\b"
     r"|\b50[234]\s+(?:bad gateway|service unavailable|gateway timeout)\b"
     r"|tls handshake timeout"
     r"|i/o timeout"
     r"|timed out"
+    r"|context deadline exceeded"
     r"|rate limit"
+    r"|error connecting to"
+    r"|failed to connect to"
+    r"|couldn't connect to server"
+    r"|no route to host"
     r"|connection reset"
     r"|connection refused"
     r"|unexpected eof"
+    r"|:\s*eof\b"
     r"|could not resolve host"
     r"|temporary failure in name resolution"
     r"|network is unreachable"
@@ -949,6 +955,14 @@ def drain_direct_cas(conn, repo, policy, verify_chain_fn, state_dir=STATE, obser
         recover_publishing(conn, repo, base, repo_dir, remote, state_dir)
 
     now_check = time.time()
+    # NEVER let regular queued work jump ahead of a pending auto-revert currently in backoff!
+    pending_rev = conn.execute(
+        "SELECT id, infra_next_retry_at FROM items WHERE repo = ? AND base = ? AND mode = 'direct-cas' "
+        "AND status = 'queued' AND (is_auto_revert = 1 OR id LIKE 'rev-%') AND COALESCE(infra_next_retry_at, 0.0) > ? LIMIT 1",
+        (repo, base, now_check),
+    ).fetchone()
+    if pending_rev and not observe:
+        return dict(action="revert_backoff", revert_id=pending_rev["id"], retry_at=pending_rev["infra_next_retry_at"])
     rows = conn.execute(
         "SELECT * FROM items WHERE repo = ? AND base = ? AND mode = 'direct-cas' AND status = 'queued' "
         "AND COALESCE(infra_next_retry_at, 0.0) <= ? "
@@ -1286,7 +1300,11 @@ def drain_tier2(conn, repo, policy, verify_tier2_fn, state_dir=STATE, observe=Fa
     ).fetchall()
     if not rows:
         return dict(action="idle")
-    rows = sort_rows_by_ancestry(rows, policy.get("checkout"))
+    checkout = policy.get("checkout")
+    if not observe and checkout and Path(checkout).exists():
+        sp.run(["git", "fetch", "--quiet", policy.get("remote", "origin"), f"refs/heads/{base}"],
+               cwd=checkout, stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=30)
+    rows = sort_rows_by_ancestry(rows, checkout)
     if observe:
         return dict(action="observe_tier2", pending=[r["landed_sha"][:12] for r in rows])
 
@@ -1515,7 +1533,10 @@ def drain_envelope_mq(conn, repo, policy, state_dir=STATE, observe=False):
                 conn.commit()
                 actions.append(dict(id=r["id"], pr=pr_num, status="enqueued_mq"))
             else:
-                actions.append(dict(id=r["id"], pr=pr_num, status="waiting", detail=proc.stderr.strip()[:200]))
+                detail = (proc.stderr or proc.stdout or "").strip()[:200]
+                if is_transient_error(detail):
+                    raise RuntimeError(f"transient error enabling auto-merge on #{pr_num}: {detail}")
+                actions.append(dict(id=r["id"], pr=pr_num, status="waiting", detail=detail))
         except (RuntimeError, OSError, sp.SubprocessError) as exc:
             # Transient GitHub API / network error -> bounded infra retry with backoff, NEVER permanent bounce!
             now_err = time.time()
