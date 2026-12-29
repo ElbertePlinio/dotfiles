@@ -47,8 +47,40 @@ def github(slug, path, data=None):
     return json.loads(run(*args, data=json.dumps(data) if data is not None else None))
 
 
+def is_private_billing_blocked(slug, sha, checks):
+    """Return True ONLY when slug is a private owner repo and every failed Actions job never started (0 steps)."""
+    if not slug.startswith(OWNER + "/"):
+        return False
+    meta = github(slug, "")
+    if not meta.get("private"):
+        return False
+    jobs = checks.get("check_runs") or []
+    if not jobs or checks.get("total_count") != len(jobs):
+        return False
+    failed_actions = []
+    for j in jobs:
+        if j.get("head_sha") != sha or j.get("status") != "completed":
+            return False
+        app_slug = (j.get("app") or {}).get("slug")
+        concl = j.get("conclusion")
+        if concl in ("success", "skipped"):
+            continue
+        if app_slug == "github-actions" and concl == "failure":
+            failed_actions.append(j)
+            continue
+        return False
+    if not failed_actions:
+        return False
+    # Prove every failed Actions job had zero started steps (GitHub billing/minutes refusal, never a test failure).
+    for j in failed_actions:
+        job_detail = github(slug, f"actions/jobs/{int(j['id'])}")
+        if job_detail.get("steps"):
+            return False
+    return True
+
+
 def local_green_verified(slug, sha):
-    """Accept verified devloop-land or devloop-ci shadow/local gate for private Personal repos."""
+    """Accept verified devloop-land or complete devloop-ci shadow/local gate for private Personal repos."""
     if not slug.startswith(OWNER + "/"):
         return False
     for cmd in (
@@ -68,7 +100,7 @@ def green(slug, sha, allow_empty=False):
     checks = github(slug, f"commits/{sha}/check-runs?per_page=100")
     jobs = checks["check_runs"]
     if not jobs and checks["total_count"] == 0:
-        return allow_empty or local_green_verified(slug, sha)
+        return allow_empty
     github_ok = (
         checks["total_count"] == len(jobs)
         and any((j.get("app") or {}).get("slug") == "github-actions" and j["conclusion"] == "success" for j in jobs)
@@ -77,9 +109,9 @@ def green(slug, sha, allow_empty=False):
     )
     if github_ok:
         return True
-    # Private Personal repos where GitHub Actions fails immediately (0 executed steps / billing limit)
-    # may use verified devloop-land / devloop-ci receipts on the exact SHA.
-    if allow_empty and slug.startswith(OWNER + "/"):
+    # Strict preparation-only fallback (allow_empty=True; finish() passes False and stays 100% strict):
+    # Requires private owner repo + proven 0-step Actions billing block + complete local verification.
+    if allow_empty and is_private_billing_blocked(slug, sha, checks):
         return local_green_verified(slug, sha)
     return False
 

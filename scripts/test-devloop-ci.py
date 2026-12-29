@@ -888,9 +888,12 @@ with f.ThreadPoolExecutor(1) as pool:
         ci["check_zero_work"](b"00:02 +12: All tests passed!", ci["PICKDECK_APP"])
         ci["check_zero_work"](b"No tests found", self.job["blob"])  # audit blob is exempt
         for bad in (b"0 tests ran\n", b"No tests found\n", b"Ran 0 tests in 0.001s",
-                    b"test result: ok. 0 passed; 0 failed; 0 ignored"):
+                    b"test result: ok. 0 passed; 0 failed; 0 ignored",
+                    b"test result: ok. 0 passed; 0 failed; 3 ignored"):
             with self.assertRaisesRegex(ValueError, "zero-work guard"):
                 ci["check_zero_work"](bad, ci["PICKDECK_APP"])
+        with self.assertRaisesRegex(ValueError, "zero-work guard"):
+            ci["check_zero_work"](b"No tests found", "83849cf54b9d115b0bf9eee3bcd4a42c1287e590")
 
     def test_oom_137_and_enospc_classify_as_lost_infra_fault(self):
         real = ci["sp"].run
@@ -925,20 +928,32 @@ with f.ThreadPoolExecutor(1) as pool:
             workers = ci["pool_workers"]()
         self.assertEqual(workers, [("boat-2", "t3-boat-vm-2"), ("boat", "t3-boat-vm")])
 
-    def test_test_ref_emits_receipt_and_shadow_gate_verifies_exact_sha(self):
+    def test_test_ref_emits_receipt_and_shadow_gate_requires_complete_workflow_set(self):
         base, head, tree = "a" * 40, "b" * 40, "c" * 40
         def fake_verify(info, pull, receipt):
             receipt.update(platform="linux", mac_fallback=True, worker="t3-boat-vm-2", duration_s=1.2)
             return tree
-        with patch.dict(module, verify=fake_verify, fingerprint=lambda _: "fp-1"):
+        with patch.dict(module, verify=fake_verify, fingerprint=lambda *a, **kw: "fp-1"):
             rec = ci["test_ref"]("pickforge/test", "ci.yml", base, head)
         self.assertEqual((rec["state"], rec["tree"], rec["mac_fallback"], rec["worker"]),
                          ("success", tree, True, "t3-boat-vm-2"))
-        # Shadow gate check: requires exact sha + success when allow_shadow=True.
+        # Shadow gate requires EVERY active non-release workflow to be covered and green!
         main = dict(state="success", tree=self.sha, sha=self.sha, runner="worker")
         ci["save"](self.path, dict(self.job, mode="shadow", results=dict(main=main)))
         self.assertEqual(ci["gate"](self.job["repo"], self.sha, allow_shadow=False), "github")
-        self.assertEqual(ci["gate"](self.job["repo"], self.sha, allow_shadow=True), "local")
+        # Single active workflow covered -> local
+        one_wf = {"total_count": 1, "workflows": [{"path": ".github/workflows/ci.yml", "state": "active"}]}
+        with patch.dict(module, api=lambda route, *a: one_wf if "actions/workflows" in route else self.api(route, *a)):
+            self.assertEqual(ci["gate"](self.job["repo"], self.sha, allow_shadow=True), "local")
+        # Second active non-release workflow missing -> fails closed!
+        two_wfs = {"total_count": 2, "workflows": [
+            {"path": ".github/workflows/ci.yml", "state": "active"},
+            {"path": ".github/workflows/app.yml", "state": "active"},
+        ]}
+        with patch.dict(module, api=lambda route, *a: two_wfs if "actions/workflows" in route else self.api(route, *a)):
+            with self.assertRaisesRegex(ValueError, "incomplete shadow coverage"):
+                ci["gate"](self.job["repo"], self.sha, allow_shadow=True)
+        # Untested shadow SHA fails closed
         with self.assertRaisesRegex(ValueError, "untested shadow"):
             ci["gate"](self.job["repo"], "d" * 40, allow_shadow=True)
 

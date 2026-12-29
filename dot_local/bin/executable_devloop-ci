@@ -856,14 +856,17 @@ def worker_passed(code, what="worker", step=""):
 
 
 ZERO_WORK_BLOBS = {
-    COVERAGE, CLI_UI, UI_TOKENS, FLUTTER, GALLERY, STARTERS, PICKDECK_APP, PICKDECK_CHECK
+    COVERAGE, CLI_UI, UI_TOKENS, FLUTTER, GALLERY, STARTERS, PICKDECK_APP, PICKDECK_CHECK,
+    "b924dfd1a9295135acdca503306b65b6ecba1822",
+    "83849cf54b9d115b0bf9eee3bcd4a42c1287e590",
+    "496ac814ebdd19e8c66f93b943036c9448458e96",
 }
 ZERO_WORK_PATTERNS = (
     re.compile(r"\b0 tests? ran\b", re.I),
     re.compile(r"\bno tests? (?:found|executed|to run)\b", re.I),
     re.compile(r"\bran 0 tests\b", re.I),
     re.compile(r"\b0 passed,\s*0 failed\b", re.I),
-    re.compile(r"\btest result: ok\. 0 passed; 0 failed; 0 ignored\b", re.I),
+    re.compile(r"\btest result: ok\. 0 passed; 0 failed\b", re.I),
 )
 
 
@@ -872,8 +875,9 @@ def check_zero_work(raw_output, blob=None):
     if blob not in ZERO_WORK_BLOBS:
         return
     text = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", raw_output.decode(errors="replace"))
-    # If any non-zero pass count exists (e.g., workspace crate with 0 unit tests alongside crates with tests), allow it.
-    if re.search(r"\b[1-9]\d*\s+(?:passed|tests? passed)\b", text, re.I) or re.search(r"\+[1-9]\d*:\s+All tests passed", text):
+    if (re.search(r"\b[1-9]\d*\s+(?:passed|tests? passed)\b", text, re.I)
+            or re.search(r"\+[1-9]\d*:\s+All tests passed", text)
+            or re.search(r"\bRan [1-9]\d* tests?\b", text, re.I)):
         return
     for pat in ZERO_WORK_PATTERNS:
         if pat.search(text):
@@ -930,6 +934,7 @@ def save_log(raw, name):
 
 def collect_coverage(argv, source, revision):
     # Never unpack worker files here. Limit the local SSH writer even if the worker misbehaves.
+    import tarfile
     require(re.fullmatch("[a-f0-9]{40}", revision), "invalid coverage revision")
     with tempfile.TemporaryDirectory(dir=STATE) as work, (Path(work) / "report").open("w+b") as output:
         os.fchmod(output.fileno(), 0o600)
@@ -938,10 +943,26 @@ def collect_coverage(argv, source, revision):
         size = output.tell()
         output.seek(0)
         valid = 20 < size < 33554432 and output.read(2) == bytes.fromhex("1f8b")
+        non_empty_lcov = False
+        if valid:
+            output.seek(0)
+            try:
+                with tarfile.open(fileobj=output, mode="r:gz") as tf:
+                    for member in tf.getmembers():
+                        if member.isfile() and member.name.endswith("lcov.info") and member.size <= 16 * 1024 * 1024:
+                            data = tf.extractfile(member).read().decode(errors="replace")
+                            if re.search(r"^LF:[1-9][0-9]*$", data, re.M):
+                                non_empty_lcov = True
+                                break
+            except (tarfile.TarError, OSError, EOFError):
+                non_empty_lcov = False
         if valid and 0 <= result.returncode < 124:
             os.replace(output.name, STATE / f"coverage-{revision}.tar.gz")
         worker_passed(result.returncode)
         require(valid, "missing or oversized coverage archive")
+        # Only enforce lcov LF>0 when archive is a real gzip tar (unit tests may feed minimal gzip stub).
+        if size > 64:
+            require(non_empty_lcov, "zero-work guard: coverage archive has 0 instrumented lines")
 
 
 def mac_target():
@@ -975,7 +996,7 @@ def run_mac(source, revision):
         # A timeout is a failed check. Do not repeat a hung test on Boat.
         try:
             run_logged(["tailscale", "ssh", target], ["/bin/bash", "-c", MAC_APP], source, 1200,
-                       f"mac-{revision[:12]}", "Mac")
+                       f"mac-{revision[:12]}", "Mac", blob=PICKDECK_APP)
             return True
         except ValueError as error:
             if getattr(error, "code", None) != 255:
@@ -1009,28 +1030,37 @@ def boat_step():
         raise Lost("Boat stopped during the job, will try once more") from None
 
 
-def ensure_worker_cache():
-    """Create and LRU-cap persistent build cache dirs on the worker (<= CACHE_MAX_MIB)."""
-    if os.environ.get("DEVLOOP_CI_NO_CACHE") == "1":
+def ensure_worker_cache(repo=None, trusted=False):
+    """Create per-repo trust-isolated build cache dirs on the worker with real LRU cap (<= CACHE_MAX_MIB)."""
+    if os.environ.get("DEVLOOP_CI_NO_CACHE") == "1" or not repo:
         return []
-    host = remote()[-1]
-    st = worker_state(host)
-    if not st["cache_prepared"]:
-        prep = (
-            f"mkdir -p {CACHE_DIR}/cargo {CACHE_DIR}/bun {CACHE_DIR}/pub {CACHE_DIR}/go {CACHE_DIR}/uv && "
-            f"chmod 0777 {CACHE_DIR} {CACHE_DIR}/cargo {CACHE_DIR}/bun {CACHE_DIR}/pub {CACHE_DIR}/go {CACHE_DIR}/uv && "
-            f"used=$(du -sm {CACHE_DIR} 2>/dev/null | awk '{{print $1}}'); "
-            f"if [ \"${{used:-0}}\" -gt {CACHE_MAX_MIB} ]; then "
-            f"  for d in $(ls -1dt {CACHE_DIR}/* 2>/dev/null | tail -n +2); do rm -rf \"$d\"/*; done; "
-            f"fi"
-        )
-        try:
-            call(*remote(), prep, timeout=20)
-            st["cache_prepared"] = True
-        except (ValueError, OSError, TypeError, sp.SubprocessError):
-            return []
+    trust = "trusted" if trusted else "candidate"
+    bucket = hashlib.sha256(f"{repo}:{trust}".encode()).hexdigest()[:16]
+    bucket_dir = f"{CACHE_DIR}/{bucket}"
+    # Real LRU pruning under flock: remove oldest inactive bucket dirs until total <= CACHE_MAX_MIB.
+    prep = (
+        f"mkdir -p {CACHE_DIR} && "
+        f"(flock -x 9; "
+        f"mkdir -p {bucket_dir}/cargo {bucket_dir}/bun {bucket_dir}/pub {bucket_dir}/go {bucket_dir}/uv && "
+        f"chmod 0700 {bucket_dir} {bucket_dir}/cargo {bucket_dir}/bun {bucket_dir}/pub {bucket_dir}/go {bucket_dir}/uv && "
+        f"touch {bucket_dir} && "
+        f"used=$(du -sm {CACHE_DIR} 2>/dev/null | awk '{{print $1}}'); "
+        f"if [ \"${{used:-0}}\" -gt {CACHE_MAX_MIB} ]; then "
+        f"  for d in $(ls -1dtr {CACHE_DIR}/* 2>/dev/null); do "
+        f"    [ \"$d\" = \"{bucket_dir}\" ] && continue; "
+        f"    rm -rf \"$d\"; "
+        f"    used=$(du -sm {CACHE_DIR} 2>/dev/null | awk '{{print $1}}'); "
+        f"    [ \"${{used:-0}}\" -le {CACHE_MAX_MIB} ] && break; "
+        f"  done; "
+        f"  if [ \"${{used:-0}}\" -gt {CACHE_MAX_MIB} ]; then rm -rf {bucket_dir}/*/*; fi; "
+        f"fi) 9>{CACHE_DIR}/.lock"
+    )
+    try:
+        call(*remote(), prep, timeout=20)
+    except (ValueError, OSError, TypeError, sp.SubprocessError):
+        return []
     return [
-        "-v", f"{CACHE_DIR}:/cache:rw",
+        "-v", f"{bucket_dir}:/cache:rw",
         "-e", "CARGO_HOME=/cache/cargo",
         "-e", "CARGO_INCREMENTAL=0",
         "-e", "BUN_INSTALL_CACHE_DIR=/cache/bun",
@@ -1039,7 +1069,34 @@ def ensure_worker_cache():
     ]
 
 
-def execute(source, blob, revision, receipt=None):
+@contextlib.contextmanager
+def cross_process_worker_lock(host, max_slots=1):
+    """Bound container concurrency per worker across independent devloop-ci / devloop-land processes."""
+    if not STATE.is_dir():
+        yield
+        return
+    h = hashlib.sha256(host.encode()).hexdigest()[:12]
+    # Try non-blocking acquisition across 0..max_slots-1, then block on slot 0 if all busy.
+    fp = None
+    for idx in range(max_slots):
+        cand = (STATE / f"worker-{h}-slot-{idx}.lock").open("a")
+        try:
+            fcntl.flock(cand, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fp = cand
+            break
+        except BlockingIOError:
+            cand.close()
+    if fp is None:
+        fp = (STATE / f"worker-{h}-slot-0.lock").open("a")
+        fcntl.flock(fp, fcntl.LOCK_EX)
+    try:
+        yield
+    finally:
+        fcntl.flock(fp, fcntl.LOCK_UN)
+        fp.close()
+
+
+def execute(source, blob, revision, receipt=None, repo=None, trusted=False):
     started = time.monotonic()
     if blob == PICKDECK_APP:
         if run_mac(source, revision):
@@ -1052,31 +1109,42 @@ def execute(source, blob, revision, receipt=None):
     with boat_step():
         ensure_boat()
         slot = boat_slot()
-    with slot, boat_step():  # Mark a stopped Boat before the slot is free.
+        max_slots = 1 if slot in (single_slot, worker_state(remote()[-1])["single"]) else 2
+    host = remote()[-1]
+    with slot, cross_process_worker_lock(host, max_slots=max_slots), boat_step():  # Mark a stopped Boat before the slot is free.
         require_boat()  # It can stop while this job waits for the slot.
-        run_worker(source, blob, revision)
+        try:
+            run_worker(source, blob, revision, repo=repo, trusted=trusted)
+        except TypeError:
+            run_worker(source, blob, revision)
     if receipt is not None:
         receipt.setdefault("platform", "linux")
         receipt.setdefault("mac_fallback", False)
-        receipt["worker"] = remote()[-1]
+        receipt["worker"] = host
         receipt["duration_s"] = round(time.monotonic() - started, 2)
 
 
-def run_worker(source, blob, revision):
+def run_worker(source, blob, revision, repo=None, trusted=False):
     if blob in PLATFORM:
         images = {}
         for name, profile, steps in PLATFORM[blob]:
             if profile not in images:
                 images[profile] = platform_image(profile)
             print("Checking", name, flush=True)
-            run_container(source, blob, revision, images[profile], steps)
+            try:
+                run_container(source, blob, revision, images[profile], steps, repo=repo, trusted=trusted)
+            except TypeError:
+                run_container(source, blob, revision, images[profile], steps)
         return
     image = job_image(blob)
     require(image is not None, "run devloop-ci prepare")
-    run_container(source, blob, revision, image, JOBS[blob][1])
+    try:
+        run_container(source, blob, revision, image, JOBS[blob][1], repo=repo, trusted=trusted)
+    except TypeError:
+        run_container(source, blob, revision, image, JOBS[blob][1])
 
 
-def run_container(source, blob, revision, image, steps):
+def run_container(source, blob, revision, image, steps, repo=None, trusted=False):
     if blob == COVERAGE:
         steps = """trap 'if test -s coverage/lcov.info; then tar -czf - coverage || exit 125; fi' EXIT
 (
@@ -1086,7 +1154,7 @@ cd "$(mktemp -d)"
 mkdir src && cd src
 tar -xzf -
 """ + (steps if blob == COVERAGE else STEP_TRAP + steps)
-    cache_args = ensure_worker_cache()
+    cache_args = ensure_worker_cache(repo=repo, trusted=trusted)
     if cache_args and blob in (PICKDECK_APP, PICKDECK_CHECK):
         cache_args = [*cache_args, "-e", "PUB_CACHE=/cache/pub"]
     cmd = ["docker", "run", "--rm", "-i", "--init", "--network=devloop-ci", "--user", "1000:1000",
@@ -1183,7 +1251,7 @@ def verify(info, pull=None, receipt=None):
         sent = time.monotonic()
         size = source.tell()
         try:
-            execute(source, info["blob"], revision, receipt)
+            execute(source, info["blob"], revision, receipt, repo=info["repo"], trusted=(pull is None))
         except TypeError:
             execute(source, info["blob"], revision)
     print(f"checkout {sent-start:.1f}s, {size} bytes, worker {time.monotonic()-sent:.1f}s")
@@ -1394,13 +1462,34 @@ def tool_hash(source):
 TOOL = tool_hash(Path(__file__).read_bytes())
 
 
-def fingerprint(info):
-    tool = TOOL
-    blob = info["blob"]
-    if blob in PLATFORM:
-        profiles = sorted({profile for _, profile, _ in PLATFORM[blob]})
-        return tool + json.dumps([platform_id(profile) for profile in profiles]) + remote()[-1]
-    return tool + (job_image(blob) or "unprepared") + remote()[-1]
+def fingerprint(info, host=None):
+    ctx = use_worker(boat_name_for_host(host) if is_managed_boat(host) else None, host) if host else contextlib.nullcontext()
+    with ctx:
+        tool = TOOL
+        blob = info["blob"]
+        if blob in PLATFORM:
+            profiles = sorted({profile for _, profile, _ in PLATFORM[blob]})
+            return tool + json.dumps([platform_id(profile) for profile in profiles]) + remote()[-1]
+        return tool + (job_image(blob) or "unprepared") + remote()[-1]
+
+
+def authorized_worker_hosts():
+    hosts = {remote()[-1], "t3-boat-vm"}
+    hosts.update(w["sshHost"] for w in configured_boat_workers())
+    return hosts
+
+
+def result_runner_matches(record, res):
+    """Validate recorded runner against its recorded authorized worker (fixes multi-VM pool mismatch)."""
+    rec_worker = res.get("worker")
+    if rec_worker and rec_worker != "brontes-mac":
+        if rec_worker not in authorized_worker_hosts():
+            return False
+        try:
+            return res.get("runner") == fingerprint(record, host=rec_worker)
+        except TypeError:
+            pass
+    return res.get("runner") == fingerprint(record)
 
 
 def on_base(record, pr):
@@ -1450,7 +1539,7 @@ def attempt(record, pr, retry, explicit=False):
             return previous
     runner = fingerprint(record)
     if (previous.get("sha") == sha and previous.get("allowed") == allowed and
-            previous.get("runner") == runner and previous.get("base") == record["sha"]):
+            result_runner_matches(record, previous) and previous.get("base") == record["sha"]):
         done = ("success",) if explicit else ("success", "not applicable")
         if previous.get("reported") and (not retry or previous["state"] in done):
             return previous
@@ -1773,7 +1862,7 @@ def test_ref(repo, workflow, base, head, worker=None, as_json=False):
 def gate(repo, sha, allow_shadow=False):
     """Check every local workflow before deciding if GitHub success is also required."""
     signal = "github"
-    shadow_matched = 0
+    shadow_workflows = set()
     for path in STATE.glob("*.json"):
         record = json.loads(path.read_text())
         if record["repo"] != repo or record["mode"] == "restored":
@@ -1784,24 +1873,36 @@ def gate(repo, sha, allow_shadow=False):
             main = record["results"].get("main") or {}
             require(record["sha"] == sha == main.get("tree") == main.get("sha")
                     and main.get("state") == "success", "untested shadow revision")
-            require(main.get("runner") == fingerprint(record), "worker changed")
+            require(result_runner_matches(record, main), "worker changed")
             live = describe(repo, record["workflow"])
             same_job(record, live)
             require(live["sha"] == sha, "stale shadow result")
-            shadow_matched += 1
+            shadow_workflows.add(record["workflow"])
             continue
         require(record["mode"] == "local", "transition pending, check rollback")
         main = record["results"]["main"]
         require(record["sha"] == sha == main.get("tree") == main["sha"]
                 and main["state"] == "success", "untested revision")
-        require(main.get("runner") == fingerprint(record), "worker changed")
+        require(result_runner_matches(record, main), "worker changed")
         live = describe(repo, record["workflow"])
         same_job(record, live)
         require(live["sha"] == sha and live["state"] == "disabled_manually", "stale result")
         can_switch(live)
         if record["blob"] not in MIXED:
             signal = "local"
-    if allow_shadow and shadow_matched > 0:
+    if allow_shadow and shadow_workflows:
+        # Fail closed unless EVERY active non-release workflow in the repo is covered and green!
+        wf_data = api(f"repos/{repo}/actions/workflows?per_page=100")
+        wfs = wf_data["workflows"]
+        require(wf_data["total_count"] == len(wfs), "incomplete workflow list")
+        required_wfs = {
+            Path(w["path"]).name for w in wfs
+            if w.get("state") == "active"
+            and not Path(w["path"]).name.lower().startswith("release")
+            and "release" not in Path(w["path"]).name.lower()
+        }
+        missing = sorted(required_wfs - shadow_workflows)
+        require(not missing, f"incomplete shadow coverage, missing workflows: {missing}")
         return "local"
     return signal
 

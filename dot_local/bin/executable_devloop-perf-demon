@@ -45,19 +45,21 @@ def game_mode_active():
 
 
 def boat_headroom_ratio():
-    """Return remaining Boat daily credit headroom ratio in [0, 1], or 1.0 if unconfigured."""
+    """Return remaining Boat daily credit headroom ratio in [0, 1]. Fails closed (0.0) on error."""
+    if not shutil.which("t3-workers"):
+        return 1.0
     try:
         out = sp.run(["t3-workers", "status", "--json"], capture_output=True, text=True, timeout=15)
         if out.returncode != 0:
-            return 1.0
+            return 0.0
         data = json.loads(out.stdout)
         for w in data.get("workers", []):
             budget = (w.get("boat") or {}).get("budget")
             if budget and budget.get("dailyCreditSeconds"):
                 return max(0.0, float(budget.get("headroom", 0)) / float(budget["dailyCreditSeconds"]))
     except (OSError, ValueError, KeyError, TypeError, sp.SubprocessError):
-        return 1.0
-    return 1.0
+        return 0.0
+    return 0.0
 
 
 def measure_command(cmd, cwd=None, timeout=300):
@@ -174,18 +176,23 @@ def generate_mutants(repo_dir, changed_map, max_mutants=20):
 
 
 def run_diff_mutations(repo_dir, base_ref, test_cmd, max_mutants=15, timeout=120):
-    """Plant mutants in an isolated temp copy of repo_dir and verify tests kill every mutant."""
+    """Materialize exact HEAD via git archive and plant mutants only on lines changed since base_ref."""
     diff = sp.run(["git", "diff", "-U0", base_ref, "HEAD"], cwd=repo_dir, capture_output=True, text=True, check=True).stdout
     changed = changed_lines_from_diff(diff)
-    mutants = generate_mutants(repo_dir, changed, max_mutants=max_mutants)
-    if not mutants:
+    if not changed:
         return dict(tested=0, killed=0, survived=[], status="no_mutants")
 
     killed = 0
     survived = []
     with tempfile.TemporaryDirectory(prefix="perf-demon-mut-") as tmp:
         copy_dir = Path(tmp) / "repo"
-        shutil.copytree(repo_dir, copy_dir, ignore=shutil.ignore_patterns(".git", "node_modules", "target", ".dart_tool", "build"))
+        copy_dir.mkdir()
+        # Materialize exact HEAD tree (never dirty working-tree files!).
+        arch = sp.run(["git", "archive", "HEAD"], cwd=repo_dir, capture_output=True, check=True)
+        sp.run(["tar", "-x", "-C", str(copy_dir)], input=arch.stdout, check=True)
+        mutants = generate_mutants(copy_dir, changed, max_mutants=max_mutants)
+        if not mutants:
+            return dict(tested=0, killed=0, survived=[], status="no_mutants")
         # Confirm baseline passes before planting faults.
         base_run = sp.run(["bash", "-c", test_cmd], cwd=copy_dir, capture_output=True, text=True, timeout=timeout)
         if base_run.returncode != 0:

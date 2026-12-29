@@ -66,6 +66,11 @@ class PerfDemonTests(unittest.TestCase):
             self.assertEqual(strong["killed"], 1)
             self.assertEqual(strong["survived"], [])
 
+            # Dirty working-tree edits MUST NOT leak into HEAD mutation run!
+            (repo / "calc.py").write_text("SYNTAX ERROR UNCOMMITTED\n")
+            clean_head = perf["run_diff_mutations"](str(repo), "HEAD~1", "python3 test_calc.py")
+            self.assertEqual(clean_head["status"], "pass")
+
 
 if __name__ == "__main__":
     unittest.main()
