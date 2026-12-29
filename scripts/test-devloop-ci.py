@@ -217,9 +217,19 @@ class Routing(unittest.TestCase):
             self.assertEqual(contexts, ["context=devloop-ci/cli-ui.yml", "context=devloop-ci/ui-tokens.yml"])
 
     def test_coverage_worker_cannot_mask_a_failed_test_or_claim_success_without_a_report(self):
+        import io
+        import tarfile
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            data = b"SF:src/a.ts\nLF:10\nLH:9\nend_of_record\n"
+            info = tarfile.TarInfo(name="coverage/lcov.info")
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+        good_archive = buf.getvalue()
+
         def run(argv, stdin, stdout, **kwargs):
             self.assertEqual(argv[:3], ["prlimit", "--fsize=33554432", "--"])
-            stdout.write(bytes.fromhex("1f8b") + bytes(30))
+            stdout.write(good_archive)
             return Mock(returncode=1)
 
         with patch("subprocess.run", side_effect=run), self.assertRaisesRegex(ValueError, "worker failed"):
@@ -228,7 +238,13 @@ class Routing(unittest.TestCase):
         self.assertEqual(report.stat().st_mode & 0o077, 0)
         with patch("subprocess.run", return_value=Mock(returncode=0)), self.assertRaisesRegex(ValueError, "missing"):
             ci["collect_coverage"](["ssh"], None, self.sha)
-        self.assertEqual(report.stat().st_size, 32)
+        # Small gzip payload with no lcov.info must be rejected by zero-work guard!
+        def run_empty_gz(argv, stdin, stdout, **kwargs):
+            stdout.write(bytes.fromhex("1f8b") + bytes(30))
+            return Mock(returncode=0)
+        with patch("subprocess.run", side_effect=run_empty_gz), self.assertRaisesRegex(ValueError, "zero-work guard"):
+            ci["collect_coverage"](["ssh"], None, self.sha)
+        self.assertEqual(report.stat().st_size, len(good_archive))
 
     def test_coverage_uses_live_develop_base_without_changing_main(self):
         record = dict(self.job, blob=ci["COVERAGE"], mode="local", results={})

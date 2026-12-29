@@ -99,12 +99,19 @@ class DevloopLandTests(unittest.TestCase):
                 return False, "fail", False, [], []
             return True, "", False, [(x["id"], "a" * 40, "b" * 40) for x in subset], [{"workflow": "check.yml", "state": "success"}]
 
-        clean, vchain, _, bounced, requeued = land["bisect_group"](items, verifier)
-        # Must NOT land unverified A+C; lands only verified A, bounces B, requeues C!
+        # Verify bisect_group handles 6-tuple and rejects untested A+C interaction
+        clean, vchain, _, bounced, infra_f, deferred = land["bisect_group"](items, verifier)
         self.assertEqual([x["id"] for x in clean], ["A"])
         self.assertEqual([x["id"] for x, _ in bounced], ["B"])
-        self.assertEqual([x["id"] for x in requeued], ["C"])
+        self.assertEqual([x["id"] for x in deferred], ["C"])
+        self.assertEqual(infra_f, [])
         self.assertIn(("A", "C"), tested)
+
+        # Verify mandatory author_family on review receipt!
+        rec_path = self.root / "bad-receipt.json"
+        rec_path.write_text(json.dumps({"head_sha": "a" * 40, "verdict": "approve", "reviewers": [{"family": "openai", "verdict": "approve"}]}))
+        with self.assertRaisesRegex(ValueError, "author_family"):
+            land["load_review_receipt"](str(rec_path), "a" * 40)
 
     def test_mode_isolation_observe_pause_depends_on_and_infra_park(self):
         s_t2 = self.make_commit("t2m", "supabase/migrations/0001_a.sql", "select 1;\n", "feat: mig")
@@ -136,20 +143,26 @@ class DevloopLandTests(unittest.TestCase):
         conn.commit()
         policy = dict(mode="direct-cas", base="main", remote="origin", checkout=str(self.work),
                       tier1_workflows=["check.yml"], tier2_workflows=[], t0_review="single",
-                      max_batch=3, direct_t2=False, auto_revert_tier2=True, allow_unverified_private=True)
+                      max_batch=3, direct_t2=False, auto_revert_tier2=True)
 
-        # Observe on envelope-mq does zero side effects; paused lane blocks envelope-mq too!
+        # Observe on envelope-mq does zero side effects; read-only observe on direct-cas does NOT mutate DB!
         obs = land["drain_envelope_mq"](conn, "ElbertePlinio/demo", policy, state_dir=self.state, observe=True)
         self.assertEqual(obs["action"], "observe_mq")
         self.assertEqual(obs["queued"], ["t2-pr"])
 
         # Drain direct-cas with persistent OOM: t2-pr untouched; dep-a parks on 3rd try; dep-b then bounces!
         oom = lambda b, sub, ch, w=None: (False, "exit 137 OOM", True, [])
-        for _ in range(3):
-            res = land["drain_direct_cas"](conn, "ElbertePlinio/demo", policy, oom, state_dir=self.state)
-        self.assertEqual(res["parked"], ["dep-a"])
-        # Next drain bounces dep-b because dep-a is parked, and still leaves t2-pr as envelope-mq queued!
-        land["drain_direct_cas"](conn, "ElbertePlinio/demo", policy, oom, state_dir=self.state)
+        mod = land["drain_direct_cas"].__globals__
+        with patch.dict(mod, verify_repo_private=lambda r: {"private": True},
+                        verify_checkout_remote=lambda *a, **kw: "ElbertePlinio/demo"):
+            for _ in range(3):
+                res = land["drain_direct_cas"](conn, "ElbertePlinio/demo", policy, oom, state_dir=self.state)
+            self.assertEqual(res["parked"], ["dep-a"])
+            # Observe mode MUST NOT bounce dep-b even though dep-a is parked!
+            land["drain_direct_cas"](conn, "ElbertePlinio/demo", policy, oom, state_dir=self.state, observe=True)
+            self.assertEqual(conn.execute("SELECT status FROM items WHERE id = 'dep-b'").fetchone()["status"], "queued")
+            # Real drain bounces dep-b because dep-a is parked, and still leaves t2-pr as envelope-mq queued!
+            land["drain_direct_cas"](conn, "ElbertePlinio/demo", policy, oom, state_dir=self.state)
         statuses = {r["id"]: r["status"] for r in conn.execute("SELECT id, status FROM items").fetchall()}
         self.assertEqual(statuses, {"t2-pr": "queued", "dep-a": "parked", "dep-b": "bounced"})
 
@@ -179,7 +192,7 @@ class DevloopLandTests(unittest.TestCase):
 
         policy = dict(mode="direct-cas", base="main", remote="origin", checkout=str(self.work),
                       tier1_workflows=["check.yml"], tier2_workflows=["app.yml"], t0_review="single",
-                      max_batch=3, direct_t2=False, auto_revert_tier2=True, allow_unverified_private=True)
+                      max_batch=3, direct_t2=False, auto_revert_tier2=True)
 
         seen_workers = []
         verified_shas = {}
@@ -191,24 +204,46 @@ class DevloopLandTests(unittest.TestCase):
             verified_shas[tuple(it["id"] for it in subset)] = chain[-1][1]
             return True, "", False, [{"workflow": "check.yml", "state": "success", "platform": "linux"}]
 
-        res = land["drain_direct_cas"](conn, "ElbertePlinio/demo", policy, verifier,
-                                       state_dir=self.state, workers=["boat", "boat-2", "boat-3"])
+        mod = land["drain_direct_cas"].__globals__
+        with patch.dict(mod, verify_repo_private=lambda r: {"private": True},
+                        verify_checkout_remote=lambda *a, **kw: "ElbertePlinio/demo"):
+            res = land["drain_direct_cas"](conn, "ElbertePlinio/demo", policy, verifier,
+                                           state_dir=self.state, workers=["boat", "boat-2", "boat-3"])
         self.assertEqual(res["strategy"], "speculative")
         self.assertEqual(res["landed"], ["it-0", "it-1"])
         self.assertEqual(res["bounced"], ["it-2"])
         self.assertEqual(set(seen_workers), {"boat", "boat-2", "boat-3"})
+        # Intermediate batch commit it-0 is landed_batched (no solo receipts), tip it-1 is landed!
+        st0 = conn.execute("SELECT status, tier1_receipts_json FROM items WHERE id = 'it-0'").fetchone()
+        st1 = conn.execute("SELECT status, tier1_receipts_json FROM items WHERE id = 'it-1'").fetchone()
+        self.assertEqual((st0["status"], st0["tier1_receipts_json"]), ("landed_batched", "[]"))
+        self.assertEqual(st1["status"], "landed")
 
         # Exact verified commit SHA landed (NEVER re-minted after verification!)
         git(self.work, "fetch", "origin", "main")
         live_main = git(self.work, "rev-parse", "origin/main")
         self.assertEqual(live_main, verified_shas[("it-0", "it-1")])
 
-        # Run production drain_tier2 -> promotes green receipt!
+        # Run production drain_tier2 -> promotes green receipt and promotes BOTH it-0 and it-1!
         t2_ver = lambda r, sha, wfs: (True, False, [{"workflow": "app.yml", "state": "success", "platform": "macos"}])
         t2_res = land["drain_tier2"](conn, "ElbertePlinio/demo", policy, t2_ver, state_dir=self.state)
         self.assertEqual(t2_res["action"], "tier2_checked")
         self.assertEqual(land["check_green_receipt"]("ElbertePlinio/demo", live_main, state_dir=self.state)["sha"], live_main)
+        self.assertEqual(conn.execute("SELECT status FROM items WHERE id = 'it-0'").fetchone()["status"], "promoted")
         self.assertGreaterEqual(land["verify_ledger"](self.state), 4)
+
+        # No-op duplicate commit already on main -> resolves cleanly as noop without jamming the lane!
+        conn.execute(
+            """INSERT INTO items (id, repo, base, mode, head_sha, land_ref, intent, tier, core_solo,
+               loosened_gate, touches_state, requires_macos, files_json, review_json, priority, status, created_at, updated_at)
+               VALUES ('it-noop', 'ElbertePlinio/demo', 'main', 'direct-cas', ?, 'refs/land/noop', 'dup', 'T1', 0, 0, 0, 0, '["pkg1/a.py"]', '{}', 10, 'queued', 190.0, 190.0)""",
+            (s1,),
+        )
+        conn.commit()
+        with patch.dict(mod, verify_repo_private=lambda r: {"private": True},
+                        verify_checkout_remote=lambda *a, **kw: "ElbertePlinio/demo"):
+            land["drain_direct_cas"](conn, "ElbertePlinio/demo", policy, verifier, state_dir=self.state)
+        self.assertEqual(conn.execute("SELECT status FROM items WHERE id = 'it-noop'").fetchone()["status"], "noop")
 
         # Push transport error after remote accepted push -> recovers idempotently without duplicate commit!
         s4 = self.make_commit("f4", "pkg4/d.py", "d = 4\n", "feat: add d")
@@ -225,7 +260,8 @@ class DevloopLandTests(unittest.TestCase):
             real_push(repo_dir, remote, base, exp, new_sha)
             raise ValueError("ssh connection reset after remote accepted push")
 
-        with patch.dict(land["drain_direct_cas"].__globals__, cas_push=drop_after_accept):
+        with patch.dict(mod, cas_push=drop_after_accept, verify_repo_private=lambda r: {"private": True},
+                        verify_checkout_remote=lambda *a, **kw: "ElbertePlinio/demo"):
             res_drop = land["drain_direct_cas"](conn, "ElbertePlinio/demo", policy, verifier, state_dir=self.state)
         self.assertEqual(res_drop["action"], "recovered_after_push_error")
         self.assertEqual(conn.execute("SELECT status FROM items WHERE id = 'it-4'").fetchone()["status"], "landed")

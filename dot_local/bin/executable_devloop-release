@@ -41,14 +41,18 @@ def save(path, value):
 
 
 def github(slug, path, data=None):
-    args = ["gh", "api", "repos/" + slug + "/" + path]
+    route = "repos/" + slug + ("/" + path if path else "")
+    args = ["gh", "api", route]
     if data is not None:
         args += ["--method", "POST", "--input", "-"]
     return json.loads(run(*args, data=json.dumps(data) if data is not None else None))
 
 
+BILLING_PATTERNS = ("spending limit", "payments have failed", "billing", "account has been locked")
+
+
 def is_private_billing_blocked(slug, sha, checks):
-    """Return True ONLY when slug is a private owner repo and every failed Actions job never started (0 steps)."""
+    """Return True ONLY when slug is a private owner repo and every failed Actions job has positive billing-refusal evidence."""
     if not slug.startswith(OWNER + "/"):
         return False
     meta = github(slug, "")
@@ -71,10 +75,17 @@ def is_private_billing_blocked(slug, sha, checks):
         return False
     if not failed_actions:
         return False
-    # Prove every failed Actions job had zero started steps (GitHub billing/minutes refusal, never a test failure).
+    # Prove every failed Actions job had zero started steps AND a GitHub billing/spending-limit annotation.
     for j in failed_actions:
-        job_detail = github(slug, f"actions/jobs/{int(j['id'])}")
+        jid = int(j["id"])
+        job_detail = github(slug, f"actions/jobs/{jid}")
         if job_detail.get("steps"):
+            return False
+        anns = github(slug, f"check-runs/{jid}/annotations")
+        if not isinstance(anns, list) or not anns:
+            return False
+        messages = " ".join((a.get("message") or "").lower() for a in anns)
+        if not any(pat in messages for pat in BILLING_PATTERNS):
             return False
     return True
 

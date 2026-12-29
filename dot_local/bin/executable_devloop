@@ -320,11 +320,13 @@ private_billing_blocked() {
         or (.conclusion == "success" or .conclusion == "skipped")
       )
     )' >/dev/null 2>&1 || return 1
-  # Also confirm every failed check-run's parent workflow job had zero steps (never started execution).
+  # Also confirm every failed check-run's job had zero steps AND a GitHub billing/spending-limit annotation.
   local run_id
   while read -r run_id; do
     [[ -n $run_id ]] || continue
     GH_PROMPT_DISABLED=1 timeout 15 gh api "repos/$slug/actions/jobs/$run_id" --jq '(.steps // []) | length == 0' 2>/dev/null | grep -qx true || return 1
+    GH_PROMPT_DISABLED=1 timeout 15 gh api "repos/$slug/check-runs/$run_id/annotations" --jq \
+      'any(.[]; ((.message // "") | ascii_downcase) | (contains("spending limit") or contains("payments have failed") or contains("billing") or contains("account has been locked")))' 2>/dev/null | grep -qx true || return 1
   done < <(echo "$runs_json" | jq -r '.check_runs[] | select(.app.slug == "github-actions" and .conclusion == "failure") | .id')
   return 0
 }
@@ -348,9 +350,15 @@ green_checks() {
   if GH_PROMPT_DISABLED=1 timeout 15 gh api "repos/$slug/commits/$target/check-runs?per_page=100" |
       jq -e --arg sha "$target" --argjson local_green "$local_green" '
         .total_count == (.check_runs | length) and
-        ($local_green or ((.check_runs | length) > 0 and any(.check_runs[]; .app.slug == "github-actions" and .conclusion == "success"))) and
-        all(.check_runs[]; .head_sha == $sha and .status == "completed" and
-          (.conclusion == "success" or .conclusion == "skipped"))' >/dev/null; then
+        (
+          ($local_green and (.check_runs | length) == 0)
+          or (
+            (.check_runs | length) > 0 and
+            ($local_green or any(.check_runs[]; .app.slug == "github-actions" and .conclusion == "success")) and
+            all(.check_runs[]; .head_sha == $sha and .status == "completed" and
+              (.conclusion == "success" or .conclusion == "skipped"))
+          )
+        )' >/dev/null; then
     return 0
   fi
   # Only when remote Actions is provably billing-blocked on a private Personal repo,

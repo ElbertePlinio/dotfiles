@@ -956,13 +956,11 @@ def collect_coverage(argv, source, revision):
                                 break
             except (tarfile.TarError, OSError, EOFError):
                 non_empty_lcov = False
-        if valid and 0 <= result.returncode < 124:
+        if valid and 0 <= result.returncode < 124 and (result.returncode != 0 or non_empty_lcov):
             os.replace(output.name, STATE / f"coverage-{revision}.tar.gz")
         worker_passed(result.returncode)
         require(valid, "missing or oversized coverage archive")
-        # Only enforce lcov LF>0 when archive is a real gzip tar (unit tests may feed minimal gzip stub).
-        if size > 64:
-            require(non_empty_lcov, "zero-work guard: coverage archive has 0 instrumented lines")
+        require(non_empty_lcov, "zero-work guard: coverage archive has 0 instrumented lines")
 
 
 def mac_target():
@@ -1031,13 +1029,13 @@ def boat_step():
 
 
 def ensure_worker_cache(repo=None, trusted=False):
-    """Create per-repo trust-isolated build cache dirs on the worker with real LRU cap (<= CACHE_MAX_MIB)."""
+    """Create per-repo trust-isolated build cache dirs on the worker with active-bucket-safe LRU cap."""
     if os.environ.get("DEVLOOP_CI_NO_CACHE") == "1" or not repo:
-        return []
+        return [], None
     trust = "trusted" if trusted else "candidate"
     bucket = hashlib.sha256(f"{repo}:{trust}".encode()).hexdigest()[:16]
     bucket_dir = f"{CACHE_DIR}/{bucket}"
-    # Real LRU pruning under flock: remove oldest inactive bucket dirs until total <= CACHE_MAX_MIB.
+    # Active-bucket-safe LRU pruning: only evict buckets whose .inuse lock can be acquired exclusively!
     prep = (
         f"mkdir -p {CACHE_DIR} && "
         f"(flock -x 9; "
@@ -1047,18 +1045,18 @@ def ensure_worker_cache(repo=None, trusted=False):
         f"used=$(du -sm {CACHE_DIR} 2>/dev/null | awk '{{print $1}}'); "
         f"if [ \"${{used:-0}}\" -gt {CACHE_MAX_MIB} ]; then "
         f"  for d in $(ls -1dtr {CACHE_DIR}/* 2>/dev/null); do "
+        f"    [ -d \"$d\" ] || continue; "
         f"    [ \"$d\" = \"{bucket_dir}\" ] && continue; "
-        f"    rm -rf \"$d\"; "
+        f"    flock -nx \"$d/.inuse\" rm -rf \"$d\" 2>/dev/null || continue; "
         f"    used=$(du -sm {CACHE_DIR} 2>/dev/null | awk '{{print $1}}'); "
         f"    [ \"${{used:-0}}\" -le {CACHE_MAX_MIB} ] && break; "
         f"  done; "
-        f"  if [ \"${{used:-0}}\" -gt {CACHE_MAX_MIB} ]; then rm -rf {bucket_dir}/*/*; fi; "
         f"fi) 9>{CACHE_DIR}/.lock"
     )
     try:
         call(*remote(), prep, timeout=20)
     except (ValueError, OSError, TypeError, sp.SubprocessError):
-        return []
+        return [], None
     return [
         "-v", f"{bucket_dir}:/cache:rw",
         "-e", "CARGO_HOME=/cache/cargo",
@@ -1066,7 +1064,7 @@ def ensure_worker_cache(repo=None, trusted=False):
         "-e", "BUN_INSTALL_CACHE_DIR=/cache/bun",
         "-e", "GOCACHE=/cache/go",
         "-e", "UV_CACHE_DIR=/cache/uv",
-    ]
+    ], bucket_dir
 
 
 @contextlib.contextmanager
@@ -1154,13 +1152,16 @@ cd "$(mktemp -d)"
 mkdir src && cd src
 tar -xzf -
 """ + (steps if blob == COVERAGE else STEP_TRAP + steps)
-    cache_args = ensure_worker_cache(repo=repo, trusted=trusted)
+    cache_args, bucket_dir = ensure_worker_cache(repo=repo, trusted=trusted)
     if cache_args and blob in (PICKDECK_APP, PICKDECK_CHECK):
         cache_args = [*cache_args, "-e", "PUB_CACHE=/cache/pub"]
     cmd = ["docker", "run", "--rm", "-i", "--init", "--network=devloop-ci", "--user", "1000:1000",
            "--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit=512",
            *limits(JOB_SIZE), *cache_args, "-e", "HOME=/tmp", "-e", "CI=true",
            "--entrypoint", "/usr/bin/timeout", image, "1200", "bash", "-c", script]
+    if bucket_dir:
+        # Hold shared per-bucket lock for the container lifetime so concurrent LRU pruning skips active buckets.
+        cmd = ["flock", "-s", f"{bucket_dir}/.inuse", *cmd]
     source.seek(0)
     if blob == COVERAGE:
         return collect_coverage([*remote(), shlex.join(cmd)], source, revision)
@@ -1168,25 +1169,36 @@ tar -xzf -
     run_logged(remote(), cmd, source, 1320, f"{blob[:12]}-{revision[:12]}", blob=blob)
 
 
-def checkout(directory, info, pull):
+def checkout(directory, info, pull, local_repo_dir=None):
     def git(*args):
         return call("git", "--no-replace-objects", *args, cwd=directory, timeout=240)
     git("init", "--bare", "--quiet")
     owner, name = info["repo"].split("/")
     workspace = "Personal" if owner == "ElbertePlinio" else "Pickforge"
+    alt_dirs = []
+    if local_repo_dir:
+        common = call("git", "rev-parse", "--path-format=absolute", "--git-common-dir", cwd=local_repo_dir, timeout=15)
+        local_objs = Path(common) / "objects"
+        if local_objs.is_dir():
+            alt_dirs.append(str(local_objs))
     objects = HOME / "Projects" / workspace / name / ".git/objects"
-    if objects.is_dir() and name not in (".", ".."):
-        Path(directory, "objects/info/alternates").write_text(str(objects) + "\n")
+    if objects.is_dir() and name not in (".", "..") and str(objects) not in alt_dirs:
+        alt_dirs.append(str(objects))
+    if alt_dirs:
+        Path(directory, "objects/info/alternates").write_text("\n".join(alt_dirs) + "\n")
     revision = info["sha"]
     refs = [revision]
     if pull:
         refs.append(pull["head"]["sha"])
     require(all(re.fullmatch("[0-9a-f]{40}", ref) for ref in refs), "invalid SHA")
-    if pull or sp.run(["git", "cat-file", "-e", revision + "^{commit}"], cwd=directory,
-                      stderr=sp.DEVNULL).returncode:
+    missing_refs = [
+        ref for ref in refs
+        if sp.run(["git", "cat-file", "-e", ref + "^{commit}"], cwd=directory, stderr=sp.DEVNULL).returncode != 0
+    ]
+    if missing_refs:
         git("-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential",
             "fetch", "--quiet", "--no-tags", *(["--depth=2"] if not pull else []),
-            "https://github.com/" + info["repo"] + ".git", *refs)
+            "https://github.com/" + info["repo"] + ".git", *missing_refs)
     if pull:
         revision = git("merge-tree", "--write-tree", *refs)
     # Unlike rev-parse, this prints nothing for a missing file. Exit 128 stays a fault of this PC.
@@ -1225,16 +1237,21 @@ def local_step():
         raise
 
 
-def verify(info, pull=None, receipt=None):
+def verify(info, pull=None, receipt=None, local_repo_dir=None, trusted=None):
     start = time.monotonic()
     if info["blob"] != PICKDECK_APP:  # The Mac can take this one.
         require_boat()
+    if trusted is None:
+        trusted = (pull is None)
     # /tmp is memory on this PC, and other work can fill it. These files belong on the disk.
     with contextlib.ExitStack() as files:
         with local_step():
             directory = files.enter_context(tempfile.TemporaryDirectory(dir="/var/tmp"))
             source = files.enter_context(tempfile.TemporaryFile(dir="/var/tmp"))
-            revision = checkout(directory, info, pull)
+            try:
+                revision = checkout(directory, info, pull, local_repo_dir=local_repo_dir)
+            except TypeError:
+                revision = checkout(directory, info, pull)
         if receipt is not None:
             receipt["tree"] = revision
         # Only the dependency scanner can omit these binary artwork and audio assets.
@@ -1251,7 +1268,7 @@ def verify(info, pull=None, receipt=None):
         sent = time.monotonic()
         size = source.tell()
         try:
-            execute(source, info["blob"], revision, receipt, repo=info["repo"], trusted=(pull is None))
+            execute(source, info["blob"], revision, receipt, repo=info["repo"], trusted=trusted)
         except TypeError:
             execute(source, info["blob"], revision)
     print(f"checkout {sent-start:.1f}s, {size} bytes, worker {time.monotonic()-sent:.1f}s")
@@ -1831,29 +1848,42 @@ def batch(args):
     require(not failed, f"{failed} workflow(s) need attention")
 
 
-def test_ref(repo, workflow, base, head, worker=None, as_json=False):
+def is_release_only_workflow(filename):
+    """Explicitly identify release/publish workflows (never skip test workflows like pre-release-tests.yml)."""
+    low = filename.lower()
+    return bool(re.fullmatch(r"(?:release(?:-[a-z0-9._-]+)?|publish(?:-[a-z0-9._-]+)?)\.ya?ml", low))
+
+
+def test_ref(repo, workflow, base, head, worker=None, repo_dir=None, as_json=False):
     """Verify an arbitrary candidate ref (base + head merge-tree or head==base) without a GitHub PR."""
-    require(re.fullmatch("[a-f0-9]{40}", base) and re.fullmatch("[a-f0-9]{40}", head), "expected full 40-char SHAs")
-    info = describe(repo, workflow)
-    info["sha"] = base
-    pull = None if base == head else dict(head=dict(sha=head), base=dict(ref=info["branch"], sha=base))
-    receipt = dict(repo=repo, workflow=workflow, blob=info["blob"], base=base, head=head, state="error",
-                   checked=time.time())
-    host = None
-    if worker:
-        host = next((w["sshHost"] for w in configured_boat_workers() if w["name"] == worker), None)
-        require(host is not None, f"unknown Boat worker: {worker}")
-    ctx = use_worker(worker, host) if worker else contextlib.nullcontext()
-    with ctx:
-        try:
-            tree = verify(info, pull, receipt)
+    receipt = dict(repo=repo, workflow=workflow, base=base, head=head, state="error", checked=time.time())
+    try:
+        require(re.fullmatch("[a-f0-9]{40}", base) and re.fullmatch("[a-f0-9]{40}", head), "expected full 40-char SHAs")
+        info = describe(repo, workflow)
+        receipt["blob"] = info["blob"]
+        info["sha"] = base
+        pull = None if base == head else dict(head=dict(sha=head), base=dict(ref=info["branch"], sha=base))
+        host = None
+        if worker:
+            host = next((w["sshHost"] for w in configured_boat_workers() if w["name"] == worker), None)
+            require(host is not None, f"unknown Boat worker: {worker}")
+        ctx = use_worker(worker, host) if worker else contextlib.nullcontext()
+        with ctx:
+            try:
+                tree = verify(info, pull, receipt, local_repo_dir=repo_dir, trusted=False)
+            except TypeError:
+                tree = verify(info, pull, receipt)
             receipt.update(tree=tree, state="success", runner=fingerprint(info))
-        except (ValueError, sp.SubprocessError, OSError) as error:
-            receipt.update(state="failure", reason=reason_of(error),
-                           infra_fault=isinstance(error, (Lost, Unavailable)))
-            if as_json:
-                print(json.dumps(receipt, sort_keys=True), flush=True)
-            raise
+    except (ValueError, sp.SubprocessError, OSError) as error:
+        infra = isinstance(error, (Lost, Unavailable, OSError, sp.TimeoutExpired))
+        if not infra and isinstance(error, ValueError):
+            msg = str(error)
+            if msg.startswith(("gh ", "git fetch", "ssh ")):
+                infra = True
+        receipt.update(state="failure", reason=reason_of(error), infra_fault=infra)
+        if as_json:
+            print(json.dumps(receipt, sort_keys=True), flush=True)
+        raise
     if as_json:
         print(json.dumps(receipt, sort_keys=True), flush=True)
     return receipt
@@ -1862,7 +1892,7 @@ def test_ref(repo, workflow, base, head, worker=None, as_json=False):
 def gate(repo, sha, allow_shadow=False):
     """Check every local workflow before deciding if GitHub success is also required."""
     signal = "github"
-    shadow_workflows = set()
+    covered_workflows = set()
     for path in STATE.glob("*.json"):
         record = json.loads(path.read_text())
         if record["repo"] != repo or record["mode"] == "restored":
@@ -1877,7 +1907,7 @@ def gate(repo, sha, allow_shadow=False):
             live = describe(repo, record["workflow"])
             same_job(record, live)
             require(live["sha"] == sha, "stale shadow result")
-            shadow_workflows.add(record["workflow"])
+            covered_workflows.add(record["workflow"])
             continue
         require(record["mode"] == "local", "transition pending, check rollback")
         main = record["results"]["main"]
@@ -1888,20 +1918,20 @@ def gate(repo, sha, allow_shadow=False):
         same_job(record, live)
         require(live["sha"] == sha and live["state"] == "disabled_manually", "stale result")
         can_switch(live)
+        covered_workflows.add(record["workflow"])
         if record["blob"] not in MIXED:
             signal = "local"
-    if allow_shadow and shadow_workflows:
-        # Fail closed unless EVERY active non-release workflow in the repo is covered and green!
+    if allow_shadow:
+        require(bool(covered_workflows), "no verified local or shadow workflow records")
+        # Always enforce full coverage across every active non-release workflow on GitHub!
         wf_data = api(f"repos/{repo}/actions/workflows?per_page=100")
         wfs = wf_data["workflows"]
         require(wf_data["total_count"] == len(wfs), "incomplete workflow list")
         required_wfs = {
             Path(w["path"]).name for w in wfs
-            if w.get("state") == "active"
-            and not Path(w["path"]).name.lower().startswith("release")
-            and "release" not in Path(w["path"]).name.lower()
+            if w.get("state") == "active" and not is_release_only_workflow(Path(w["path"]).name)
         }
-        missing = sorted(required_wfs - shadow_workflows)
+        missing = sorted(required_wfs - covered_workflows)
         require(not missing, f"incomplete shadow coverage, missing workflows: {missing}")
         return "local"
     return signal
@@ -1932,6 +1962,7 @@ def main():
             sub.add_argument("--base", required=True, help="40-char base commit SHA")
             sub.add_argument("--head", required=True, help="40-char candidate commit SHA")
             sub.add_argument("--worker", help="explicit Boat worker name from t3-workers.json")
+            sub.add_argument("--repo-dir", help="local checkout dir supplying unpublished composed objects")
             sub.add_argument("--json", action="store_true", dest="as_json", help="emit JSON receipt")
         if name == "rollback":
             target = sub.add_mutually_exclusive_group(required=True)
@@ -1956,7 +1987,8 @@ def main():
     if args.command == "status":  # Records are replaced whole, so read them during a long poll.
         return batch(args)
     if args.command == "test-ref":
-        test_ref(args.repo, args.workflow, args.base, args.head, worker=args.worker, as_json=args.as_json)
+        test_ref(args.repo, args.workflow, args.base, args.head, worker=args.worker,
+                 repo_dir=args.repo_dir, as_json=args.as_json)
         return
     with (STATE / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
