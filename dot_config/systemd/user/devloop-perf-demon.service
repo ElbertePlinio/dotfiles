@@ -1,0 +1,8 @@
+[Unit]
+Description=Nightly Perf Demon (interleaved ABBA benches & T2 diff mutation ratchet)
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/devloop-perf-demon run-configured
+Nice=15
+IOSchedulingClass=idle

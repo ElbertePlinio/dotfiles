@@ -158,6 +158,17 @@ cmd_build() {
       set_field state ok
       return 0
     fi
+    if [[ $force == 0 && -n ${XDG_RUNTIME_DIR:-} && -e $XDG_RUNTIME_DIR/modo-jogo ]]; then
+      set_field state deferred-game-mode
+      return 0
+    fi
+    local debounce="${DEVLOOP_DEBOUNCE_SECONDS:-900}" last_upd now_ts
+    last_upd=$(field updated_at)
+    now_ts=$(date +%s)
+    if [[ $force == 0 && $debounce -gt 0 && -n $(field installed) && -n $last_upd && $((now_ts - last_upd)) -lt $debounce ]]; then
+      set_field state debounced
+      return 0
+    fi
     # A fetch is not proof of a green merge. Require an exact local receipt.
     local channel
     channel=$(field channel)
@@ -293,6 +304,33 @@ cmd_disable() {
   systemctl --user daemon-reload
 }
 
+private_billing_blocked() {
+  local slug="$1" sha="$2" runs_json
+  [[ $slug == ElbertePlinio/* ]] || return 1
+  [[ $(GH_PROMPT_DISABLED=1 timeout 15 gh api "repos/$slug" --jq '.private' 2>/dev/null) == true ]] || return 1
+  runs_json=$(GH_PROMPT_DISABLED=1 timeout 15 gh api "repos/$slug/commits/$sha/check-runs?per_page=100" 2>/dev/null) || return 1
+  # Prove every GitHub Actions check failed immediately with 0 started steps (billing block), and no non-Actions check failed/pending.
+  echo "$runs_json" | jq -e --arg sha "$sha" '
+    .total_count == (.check_runs | length) and
+    (.check_runs | length) > 0 and
+    any(.check_runs[]; .app.slug == "github-actions" and .conclusion == "failure") and
+    all(.check_runs[];
+      .head_sha == $sha and .status == "completed" and (
+        (.app.slug == "github-actions" and .conclusion == "failure" and (.started_at == .completed_at or ((.completed_at | fromdateiso8601) - (.started_at | fromdateiso8601)) <= 10))
+        or (.conclusion == "success" or .conclusion == "skipped")
+      )
+    )' >/dev/null 2>&1 || return 1
+  # Also confirm every failed check-run's job had zero steps AND a GitHub billing/spending-limit annotation.
+  local run_id
+  while read -r run_id; do
+    [[ -n $run_id ]] || continue
+    GH_PROMPT_DISABLED=1 timeout 15 gh api "repos/$slug/actions/jobs/$run_id" --jq '(.steps // []) | length == 0' 2>/dev/null | grep -qx true || return 1
+    GH_PROMPT_DISABLED=1 timeout 15 gh api "repos/$slug/check-runs/$run_id/annotations" --jq \
+      'any(.[]; ((.message // "") | ascii_downcase) | (contains("spending limit") or contains("payments have failed") or contains("billing limit") or contains("account has been locked") or contains("locked due to a billing issue")))' 2>/dev/null | grep -qx true || return 1
+  done < <(echo "$runs_json" | jq -r '.check_runs[] | select(.app.slug == "github-actions" and .conclusion == "failure") | .id')
+  return 0
+}
+
 green_checks() {
   local url slug signal local_green=false
   url=$(git -C "$repo" remote get-url origin) || return 1
@@ -309,12 +347,31 @@ green_checks() {
   elif [[ -d $HOME/.local/state/devloop-ci ]]; then
     return 1
   fi
-  GH_PROMPT_DISABLED=1 timeout 15 gh api "repos/$slug/commits/$target/check-runs?per_page=100" |
-    jq -e --arg sha "$target" --argjson local_green "$local_green" '
-      .total_count == (.check_runs | length) and
-      ($local_green or any(.check_runs[]; .app.slug == "github-actions" and .conclusion == "success")) and
-      all(.check_runs[]; .head_sha == $sha and .status == "completed" and
-        (.conclusion == "success" or .conclusion == "skipped"))' >/dev/null
+  if GH_PROMPT_DISABLED=1 timeout 15 gh api "repos/$slug/commits/$target/check-runs?per_page=100" |
+      jq -e --arg sha "$target" --argjson local_green "$local_green" '
+        .total_count == (.check_runs | length) and
+        (
+          ($local_green and (.check_runs | length) == 0)
+          or (
+            (.check_runs | length) > 0 and
+            ($local_green or any(.check_runs[]; .app.slug == "github-actions" and .conclusion == "success")) and
+            all(.check_runs[]; .head_sha == $sha and .status == "completed" and
+              (.conclusion == "success" or .conclusion == "skipped"))
+          )
+        )' >/dev/null; then
+    return 0
+  fi
+  # Only when remote Actions is provably billing-blocked on a private Personal repo,
+  # accept a complete verified local receipt from devloop-land or devloop-ci --allow-shadow.
+  if private_billing_blocked "$slug" "$target"; then
+    if command -v devloop-land >/dev/null && timeout 15 devloop-land green "$slug" "$target" >/dev/null 2>&1; then
+      return 0
+    fi
+    if command -v devloop-ci >/dev/null && timeout 60 devloop-ci green --allow-shadow "$slug" "$target" >/dev/null 2>&1; then
+      return 0
+    fi
+  fi
+  return 1
 }
 
 

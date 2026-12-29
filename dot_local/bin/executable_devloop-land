@@ -1,0 +1,2022 @@
+#!/usr/bin/env python3
+"""Fire-and-forget landing engine: direct-CAS for Personal private, Envelope-MQ for Pickforge/T2.
+
+Agents submit verified intents and exit immediately. This sole-writer daemon
+composes linear candidates, reclassifies the composed tree against live base,
+runs adaptive Speculative-3 / Batch<=3 / Bisect verification across Boat workers,
+lands the exact verified SHA via remote compare-and-swap, runs post-land Tier-2
+promotion / auto-revert / lane-freeze, and reconciles GitHub Merge Queue PRs.
+"""
+import argparse
+import concurrent.futures
+import fcntl
+import fnmatch
+import hashlib
+import json
+import os
+import random
+import re
+import secrets
+import shutil
+import sqlite3
+import subprocess as sp
+import sys
+import tempfile
+import time
+from datetime import datetime
+from pathlib import Path
+
+HOME = Path.home()
+STATE = HOME / ".local/state/devloop-land"
+CONFIG = HOME / ".config/devloop/land.json"
+OWNER = "ElbertePlinio"
+DEFAULT_MAX_BATCH = 3
+BATCH_FAIL_MAX = 0.10        # Use B<=3 + bisect when rolling p < 10%
+SPECULATIVE_FAIL_MAX = 0.22  # Use Speculative-3 when 10% <= p < 22% (and Boat burn < 40%)
+BOAT_SPECULATIVE_MAX_BURN = 0.40
+ROLLING_WINDOW = 20
+MAX_INFRA_RETRIES = 3
+INFRA_BACKOFF_BASE_S = 30.0  # Exponential backoff base (30s, 60s, 120s) before parking
+
+# Gates, governance, goals, principles, release & signing files: ALWAYS T2 + loosened_gate
+# (checked BEFORE T0 allowlist and NEVER eligible for direct-cas or auto-merge!).
+LOOSENED_GATE_PATTERNS = (
+    ".github/workflows/**",
+    ".pickcheck.json",
+    "**/.pickcheck.json",
+    "osv-scanner.toml",
+    ".gitleaks.toml",
+    "design-system.json",
+    "**/design-system.json",
+    "docs/goals.md",
+    "**/docs/goals.md",
+    "docs/principles.md",
+    "**/docs/principles.md",
+    "AGENTS.md",
+    "**/AGENTS.md",
+    "CLAUDE.md",
+    "**/CLAUDE.md",
+    ".agents/**",
+    ".claude/**",
+    "RELEASING.md",
+    "**/RELEASING.md",
+    "*.release.json",
+    "**/*.release.json",
+)
+
+T2_PATTERNS = LOOSENED_GATE_PATTERNS + (
+    "api/openapi*",
+    "**/migrations/**",
+    "**/migration/**",
+    "**/*migration*.sql",
+    "**/*schema*.sql",
+    "**/*drift*",
+    "**/auth/**",
+    "**/security/**",
+    "**/billing/**",
+    "**/stripe/**",
+    "**/payment/**",
+    "**/signing/**",
+    "**/persistence/**",
+    "**/storage/**",
+)
+
+CORE_SOLO_PATTERNS = LOOSENED_GATE_PATTERNS + (
+    "Cargo.lock",
+    "**/Cargo.lock",
+    "bun.lock",
+    "**/bun.lock",
+    "pubspec.lock",
+    "**/pubspec.lock",
+    "go.sum",
+    "**/go.sum",
+    "uv.lock",
+    "**/uv.lock",
+    "package-lock.json",
+    "api/openapi*",
+    "**/migrations/**",
+)
+
+STATE_PATTERNS = (
+    "**/migrations/**",
+    "**/migration/**",
+    "**/*migration*.sql",
+    "**/*schema*.sql",
+    "**/*drift*",
+    "**/persistence/**",
+    "**/storage/**",
+    "**/database/**",
+    "**/db/**",
+)
+
+MACOS_PATTERNS = (
+    "macos/**",
+    "ios/**",
+    "**/macos/**",
+    "**/ios/**",
+    "**/*.xcodeproj/**",
+)
+
+T0_ALLOWLIST_PATTERNS = (
+    "*.md",
+    "docs/**",
+    "**/l10n/**",
+    "**/*.arb",
+    "**/*.css",
+    "**/*.scss",
+    "**/theme/**",
+    "**/styles/**",
+    "**/copy/**",
+)
+
+TIER_RANK = {"T0": 0, "T1": 1, "T2": 2}
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def _match_glob(path, pattern):
+    while path.startswith("./"):
+        path = path[2:]
+    path = path.lstrip("/")
+    if "**/" in pattern:
+        parts = pattern.split("**/")
+        if len(parts) == 2 and parts[0] == "":
+            tail = parts[1]
+            segs = path.split("/")
+            if fnmatch.fnmatch(path, tail) or any(
+                fnmatch.fnmatch("/".join(segs[i:]), tail) for i in range(len(segs))
+            ):
+                return True
+    regex = ""
+    i = 0
+    while i < len(pattern):
+        if pattern[i:i + 3] == "**/":
+            regex += "(?:.*/)?"
+            i += 3
+        elif pattern[i:i + 2] == "**":
+            regex += ".*"
+            i += 2
+        elif pattern[i] == "*":
+            regex += "[^/]*"
+            i += 1
+        else:
+            regex += re.escape(pattern[i])
+            i += 1
+    return re.fullmatch(regex, path) is not None
+
+
+def matches_any(paths, patterns):
+    return [p for p in paths if any(_match_glob(p, pat) for pat in patterns)]
+
+
+def classify_diff(changed_files, requested_tier=None):
+    """Compute mechanical tier & policy flags from changed paths. Never downgrades."""
+    files = sorted({f.strip() for f in changed_files if f and f.strip()})
+    require(len(files) > 0, "empty diff cannot be classified")
+    gate_hits = matches_any(files, LOOSENED_GATE_PATTERNS)
+    t2_hits = matches_any(files, T2_PATTERNS)
+    core_hits = matches_any(files, CORE_SOLO_PATTERNS)
+    state_hits = matches_any(files, STATE_PATTERNS)
+    macos_hits = matches_any(files, MACOS_PATTERNS)
+
+    # Gate & T2 patterns ALWAYS take precedence over T0 allowlist.
+    if gate_hits or t2_hits:
+        mechanical_tier = "T2"
+    elif all(any(_match_glob(f, pat) for pat in T0_ALLOWLIST_PATTERNS) for f in files):
+        mechanical_tier = "T0"
+    else:
+        mechanical_tier = "T1"
+
+    tier = mechanical_tier
+    if requested_tier:
+        require(requested_tier in TIER_RANK, f"invalid tier: {requested_tier}")
+        if TIER_RANK[requested_tier] > TIER_RANK[mechanical_tier]:
+            tier = requested_tier
+
+    core_solo = bool(core_hits or tier == "T2")
+    return dict(
+        tier=tier,
+        mechanical_tier=mechanical_tier,
+        core_solo=core_solo,
+        loosened_gate=bool(gate_hits),
+        touches_state=bool(state_hits),
+        requires_macos=bool(macos_hits),
+        files=files,
+        t2_reasons=sorted(set(gate_hits + t2_hits))[:10],
+    )
+
+
+def diff_paths_no_renames(repo_dir, base_sha, head_sha):
+    """Return all changed/added/deleted paths (NUL-delimited, --no-renames so source paths are never hidden)."""
+    out = run_cmd("git", "diff", "--no-renames", "-z", "--name-only", base_sha, head_sha, cwd=repo_dir, timeout=60)
+    return [p for p in out.split("\0") if p]
+
+
+def check_migration_uniqueness(tree_files):
+    """Detect duplicate numeric migration prefixes within the same migration directory."""
+    by_dir = {}
+    for path in tree_files:
+        norm = path.lstrip("/")
+        while norm.startswith("./"):
+            norm = norm[2:]
+        parts = norm.split("/")
+        if not any(seg in ("migrations", "migration") for seg in parts[:-1]):
+            continue
+        m = re.match(r"^(\d+)[_-]", parts[-1])
+        if not m:
+            continue
+        key = ("/".join(parts[:-1]), m.group(1))
+        by_dir.setdefault(key, []).append(norm)
+    dupes = {f"{d}/{num}": sorted(paths) for (d, num), paths in by_dir.items() if len(paths) > 1}
+    if dupes:
+        raise ValueError(f"duplicate migration sequence detected: {json.dumps(dupes, sort_keys=True)}")
+
+
+def check_receipt_invariants(receipts, expected_workflows, requires_macos=False):
+    """Enforce zero-work & strict macOS platform invariants on CI receipts."""
+    require(bool(expected_workflows), "no expected workflows configured (fail-closed)")
+    by_wf = {r["workflow"]: r for r in receipts}
+    missing = [w for w in expected_workflows if w not in by_wf]
+    require(not missing, f"zero-work guard: missing required workflow receipts: {missing}")
+    for wf in expected_workflows:
+        rec = by_wf[wf]
+        require(rec.get("state") == "success", f"workflow {wf} not green ({rec.get('state')})")
+        require(rec.get("skipped") is not True, f"zero-work guard: workflow {wf} was skipped")
+        if requires_macos and rec.get("mac_fallback"):
+            raise ValueError(f"platform guard: {wf} fell back to Linux on a macOS/iOS diff")
+    if requires_macos:
+        has_native_mac = any(
+            r.get("platform") == "macos" and not r.get("mac_fallback") and r.get("state") == "success"
+            for r in receipts
+        )
+        require(has_native_mac, "platform guard: macOS/iOS diff requires at least one native macOS green receipt")
+
+
+def choose_strategy(items, rolling_fail_rate, boat_burn_ratio=0.0, available_workers=3, max_batch=DEFAULT_MAX_BATCH):
+    """Adaptive queue strategy: Solo, Batch<=3 + Bisect, Speculative-3, or Circuit-Breaker."""
+    if not items:
+        return ("idle", [])
+    first = items[0]
+    if rolling_fail_rate >= SPECULATIVE_FAIL_MAX:
+        return ("circuit-breaker-solo", [first])
+    if len(items) == 1 or first["core_solo"] or first["tier"] == "T2" or max_batch <= 1:
+        return ("solo", [first])
+
+    group = [first]
+    seen_files = set(first["files"])
+    seen_mig_dirs = {
+        "/".join(f.split("/")[:-1]) for f in first["files"]
+        if any(s in ("migrations", "migration") for s in f.split("/")[:-1])
+    }
+    for cand in items[1:]:
+        if len(group) >= max_batch:
+            break
+        if cand["core_solo"] or cand["tier"] == "T2":
+            break
+        cand_files = set(cand["files"])
+        if seen_files & cand_files:
+            break
+        cand_mig_dirs = {
+            "/".join(f.split("/")[:-1]) for f in cand["files"]
+            if any(s in ("migrations", "migration") for s in f.split("/")[:-1])
+        }
+        if seen_mig_dirs & cand_mig_dirs:
+            break
+        group.append(cand)
+        seen_files |= cand_files
+        seen_mig_dirs |= cand_mig_dirs
+
+    if len(group) == 1:
+        return ("solo", group)
+    if rolling_fail_rate >= BATCH_FAIL_MAX:
+        if available_workers >= 2 and boat_burn_ratio < BOAT_SPECULATIVE_MAX_BURN:
+            return ("speculative", group[:min(len(group), available_workers)])
+        return ("solo", [first])
+    return ("batch", group)
+
+
+def run_cmd(*argv, cwd=None, timeout=60, input_text=None):
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GH_PROMPT_DISABLED": "1"}
+    proc = sp.run(argv, cwd=cwd, env=env, input=input_text, capture_output=True, text=True, timeout=timeout)
+    if proc.returncode != 0:
+        err = ValueError(f"{argv[0]} {argv[1] if len(argv) > 1 else ''} failed ({proc.returncode}): {proc.stderr.strip()[:200]}")
+        err.code = proc.returncode
+        err.stderr = proc.stderr
+        raise err
+    return proc.stdout.strip()
+
+
+def canonical_repo(url):
+    m = re.fullmatch(r"(?:(?:https://|ssh://git@)github\.com/|git@github\.com:)([\w.-]+)/([\w.-]+)/?", url, re.ASCII | re.I)
+    require(m is not None, f"unsupported remote URL: {url}")
+    owner, name = m.group(1), m.group(2).removesuffix(".git")
+    require(owner.lower() in ("elberteplinio", "pickforge") and name not in ("", ".", ".."),
+            "repository outside ElbertePlinio/pickforge scope")
+    norm_owner = "ElbertePlinio" if owner.lower() == "elberteplinio" else "pickforge"
+    return f"{norm_owner}/{name}"
+
+
+def verify_checkout_remote(repo_dir, remote, expected_repo=None):
+    """Verify both fetch and push remote URLs match the exact canonical owner repo."""
+    fetch_urls = run_cmd("git", "remote", "get-url", "--all", remote, cwd=repo_dir).splitlines()
+    push_urls = run_cmd("git", "remote", "get-url", "--push", "--all", remote, cwd=repo_dir).splitlines()
+    require(len(fetch_urls) == 1 and len(push_urls) == 1, "expected exactly one fetch and push URL")
+    repo_fetch = canonical_repo(fetch_urls[0])
+    repo_push = canonical_repo(push_urls[0])
+    require(repo_fetch == repo_push, f"fetch/push remote mismatch: {repo_fetch} vs {repo_push}")
+    if expected_repo:
+        require(expected_repo.lower() == repo_fetch.lower(),
+                f"--repo {expected_repo} does not match remote {repo_fetch}")
+    return repo_fetch
+
+
+def verify_repo_private(repo):
+    """Confirm via GitHub API that a direct-cas target is genuinely private."""
+    meta = json.loads(run_cmd("gh", "api", f"repos/{repo}", timeout=30))
+    require(meta.get("full_name", "").lower() == repo.lower() and meta.get("private") is True,
+            f"direct-cas is only permitted on private repositories ({repo} is not confirmed private)")
+    return meta
+
+
+def live_boat_pool():
+    """Return (available_worker_names, daily_burn_ratio) from t3-workers status --json."""
+    if not shutil.which("t3-workers"):
+        return ([], 0.0)
+    try:
+        out = sp.run(["t3-workers", "status", "--json"], capture_output=True, text=True, timeout=15)
+        if out.returncode != 0:
+            return ([], 1.0)  # fail closed on burn ratio so speculative doesn't blindly fire
+        data = json.loads(out.stdout)
+        workers = []
+        burn = 0.0
+        for w in data.get("workers", []):
+            boat = w.get("boat") or {}
+            state = boat.get("state", "")
+            budget = boat.get("budget") or {}
+            if budget.get("dailyCreditSeconds"):
+                used = float(budget.get("usedLast24h", 0))
+                burn = max(burn, used / float(budget["dailyCreditSeconds"]))
+            if state == "stopping" or (state == "stopped" and not boat.get("startable")):
+                continue
+            rank = 0 if state in ("idle", "running", "ready") else 1
+            workers.append((rank, w["name"]))
+        workers.sort()
+        return ([name for _, name in workers], round(burn, 4))
+    except (OSError, ValueError, KeyError, TypeError, sp.SubprocessError):
+        return ([], 1.0)
+
+
+def load_config():
+    if not CONFIG.exists():
+        return {"repos": {}}
+    data = json.loads(CONFIG.read_text())
+    require(isinstance(data, dict) and isinstance(data.get("repos", {}), dict), "invalid land.json")
+    return data
+
+
+def repo_policy(repo, cfg=None):
+    cfg = cfg if cfg is not None else load_config()
+    repos = cfg.get("repos", {})
+    entry = repos.get(repo) or repos.get(repo.lower()) or {}
+    is_personal = repo.lower().startswith("elberteplinio/")
+    default_mode = "direct-cas" if is_personal else "envelope-mq"
+    raw_checkout = entry.get("checkout", "")
+    checkout = str(Path(raw_checkout).expanduser()) if raw_checkout else ""
+    return dict(
+        mode=entry.get("mode", default_mode),
+        base=entry.get("base", "main"),
+        remote=entry.get("remote", "origin"),
+        checkout=checkout,
+        tier1_workflows=entry.get("tier1_workflows", []),
+        tier2_workflows=entry.get("tier2_workflows", []),
+        t0_review=entry.get("t0_review", "single"),
+        max_batch=int(entry.get("max_batch", DEFAULT_MAX_BATCH)),
+        direct_t2=bool(entry.get("direct_t2", False)),
+        auto_revert_tier2=bool(entry.get("auto_revert_tier2", True)),
+    )
+
+
+def connect_db(state_dir=STATE):
+    state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    db_path = state_dir / "state.db"
+    conn = sqlite3.connect(str(db_path), timeout=30.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=FULL")
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS items (
+            id TEXT PRIMARY KEY,
+            repo TEXT NOT NULL,
+            base TEXT NOT NULL,
+            mode TEXT NOT NULL,
+            head_sha TEXT NOT NULL,
+            land_ref TEXT NOT NULL,
+            pr_number INTEGER,
+            issue_number INTEGER,
+            intent TEXT NOT NULL,
+            tier TEXT NOT NULL,
+            core_solo INTEGER NOT NULL,
+            loosened_gate INTEGER NOT NULL,
+            touches_state INTEGER NOT NULL,
+            requires_macos INTEGER NOT NULL,
+            files_json TEXT NOT NULL,
+            review_json TEXT NOT NULL,
+            tier1_receipts_json TEXT NOT NULL DEFAULT '[]',
+            depends_on TEXT,
+            priority INTEGER NOT NULL DEFAULT 10,
+            infra_retries INTEGER NOT NULL DEFAULT 0,
+            infra_next_retry_at REAL NOT NULL DEFAULT 0.0,
+            local_only INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL,
+            target_base TEXT,
+            target_sha TEXT,
+            landed_sha TEXT,
+            landed_at REAL,
+            batch_id TEXT,
+            batch_base_sha TEXT,
+            is_batch_tip INTEGER NOT NULL DEFAULT 1,
+            is_auto_revert INTEGER NOT NULL DEFAULT 0,
+            reason TEXT,
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS outcomes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            repo TEXT NOT NULL,
+            item_id TEXT NOT NULL,
+            outcome TEXT NOT NULL,
+            strategy TEXT NOT NULL,
+            duration_s REAL NOT NULL,
+            recorded_at REAL NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS lanes (
+            repo TEXT NOT NULL,
+            base TEXT NOT NULL,
+            paused INTEGER NOT NULL DEFAULT 0,
+            paused_reason TEXT,
+            last_green_sha TEXT,
+            updated_at REAL NOT NULL,
+            PRIMARY KEY (repo, base)
+        );
+    """)
+    # Safe additive schema migration for existing DBs
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(items)").fetchall()}
+    for col, spec in (
+        ("infra_retries", "INTEGER NOT NULL DEFAULT 0"),
+        ("tier1_receipts_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ("landed_at", "REAL"),
+        ("batch_id", "TEXT"),
+        ("batch_base_sha", "TEXT"),
+        ("is_batch_tip", "INTEGER NOT NULL DEFAULT 1"),
+        ("is_auto_revert", "INTEGER NOT NULL DEFAULT 0"),
+        ("local_only", "INTEGER NOT NULL DEFAULT 0"),
+        ("infra_next_retry_at", "REAL NOT NULL DEFAULT 0.0"),
+    ):
+        if col not in cols:
+            conn.execute(f"ALTER TABLE items ADD COLUMN {col} {spec}")
+    return conn
+
+
+_TRANSIENT_RE = re.compile(
+    r"(?:\bhttp\s+(?:429|5\d\d)\b"
+    r"|\berror:\s*(?:429|5\d\d)\b"
+    r"|returned error:\s*(?:429|5\d\d)\b"
+    r"|\b50[234]\s+(?:bad gateway|service unavailable|gateway timeout)\b"
+    r"|tls handshake timeout"
+    r"|i/o timeout"
+    r"|timed out"
+    r"|context deadline exceeded"
+    r"|rate limit"
+    r"|error connecting to"
+    r"|failed to connect to"
+    r"|couldn't connect to server"
+    r"|no route to host"
+    r"|connection reset"
+    r"|connection refused"
+    r"|unexpected eof"
+    r"|:\s*eof\b"
+    r"|could not resolve host"
+    r"|temporary failure in name resolution"
+    r"|network is unreachable"
+    r"|remote end hung up unexpectedly)",
+    re.IGNORECASE,
+)
+
+
+def is_transient_error(msg):
+    """Classify transient network/GitHub/Git transport failures without matching arbitrary numbers like PR #1500."""
+    return bool(_TRANSIENT_RE.search(str(msg or "")))
+
+
+def parse_iso_ts(val, fallback):
+    if not val:
+        return fallback
+    try:
+        return datetime.fromisoformat(str(val).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return fallback
+
+
+def is_git_ancestor(repo_dir, ancestor_sha, descendant_sha):
+    if not repo_dir or not Path(repo_dir).exists() or not ancestor_sha or not descendant_sha:
+        return None
+    if ancestor_sha == descendant_sha:
+        return False
+    proc = sp.run(
+        ["git", "merge-base", "--is-ancestor", ancestor_sha, descendant_sha],
+        cwd=repo_dir, stdout=sp.DEVNULL, stderr=sp.DEVNULL,
+    )
+    if proc.returncode == 0:
+        return True
+    if proc.returncode == 1:
+        return False
+    return None
+
+
+def sort_rows_by_ancestry(rows, repo_dir):
+    """Order landed rows so Git ancestors ALWAYS run before descendants regardless of clock skew."""
+    items = list(rows)
+    if len(items) <= 1 or not repo_dir or not Path(repo_dir).exists():
+        return items
+    # Stable topological insertion sort (rows already ordered by landed_at ASC).
+    ordered = []
+    remaining = list(items)
+    while remaining:
+        picked = None
+        for idx, cand in enumerate(remaining):
+            csha = cand["landed_sha"]
+            blocked = any(
+                is_git_ancestor(repo_dir, other["landed_sha"], csha) is True
+                for j, other in enumerate(remaining) if j != idx
+            )
+            if not blocked:
+                picked = remaining.pop(idx)
+                break
+        ordered.append(picked if picked is not None else remaining.pop(0))
+    return ordered
+
+
+def freeze_lane(conn, repo, base, reason, state_dir=STATE, sha=None, now=None):
+    """Pause the lane and emit a lane_frozen ledger event within the caller's transaction."""
+    ts = time.time() if now is None else now
+    conn.execute(
+        """INSERT INTO lanes (repo, base, paused, paused_reason, updated_at)
+           VALUES (?, ?, 1, ?, ?)
+           ON CONFLICT(repo, base) DO UPDATE SET paused = 1, paused_reason = excluded.paused_reason, updated_at = excluded.updated_at""",
+        (repo, base, reason[:300], ts),
+    )
+    entry = dict(event="lane_frozen", repo=repo, base=base, reason=reason[:300])
+    if sha:
+        entry["sha"] = sha
+    append_ledger(entry, state_dir)
+
+
+def append_ledger(entry, state_dir=STATE):
+    """Append hash-chained tamper-evident JSONL record under an exclusive file lock."""
+    state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    lock_path = state_dir / "ledger.lock"
+    path = state_dir / "ledger.jsonl"
+    with lock_path.open("a") as lock_fp:
+        fcntl.flock(lock_fp, fcntl.LOCK_EX)
+        try:
+            prev_hash = "0" * 64
+            if path.exists():
+                lines = [ln for ln in path.read_text().splitlines() if ln.strip()]
+                if lines:
+                    prev_hash = json.loads(lines[-1]).get("entry_hash", prev_hash)
+            record = dict(entry, prev_hash=prev_hash, ts=round(time.time(), 3))
+            digest = hashlib.sha256(json.dumps(record, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            record["entry_hash"] = digest
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                os.write(fd, (json.dumps(record, sort_keys=True) + "\n").encode())
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            return record
+        finally:
+            fcntl.flock(lock_fp, fcntl.LOCK_UN)
+
+
+def verify_ledger(state_dir=STATE):
+    """Verify hash-chain integrity of ledger.jsonl."""
+    path = state_dir / "ledger.jsonl"
+    if not path.exists():
+        return 0
+    prev = "0" * 64
+    count = 0
+    for line in path.read_text().splitlines():
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        require(row.get("prev_hash") == prev, f"ledger chain broken at entry {count}")
+        claimed = row.pop("entry_hash", "")
+        expected = hashlib.sha256(json.dumps(row, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        require(claimed == expected, f"ledger hash mismatch at entry {count}")
+        prev = claimed
+        count += 1
+    return count
+
+
+def write_green_receipt(repo, sha, tier1_receipts, tier2_receipts, state_dir=STATE):
+    green_dir = state_dir / "green"
+    green_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    slug_file = green_dir / (hashlib.sha256(repo.encode()).hexdigest()[:24] + ".json")
+    payload = dict(repo=repo, sha=sha, tier1=tier1_receipts, tier2=tier2_receipts,
+                   verified_at=round(time.time(), 3))
+    with tempfile.NamedTemporaryFile(mode="w", dir=green_dir, delete=False) as tmp:
+        json.dump(payload, tmp, sort_keys=True, indent=2)
+        tmp.flush()
+        os.fsync(tmp.fileno())
+    os.chmod(tmp.name, 0o600)
+    os.replace(tmp.name, slug_file)
+    return slug_file
+
+
+def check_green_receipt(repo, sha, state_dir=STATE):
+    slug_file = state_dir / "green" / (hashlib.sha256(repo.encode()).hexdigest()[:24] + ".json")
+    require(slug_file.exists(), f"no verified green receipt for {repo}")
+    data = json.loads(slug_file.read_text())
+    require(data.get("repo") == repo and data.get("sha") == sha,
+            f"green receipt mismatch (have {data.get('sha', 'none')[:12]}, want {sha[:12]})")
+    require(bool(data.get("tier1") or data.get("tier2")), "empty green receipt has no workflow evidence")
+    return data
+
+
+def rolling_failure_rate(conn, repo):
+    rows = conn.execute(
+        "SELECT outcome FROM outcomes WHERE repo = ? ORDER BY id DESC LIMIT ?",
+        (repo, ROLLING_WINDOW),
+    ).fetchall()
+    if not rows:
+        return 0.0
+    fails = sum(1 for r in rows if r["outcome"] in ("bounced", "failed", "reverted"))
+    return fails / len(rows)
+
+
+def load_review_receipt(receipt_path, head_sha):
+    """Load and validate a SHA-bound review receipt JSON file with mandatory author_family."""
+    path = Path(receipt_path)
+    require(path.is_file(), f"review receipt not found: {receipt_path}")
+    data = json.loads(path.read_text())
+    require(data.get("head_sha") == head_sha,
+            f"review receipt head_sha mismatch (got {data.get('head_sha')}, want {head_sha})")
+    require((data.get("verdict") or "").lower() == "approve", "review receipt verdict is not approve")
+    author_family = (data.get("author_family") or "").lower()
+    require(author_family in ("openai", "anthropic", "google"),
+            f"review receipt requires a valid author_family (got {author_family!r})")
+    reviewers = data.get("reviewers") or []
+    require(isinstance(reviewers, list) and len(reviewers) >= 1, "review receipt lists no reviewers")
+    families = set()
+    for rev in reviewers:
+        fam = (rev.get("family") or "").lower()
+        require(fam in ("openai", "anthropic", "google"), f"unknown reviewer family: {fam}")
+        require(fam != author_family, f"reviewer family {fam} matches author family")
+        require((rev.get("verdict") or "").lower() == "approve", "every listed reviewer must approve")
+        families.add(fam)
+    return dict(verdict="approve", families=len(families), family_names=sorted(families),
+                author_family=author_family, head_sha=head_sha, reviewers=reviewers)
+
+
+def check_admission(classification, review_info, policy):
+    """Verify tier review requirements before admitting an item. Loosened gates NEVER enter direct-cas."""
+    tier = classification["tier"]
+    verdict = (review_info.get("verdict") or "").lower()
+    families = int(review_info.get("families") or 0)
+    if tier == "T0":
+        if policy["t0_review"] == "mechanical-only":
+            return
+        require(verdict == "approve" and families >= 1, "T0 requires verified review receipt (or t0_review=mechanical-only)")
+    elif tier == "T1":
+        require(verdict == "approve" and families >= 1, "T1 requires verified independent review receipt (families>=1)")
+    else:
+        require(verdict == "approve" and families >= 2, "T2 requires verified 2-family council receipt (families>=2)")
+
+
+def compose_linear_chain(repo_dir, base_sha, commits):
+    """Compose commits linearly on top of base_sha using git merge-tree (no merge commits).
+
+    Returns list of (item_id, composed_commit_sha, tree_sha) or raises ValueError on conflict.
+    """
+    parent = base_sha
+    chain = []
+    for item in commits:
+        head_sha = item["head_sha"]
+        tree_sha = run_cmd("git", "merge-tree", "--write-tree", parent, head_sha, cwd=repo_dir, timeout=60).splitlines()[0].strip()
+        require(re.fullmatch("[a-f0-9]{40}", tree_sha) is not None, f"merge conflict composing {item['id']}")
+        tree_files = run_cmd("git", "ls-tree", "-r", "--name-only", tree_sha, cwd=repo_dir, timeout=30).splitlines()
+        check_migration_uniqueness(tree_files)
+        msg = item["intent"]
+        if item.get("issue_number") and f"Closes #{item['issue_number']}" not in msg:
+            msg = f"{msg}\n\nCloses #{item['issue_number']}"
+        commit_sha = run_cmd("git", "commit-tree", tree_sha, "-p", parent, "-m", msg, cwd=repo_dir, timeout=30)
+        chain.append((item["id"], commit_sha, tree_sha))
+        parent = commit_sha
+    return chain
+
+
+def cas_push(repo_dir, remote, base, expected_base_sha, new_sha):
+    """Strict compare-and-swap push to refs/heads/<base>. Rejects if base moved."""
+    run_cmd(
+        "git", "push", "--no-follow-tags",
+        f"--force-with-lease=refs/heads/{base}:{expected_base_sha}",
+        remote, f"{new_sha}:refs/heads/{base}",
+        cwd=repo_dir, timeout=60,
+    )
+
+
+def remote_head(repo_dir, remote, base):
+    out = run_cmd("git", "ls-remote", "--exit-code", "--refs", remote, f"refs/heads/{base}", cwd=repo_dir, timeout=30)
+    sha = out.split()[0]
+    require(re.fullmatch("[a-f0-9]{40}", sha) is not None, "invalid remote head SHA")
+    return sha
+
+
+def bisect_group(group, verify_fn):
+    """Fail-closed O(log N) binary bisect over a failed batch.
+
+    NEVER returns an unverified combination. Distinguishes infra_failed (counts toward
+    infra_retries) from deferred_requeue (healthy items deferred due to interaction).
+
+    Returns (clean_items, verified_chain, verified_receipts, bounced_items, infra_failed, deferred_requeue).
+    """
+    if not group:
+        return [], [], [], [], [], []
+    if len(group) == 1:
+        ok, reason, infra, chain, receipts = verify_fn(group)
+        if ok:
+            return group, chain, receipts, [], [], []
+        if infra:
+            return [], [], [], [], group, []
+        return [], [], [], [(group[0], reason)], [], []
+
+    mid = len(group) // 2
+    left, right = group[:mid], group[mid:]
+    ok_l, _, infra_l, chain_l, rec_l = verify_fn(left)
+    if infra_l:
+        return [], [], [], [], left, right
+    if ok_l:
+        clean_l, vchain_l, vrec_l, bounce_l, infra_fl, def_l = left, chain_l, rec_l, [], [], []
+    else:
+        clean_l, vchain_l, vrec_l, bounce_l, infra_fl, def_l = bisect_group(left, verify_fn)
+
+    ok_r, _, infra_r, chain_r, rec_r = verify_fn(right)
+    if infra_r:
+        return clean_l, vchain_l, vrec_l, bounce_l, infra_fl + right, def_l
+    if ok_r:
+        clean_r, vchain_r, vrec_r, bounce_r, infra_fr, def_r = right, chain_r, rec_r, [], [], []
+    else:
+        clean_r, vchain_r, vrec_r, bounce_r, infra_fr, def_r = bisect_group(right, verify_fn)
+
+    if clean_l and clean_r:
+        combined = clean_l + clean_r
+        ok_c, _, infra_c, chain_c, rec_c = verify_fn(combined)
+        if ok_c:
+            return combined, chain_c, rec_c, bounce_l + bounce_r, infra_fl + infra_fr, def_l + def_r
+        # Interaction or infra fault on combined: land ONLY verified left subset and defer right cleanly!
+        return clean_l, vchain_l, vrec_l, bounce_l + bounce_r, infra_fl + infra_fr, def_l + def_r + clean_r
+    if clean_l:
+        return clean_l, vchain_l, vrec_l, bounce_l + bounce_r, infra_fl + infra_fr, def_l + def_r
+    if clean_r:
+        return clean_r, vchain_r, vrec_r, bounce_l + bounce_r, infra_fl + infra_fr, def_l + def_r
+    return [], [], [], bounce_l + bounce_r, infra_fl + infra_fr, def_l + def_r
+
+
+def run_speculative(group, verify_fn, workers=None):
+    """Zuul-style speculative parallel verification of prefixes [C1], [C1+C2], [C1+C2+C3].
+
+    Distinguishes infra_failed (the specific prefix item that hit OOM/timeout) from
+    deferred_requeue (innocent successors after a failing prefix; never consumes infra_retries!).
+
+    Returns (clean, verified_chain, verified_receipts, bounced, infra_failed, deferred_requeue).
+    """
+    prefixes = [group[:i + 1] for i in range(len(group))]
+    results = [None] * len(prefixes)
+    worker_list = workers or [None] * len(prefixes)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(prefixes)) as pool:
+        futs = {}
+        for idx, pref in enumerate(prefixes):
+            w = worker_list[idx] if idx < len(worker_list) else None
+            futs[pool.submit(verify_fn, pref, w)] = idx
+        for fut in concurrent.futures.as_completed(futs):
+            results[futs[fut]] = fut.result()
+
+    green_len = 0
+    best_chain, best_receipts = [], []
+    for idx, (ok, reason, infra, chain, receipts) in enumerate(results):
+        if ok:
+            green_len = idx + 1
+            best_chain, best_receipts = chain, receipts
+        elif infra:
+            # Only group[idx] hit the infra fault; group[idx+1:] are deferred innocently.
+            return group[:green_len], best_chain, best_receipts, [], [group[idx]], group[idx + 1:]
+        else:
+            # group[idx] failed; group[idx+1:] are innocent successors deferred without penalty.
+            return group[:green_len], best_chain, best_receipts, [(group[idx], reason)], [], group[idx + 1:]
+    return group, best_chain, best_receipts, [], [], []
+
+
+def recover_publishing(conn, repo, base, repo_dir, remote, state_dir=STATE):
+    """Idempotent crash & transport-error recovery for items in 'publishing' state."""
+    rows = conn.execute(
+        "SELECT * FROM items WHERE repo = ? AND base = ? AND status = 'publishing' ORDER BY created_at ASC",
+        (repo, base),
+    ).fetchall()
+    if not rows:
+        return 0
+    live = remote_head(repo_dir, remote, base)
+    run_cmd("git", "fetch", "--quiet", remote, f"refs/heads/{base}", cwd=repo_dir, timeout=60)
+    recovered = 0
+    for row in rows:
+        tsha = row["target_sha"]
+        landed = False
+        if tsha:
+            chk = sp.run(["git", "merge-base", "--is-ancestor", tsha, live], cwd=repo_dir,
+                         stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+            landed = chk.returncode == 0
+        now = time.time()
+        if landed:
+            land_status = "landed" if row["is_batch_tip"] else "landed_batched"
+            conn.execute(
+                "UPDATE items SET status = ?, landed_sha = ?, landed_at = COALESCE(landed_at, ?), updated_at = ? WHERE id = ?",
+                (land_status, tsha, now, now, row["id"]),
+            )
+            append_ledger(dict(event="recovered_landed", id=row["id"], repo=repo, base=base,
+                               landed_sha=tsha, tier=row["tier"]), state_dir)
+        else:
+            conn.execute(
+                "UPDATE items SET status = 'queued', target_base = NULL, target_sha = NULL, updated_at = ? WHERE id = ?",
+                (now, row["id"]),
+            )
+        recovered += 1
+    conn.commit()
+    return recovered
+
+
+def filter_ready_dependencies(conn, rows, state_dir=STATE, mutate=True):
+    """Enforce depends_on: hold items waiting on unfinished deps, bounce if dep failed/parked.
+
+    When mutate=False (observe mode), performs purely read-only filtering with zero DB/ledger writes.
+    """
+    ready = []
+    now = time.time()
+    failed_states = ("bounced", "reverted", "parked")
+    ready_states = ("landed", "landed_batched", "landed_unverified", "promoted", "noop", "superseded")
+    pending_states = ("queued", "publishing", "enqueued_mq", "awaiting_owner")
+    for r in rows:
+        dep_id = r["depends_on"]
+        if not dep_id:
+            ready.append(r)
+            continue
+        dep = conn.execute("SELECT status FROM items WHERE id = ?", (dep_id,)).fetchone()
+        if not dep or dep["status"] in failed_states:
+            if mutate:
+                reason = f"dependency {dep_id} failed ({dep['status'] if dep else 'missing'})"
+                conn.execute("UPDATE items SET status = 'bounced', reason = ?, updated_at = ? WHERE id = ?",
+                             (reason, now, r["id"]))
+                append_ledger(dict(event="bounced", id=r["id"], repo=r["repo"], base=r["base"],
+                                   tier=r["tier"], reason=reason), state_dir)
+                conn.commit()
+            continue
+        if dep["status"] in ready_states:
+            ready.append(r)
+        elif dep["status"] in pending_states:
+            continue
+        elif mutate:
+            reason = f"dependency {dep_id} in unexpected status ({dep['status']})"
+            conn.execute("UPDATE items SET status = 'bounced', reason = ?, updated_at = ? WHERE id = ?",
+                         (reason, now, r["id"]))
+            append_ledger(dict(event="bounced", id=r["id"], repo=r["repo"], base=r["base"],
+                               tier=r["tier"], reason=reason), state_dir)
+            conn.commit()
+    return ready
+
+
+def ensure_candidate_objects_per_item(repo_dir, remote, items):
+    """Validate/fetch candidate ref per item. Published refs MUST exist on remote; only explicit local_only uses local fallback."""
+    ready, bounced, infra_failed = [], [], []
+    for item in items:
+        ref = item["land_ref"]
+        is_local = bool(item.get("local_only")) or ref.startswith("refs/local/")
+        if is_local:
+            chk = sp.run(["git", "cat-file", "-e", item["head_sha"] + "^{commit}"],
+                         cwd=repo_dir, stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+            if chk.returncode == 0:
+                ready.append(item)
+            else:
+                bounced.append((item, f"missing local candidate object for {ref}"))
+            continue
+        try:
+            ls = run_cmd("git", "ls-remote", "--refs", remote, ref, cwd=repo_dir, timeout=30)
+        except (ValueError, sp.SubprocessError):
+            infra_failed.append(item)
+            continue
+        if not ls:
+            bounced.append((item, f"missing published remote ref {ref}"))
+            continue
+        remote_sha = ls.split()[0]
+        if remote_sha != item["head_sha"]:
+            bounced.append((item, f"remote {ref} SHA mismatch ({remote_sha[:12]} != {item['head_sha'][:12]})"))
+            continue
+        chk = sp.run(["git", "cat-file", "-e", item["head_sha"] + "^{commit}"],
+                     cwd=repo_dir, stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+        if chk.returncode == 0:
+            ready.append(item)
+            continue
+        try:
+            run_cmd("git", "fetch", "--quiet", remote, ref, cwd=repo_dir, timeout=60)
+            fetched = run_cmd("git", "rev-parse", "FETCH_HEAD", cwd=repo_dir, timeout=30)
+            if fetched != item["head_sha"]:
+                bounced.append((item, f"remote {ref} SHA mismatch ({fetched[:12]} != {item['head_sha'][:12]})"))
+            else:
+                ready.append(item)
+        except (ValueError, sp.SubprocessError):
+            infra_failed.append(item)
+    return ready, bounced, infra_failed
+
+
+def drain_direct_cas(conn, repo, policy, verify_chain_fn, state_dir=STATE, observe=False,
+                     boat_burn=0.0, workers=None):
+    """Run one drain cycle for direct-cas items ONLY (never touches envelope-mq/T2 PR items)."""
+    base = policy["base"]
+    remote = policy["remote"]
+    repo_dir = policy["checkout"]
+    require(bool(repo_dir) and Path(repo_dir).exists(), f"missing checkout path for {repo}")
+
+    lane = conn.execute("SELECT * FROM lanes WHERE repo = ? AND base = ?", (repo, base)).fetchone()
+    if lane and lane["paused"]:
+        return dict(action="paused", reason=lane["paused_reason"])
+
+    if not observe:
+        verify_checkout_remote(repo_dir, remote, expected_repo=repo)
+        recover_publishing(conn, repo, base, repo_dir, remote, state_dir)
+
+    now_check = time.time()
+    # NEVER let regular queued work jump ahead of a pending auto-revert currently in backoff!
+    pending_rev = conn.execute(
+        "SELECT id, infra_next_retry_at FROM items WHERE repo = ? AND base = ? AND mode = 'direct-cas' "
+        "AND status = 'queued' AND (is_auto_revert = 1 OR id LIKE 'rev-%') AND COALESCE(infra_next_retry_at, 0.0) > ? LIMIT 1",
+        (repo, base, now_check),
+    ).fetchone()
+    if pending_rev and not observe:
+        return dict(action="revert_backoff", revert_id=pending_rev["id"], retry_at=pending_rev["infra_next_retry_at"])
+    rows = conn.execute(
+        "SELECT * FROM items WHERE repo = ? AND base = ? AND mode = 'direct-cas' AND status = 'queued' "
+        "AND COALESCE(infra_next_retry_at, 0.0) <= ? "
+        "ORDER BY priority ASC, created_at ASC",
+        (repo, base, now_check if not observe else float("inf")),
+    ).fetchall()
+    rows = filter_ready_dependencies(conn, rows, state_dir, mutate=not observe)
+    if not rows:
+        return dict(action="idle")
+
+    items = [
+        dict(
+            id=r["id"], repo=r["repo"], base=r["base"], head_sha=r["head_sha"],
+            land_ref=r["land_ref"], issue_number=r["issue_number"], intent=r["intent"],
+            tier=r["tier"], core_solo=bool(r["core_solo"]), loosened_gate=bool(r["loosened_gate"]),
+            touches_state=bool(r["touches_state"]), requires_macos=bool(r["requires_macos"]),
+            files=json.loads(r["files_json"]), review=json.loads(r["review_json"]),
+            infra_retries=int(r["infra_retries"] or 0),
+            local_only=bool(r["local_only"]),
+            is_auto_revert=bool(r["is_auto_revert"] or r["id"].startswith("rev-")),
+        )
+        for r in rows
+    ]
+
+    worker_list = workers if workers is not None else [None, None, None]
+    p_fail = rolling_failure_rate(conn, repo)
+    strategy, selected = choose_strategy(
+        items, p_fail, boat_burn_ratio=boat_burn,
+        available_workers=max(1, len(worker_list)), max_batch=policy["max_batch"],
+    )
+    if observe:
+        return dict(action="observe", strategy=strategy, rolling_fail_rate=round(p_fail, 4),
+                    selected=[i["id"] for i in selected])
+
+    verify_repo_private(repo)
+
+    started = time.monotonic()
+    run_cmd("git", "fetch", "--quiet", remote, f"refs/heads/{base}", cwd=repo_dir, timeout=60)
+    base_sha = remote_head(repo_dir, remote, base)
+
+    ready_selected, fetch_bounced, fetch_infra = ensure_candidate_objects_per_item(repo_dir, remote, selected)
+    now = time.time()
+
+    def record_infra_faults(fault_items):
+        parked = []
+        for item in fault_items:
+            tries = item["infra_retries"] + 1
+            if tries >= MAX_INFRA_RETRIES:
+                reason = f"parked after {tries} infrastructure faults"
+                conn.execute(
+                    "UPDATE items SET status = 'parked', infra_retries = ?, infra_next_retry_at = 0.0, reason = ?, updated_at = ? WHERE id = ?",
+                    (tries, reason, now, item["id"]),
+                )
+                append_ledger(dict(event="parked", id=item["id"], repo=repo, base=base,
+                                   tier=item["tier"], retries=tries), state_dir)
+                if item.get("is_auto_revert"):
+                    freeze_lane(conn, repo, base, f"auto-revert {item['id']} {reason}", state_dir, now=now)
+                parked.append(item["id"])
+            else:
+                backoff = INFRA_BACKOFF_BASE_S * (2 ** (tries - 1))
+                conn.execute(
+                    "UPDATE items SET infra_retries = ?, infra_next_retry_at = ?, updated_at = ? WHERE id = ?",
+                    (tries, now + backoff, now, item["id"]),
+                )
+        return parked
+
+    for item, reason in fetch_bounced:
+        conn.execute("UPDATE items SET status = 'bounced', reason = ?, updated_at = ? WHERE id = ?",
+                     (reason[:400], now, item["id"]))
+        append_ledger(dict(event="bounced", id=item["id"], repo=repo, base=base,
+                           tier=item["tier"], reason=reason[:300]), state_dir)
+        if item.get("is_auto_revert"):
+            freeze_lane(conn, repo, base, f"auto-revert {item['id']} bounced: {reason[:200]}", state_dir, now=now)
+    fetch_parked = record_infra_faults(fetch_infra)
+    if not ready_selected:
+        conn.commit()
+        return dict(action="fetch_resolved", bounced=[i["id"] for i, _ in fetch_bounced],
+                    parked=fetch_parked, infra_requeued=[i["id"] for i in fetch_infra if i["id"] not in fetch_parked])
+
+    def verify_subset(subset, worker=None):
+        try:
+            chain = compose_linear_chain(repo_dir, base_sha, subset)
+        except ValueError as exc:
+            return False, str(exc), False, [], []
+        final_sha = chain[-1][1]
+        actual_paths = diff_paths_no_renames(repo_dir, base_sha, final_sha)
+        if not actual_paths:
+            return False, "no-op: candidate already present on main (empty composed diff)", False, [], []
+        try:
+            reclass = classify_diff(actual_paths)
+        except ValueError as exc:
+            return False, str(exc), False, [], []
+        if reclass["loosened_gate"] or (reclass["tier"] == "T2" and not policy["direct_t2"]):
+            return False, f"composed diff escalated to {reclass['tier']}/gate ({reclass['t2_reasons'][:3]}), requires PR", False, [], []
+        if reclass["requires_macos"]:
+            for it in subset:
+                it["requires_macos"] = True
+        try:
+            res = verify_chain_fn(base_sha, subset, chain, worker)
+        except TypeError:
+            res = verify_chain_fn(base_sha, subset, chain)
+        if len(res) == 4:
+            ok, reason, infra, receipts = res
+        else:
+            ok, reason, infra = res
+            receipts = []
+        return ok, reason, infra, chain if ok else [], receipts if ok else []
+
+    if strategy == "speculative" and len(ready_selected) >= 2:
+        clean, verified_chain, verified_receipts, bounced, infra_failed, deferred = run_speculative(
+            ready_selected, verify_subset, workers=worker_list,
+        )
+    elif strategy == "batch" and len(ready_selected) >= 2:
+        ok, reason, infra, chain, receipts = verify_subset(ready_selected)
+        if ok:
+            clean, verified_chain, verified_receipts, bounced, infra_failed, deferred = ready_selected, chain, receipts, [], [], []
+        elif infra:
+            clean, verified_chain, verified_receipts, bounced, infra_failed, deferred = [], [], [], [], ready_selected, []
+        else:
+            clean, verified_chain, verified_receipts, bounced, infra_failed, deferred = bisect_group(ready_selected, verify_subset)
+    else:
+        ok, reason, infra, chain, receipts = verify_subset(ready_selected[:1])
+        if ok:
+            clean, verified_chain, verified_receipts, bounced, infra_failed, deferred = ready_selected[:1], chain, receipts, [], [], ready_selected[1:]
+        elif infra:
+            clean, verified_chain, verified_receipts, bounced, infra_failed, deferred = [], [], [], [], ready_selected[:1], ready_selected[1:]
+        else:
+            clean, verified_chain, verified_receipts, bounced, infra_failed, deferred = [], [], [], [(ready_selected[0], reason)], [], ready_selected[1:]
+
+    now = time.time()
+    dur = round(time.monotonic() - started, 3)
+
+    parked_ids = fetch_parked + record_infra_faults(infra_failed)
+
+    noop_ids = []
+    bounced_ids = [i["id"] for i, _ in fetch_bounced]
+    for item, reason in bounced:
+        status_val = "noop" if reason.startswith("no-op:") else "bounced"
+        conn.execute(
+            "UPDATE items SET status = ?, reason = ?, updated_at = ? WHERE id = ?",
+            (status_val, reason[:400], now, item["id"]),
+        )
+        if status_val == "bounced":
+            conn.execute(
+                "INSERT INTO outcomes (repo, item_id, outcome, strategy, duration_s, recorded_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (repo, item["id"], "bounced", strategy, dur, now),
+            )
+            bounced_ids.append(item["id"])
+            if item.get("is_auto_revert"):
+                freeze_lane(conn, repo, base, f"auto-revert {item['id']} failed Tier-1: {reason[:200]}", state_dir, now=now)
+        else:
+            noop_ids.append(item["id"])
+        append_ledger(dict(event=status_val, id=item["id"], repo=repo, base=base,
+                           tier=item["tier"], reason=reason[:300]), state_dir)
+
+    landed_ids = []
+    if clean:
+        require(len(verified_chain) == len(clean), "missing verified commit chain")
+        final_sha = verified_chain[-1][1]
+        batch_id = "batch-" + secrets.token_hex(6)
+        # Bind Tier-1 receipts, batch_id, batch_base_sha, and is_batch_tip BEFORE remote push!
+        for idx, (item_id, csha, _) in enumerate(verified_chain):
+            is_tip = 1 if idx == len(verified_chain) - 1 else 0
+            rec_json = json.dumps(verified_receipts) if is_tip else "[]"
+            conn.execute(
+                "UPDATE items SET status = 'publishing', target_base = ?, target_sha = ?, "
+                "batch_id = ?, batch_base_sha = ?, is_batch_tip = ?, tier1_receipts_json = ?, updated_at = ? WHERE id = ?",
+                (base_sha, csha, batch_id, base_sha, is_tip, rec_json, now, item_id),
+            )
+        conn.commit()
+        try:
+            cas_push(repo_dir, remote, base, base_sha, final_sha)
+        except (ValueError, sp.SubprocessError) as exc:
+            recover_publishing(conn, repo, base, repo_dir, remote, state_dir)
+            post_landed = []
+            for (cid, _, _) in verified_chain:
+                row_st = conn.execute("SELECT status FROM items WHERE id = ?", (cid,)).fetchone()
+                if row_st is not None and row_st["status"] in ("landed", "landed_batched"):
+                    post_landed.append(cid)
+            if post_landed:
+                return dict(action="recovered_after_push_error", strategy=strategy, landed=post_landed)
+            return dict(action="cas_retry", strategy=strategy, reason=str(exc))
+
+        for idx, ((item_id, csha, tree_sha), item) in enumerate(zip(verified_chain, clean)):
+            is_tip = (idx == len(verified_chain) - 1)
+            land_status = "landed" if is_tip else "landed_batched"
+            conn.execute(
+                "UPDATE items SET status = ?, landed_sha = ?, landed_at = ?, updated_at = ? WHERE id = ?",
+                (land_status, csha, now + idx * 1e-6, now, item_id),
+            )
+            conn.execute(
+                "INSERT INTO outcomes (repo, item_id, outcome, strategy, duration_s, recorded_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (repo, item_id, "landed", strategy, dur, now),
+            )
+            append_ledger(dict(
+                event="landed", id=item_id, repo=repo, base=base, base_sha=base_sha,
+                landed_sha=csha, tree_sha=tree_sha, batch_id=batch_id, verified_tip=is_tip,
+                tier=item["tier"], issue=item["issue_number"], strategy=strategy, review=item["review"],
+            ), state_dir)
+            landed_ids.append(item_id)
+            sp.run(["git", "push", "--quiet", remote, f":{item['land_ref']}"], cwd=repo_dir,
+                   stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=30)
+
+    conn.commit()
+    return dict(action="drained", strategy=strategy, landed=landed_ids,
+                bounced=bounced_ids, noop=noop_ids,
+                deferred=[i["id"] for i in deferred],
+                requeued=[i["id"] for i in infra_failed if i["id"] not in parked_ids],
+                parked=parked_ids)
+
+
+def handle_tier2_result(conn, repo, base, sha, tier1_receipts, tier2_receipts, passed, policy, state_dir=STATE):
+    """Promote refs/devloop/green on verified pass, revert entire failed batch safely, or freeze lane."""
+    now = time.time()
+    item = conn.execute(
+        "SELECT * FROM items WHERE repo = ? AND base = ? AND landed_sha = ?",
+        (repo, base, sha),
+    ).fetchone()
+    if passed:
+        req_mac = bool(item["requires_macos"]) if item else False
+        all_receipts = list(tier1_receipts) + list(tier2_receipts)
+        expected = list(policy["tier1_workflows"]) + list(policy["tier2_workflows"])
+        # Fail closed: NEVER write a green receipt with zero workflow evidence!
+        require(bool(expected), "cannot write green receipt without configured workflows")
+        check_receipt_invariants(all_receipts, expected, requires_macos=req_mac)
+        write_green_receipt(repo, sha, tier1_receipts, tier2_receipts, state_dir)
+        conn.execute(
+            """INSERT INTO lanes (repo, base, paused, paused_reason, last_green_sha, updated_at)
+               VALUES (?, ?, 0, NULL, ?, ?)
+               ON CONFLICT(repo, base) DO UPDATE SET last_green_sha = excluded.last_green_sha, updated_at = excluded.updated_at""",
+            (repo, base, sha, now),
+        )
+        # Promote strictly this verified item AND its explicit batch members (never unrelated later items!).
+        if item:
+            if item["batch_id"]:
+                conn.execute(
+                    "UPDATE items SET status = 'promoted', updated_at = ? WHERE repo = ? AND base = ? AND batch_id = ? AND status IN ('landed', 'landed_batched')",
+                    (now, repo, base, item["batch_id"]),
+                )
+            else:
+                conn.execute("UPDATE items SET status = 'promoted', updated_at = ? WHERE id = ?", (now, item["id"]))
+        append_ledger(dict(event="promoted_green", repo=repo, base=base, sha=sha), state_dir)
+        conn.commit()
+        return dict(action="promoted", sha=sha)
+
+    # NEVER auto-revert an auto-revert (prevents infinite flip-flop!), T2/state commits, or non-direct-cas repos!
+    is_revert_itself = bool(item and (item["is_auto_revert"] or item["id"].startswith("rev-")))
+    is_t2_or_state = (not item) or (item["tier"] == "T2") or bool(item["touches_state"])
+    is_direct = policy.get("mode") == "direct-cas"
+    # If this item is a batch tip, check if any batch member touched state/T2.
+    batch_has_state = False
+    if item and item["batch_id"]:
+        row_s = conn.execute(
+            "SELECT 1 FROM items WHERE batch_id = ? AND (tier = 'T2' OR touches_state = 1) LIMIT 1",
+            (item["batch_id"],),
+        ).fetchone()
+        batch_has_state = row_s is not None
+    if is_revert_itself or is_t2_or_state or batch_has_state or not is_direct or not policy.get("auto_revert_tier2", True):
+        why = "auto-revert-failure" if is_revert_itself else ("T2/state" if (is_t2_or_state or batch_has_state) else "policy")
+        reason = f"tier2 failure ({why}) on commit {sha[:12]}"
+        conn.execute(
+            """INSERT INTO lanes (repo, base, paused, paused_reason, updated_at)
+               VALUES (?, ?, 1, ?, ?)
+               ON CONFLICT(repo, base) DO UPDATE SET paused = 1, paused_reason = excluded.paused_reason, updated_at = excluded.updated_at""",
+            (repo, base, reason, now),
+        )
+        append_ledger(dict(event="lane_frozen", repo=repo, base=base, sha=sha, reason=reason), state_dir)
+        conn.commit()
+        return dict(action="frozen", sha=sha, reason=reason)
+
+    repo_dir = policy["checkout"]
+    require(bool(repo_dir) and Path(repo_dir).exists(), "missing checkout for auto-revert")
+    run_cmd("git", "fetch", "--quiet", policy["remote"], f"refs/heads/{base}", cwd=repo_dir, timeout=60)
+    revert_id = "rev-" + secrets.token_hex(6)
+    # Revert the ENTIRE batch back to batch_base_sha (or sha^ for solo) so a bad earlier commit in the batch is removed!
+    revert_target_base = (item["batch_base_sha"] if item and item["batch_base_sha"] else run_cmd("git", "rev-parse", f"{sha}^", cwd=repo_dir))
+    live = remote_head(repo_dir, policy["remote"], base)
+    try:
+        revert_tree = run_cmd("git", "merge-tree", "--write-tree", "--merge-base", sha, live, revert_target_base, cwd=repo_dir).splitlines()[0].strip()
+        require(re.fullmatch("[a-f0-9]{40}", revert_tree) is not None, "auto-revert conflict")
+    except ValueError as exc:
+        reason = f"auto-revert conflict for {sha[:12]}: {exc}"
+        conn.execute(
+            """INSERT INTO lanes (repo, base, paused, paused_reason, updated_at)
+               VALUES (?, ?, 1, ?, ?)
+               ON CONFLICT(repo, base) DO UPDATE SET paused = 1, paused_reason = excluded.paused_reason, updated_at = excluded.updated_at""",
+            (repo, base, reason, now),
+        )
+        conn.commit()
+        return dict(action="frozen", sha=sha, reason=reason)
+    revert_sha = run_cmd("git", "commit-tree", revert_tree, "-p", live, "-m", f"revert: auto-revert {sha[:12]} after Tier-2 failure", cwd=repo_dir)
+    land_ref = f"refs/local/{revert_id}"
+    conn.execute(
+        """INSERT INTO items (id, repo, base, mode, head_sha, land_ref, intent, tier, core_solo,
+           loosened_gate, touches_state, requires_macos, files_json, review_json, priority, local_only, is_auto_revert, status, created_at, updated_at)
+           VALUES (?, ?, ?, 'direct-cas', ?, ?, ?, 'T1', 1, 0, 0, 0, ?, ?, 0, 1, 1, 'queued', ?, ?)""",
+        (revert_id, repo, base, revert_sha, land_ref, f"revert: auto-revert {sha[:12]} after Tier-2 failure",
+         item["files_json"], json.dumps({"verdict": "approve", "families": 1, "model": "devloop-land-watchdog"}), now, now),
+    )
+    if item["batch_id"]:
+        conn.execute("UPDATE items SET status = 'reverted', updated_at = ? WHERE batch_id = ?", (now, item["batch_id"]))
+    else:
+        conn.execute("UPDATE items SET status = 'reverted', updated_at = ? WHERE id = ?", (now, item["id"]))
+    # Supersede descendants using Git ancestry first (immune to clock skew), falling back to landed_at.
+    item_landed_at = item["landed_at"] or item["updated_at"]
+    pending_desc = conn.execute(
+        "SELECT id, landed_sha, COALESCE(landed_at, created_at) AS lts FROM items "
+        "WHERE repo = ? AND base = ? AND status = 'landed' AND id != ?",
+        (repo, base, item["id"]),
+    ).fetchall()
+    for desc in pending_desc:
+        anc = is_git_ancestor(repo_dir, sha, desc["landed_sha"])
+        if anc is True or (anc is None and desc["lts"] > item_landed_at):
+            conn.execute("UPDATE items SET status = 'superseded', updated_at = ? WHERE id = ?", (now, desc["id"]))
+    conn.execute(
+        "INSERT INTO outcomes (repo, item_id, outcome, strategy, duration_s, recorded_at) VALUES (?, ?, 'reverted', 'watchdog', 0, ?)",
+        (repo, item["id"], now),
+    )
+    append_ledger(dict(event="auto_revert_queued", repo=repo, base=base, bad_sha=sha,
+                       revert_id=revert_id, revert_base=revert_target_base), state_dir)
+    conn.commit()
+    return dict(action="auto_revert_queued", bad_sha=sha, revert_id=revert_id, revert_sha=revert_sha)
+
+
+def drain_tier2(conn, repo, policy, verify_tier2_fn, state_dir=STATE, observe=False):
+    """Production Tier-2 verifier & green-SHA promoter (ordered by immutable landed_at)."""
+    base = policy["base"]
+    lane = conn.execute("SELECT * FROM lanes WHERE repo = ? AND base = ?", (repo, base)).fetchone()
+    if lane and lane["paused"]:
+        return dict(action="paused", reason=lane["paused_reason"])
+    rows = conn.execute(
+        "SELECT * FROM items WHERE repo = ? AND base = ? AND status = 'landed' AND landed_sha IS NOT NULL "
+        "ORDER BY COALESCE(landed_at, created_at) ASC",
+        (repo, base),
+    ).fetchall()
+    if not rows:
+        return dict(action="idle")
+    checkout = policy.get("checkout")
+    if not observe and checkout and Path(checkout).exists():
+        sp.run(["git", "fetch", "--quiet", policy.get("remote", "origin"), f"refs/heads/{base}"],
+               cwd=checkout, stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=30)
+    rows = sort_rows_by_ancestry(rows, checkout)
+    if observe:
+        return dict(action="observe_tier2", pending=[r["landed_sha"][:12] for r in rows])
+
+    outcomes = []
+    for row in rows:
+        sha = row["landed_sha"]
+        tier1_receipts = json.loads(row["tier1_receipts_json"] or "[]")
+        try:
+            # No local workflows configured -> mark landed_unverified WITHOUT writing any green receipt!
+            if not policy["tier1_workflows"] and not policy["tier2_workflows"]:
+                conn.execute("UPDATE items SET status = 'landed_unverified', updated_at = ? WHERE id = ?",
+                             (time.time(), row["id"]))
+                conn.commit()
+                outcomes.append(dict(action="landed_unverified", sha=sha))
+                continue
+            missing_t1 = [w for w in policy["tier1_workflows"] if w not in {r.get("workflow") for r in tier1_receipts}]
+            if missing_t1:
+                ok_t1, infra_t1, fetched_t1 = verify_tier2_fn(repo, sha, missing_t1)
+                if infra_t1:
+                    outcomes.append(dict(action="tier2_infra_retry", sha=sha))
+                    break
+                if not ok_t1:
+                    outcomes.append(handle_tier2_result(conn, repo, base, sha, tier1_receipts, [], False, policy, state_dir))
+                    break
+                tier1_receipts = tier1_receipts + fetched_t1
+                # Do NOT touch landed_at or updated_at when caching receipts!
+                conn.execute("UPDATE items SET tier1_receipts_json = ? WHERE id = ?",
+                             (json.dumps(tier1_receipts), row["id"]))
+                conn.commit()
+            if not policy["tier2_workflows"]:
+                outcomes.append(handle_tier2_result(conn, repo, base, sha, tier1_receipts, [], True, policy, state_dir))
+                continue
+            ok, infra, tier2_receipts = verify_tier2_fn(repo, sha, policy["tier2_workflows"])
+            if infra:
+                outcomes.append(dict(action="tier2_infra_retry", sha=sha))
+                break
+            outcomes.append(handle_tier2_result(conn, repo, base, sha, tier1_receipts, tier2_receipts, ok, policy, state_dir))
+            if not ok:
+                break
+        except (ValueError, OSError, sp.SubprocessError) as exc:
+            outcomes.append(dict(action="tier2_error", sha=sha, reason=str(exc)))
+            break
+    return dict(action="tier2_checked", results=outcomes)
+
+
+def verify_pr_identity(repo, pr_num, expected_base, expected_head_sha):
+    """Verify PR identity and target protection before touching auto-merge."""
+    fields = "number,headRefOid,headRefName,baseRefName,isCrossRepository,author,state,isDraft,mergeCommit,autoMergeRequest"
+    pr = json.loads(run_cmd("gh", "pr", "view", str(pr_num), "-R", repo, "--json", fields, timeout=30))
+    require(pr["number"] == pr_num and pr["baseRefName"] == expected_base, "PR base mismatch")
+    require(not pr["isCrossRepository"], "cross-repository PR refused for automated merge")
+    require((pr.get("author") or {}).get("login") == OWNER, "foreign PR author refused for automated merge")
+    branch = pr["headRefName"]
+    require(not branch.lower().startswith("devloop-release")
+            and not re.fullmatch(r"release/.+-v.+-[a-f0-9]{8}", branch, re.I),
+            "release PR excluded from automated merge")
+    require(pr["headRefOid"] == expected_head_sha,
+            f"PR head moved ({pr['headRefOid'][:12]} != {expected_head_sha[:12]})")
+    return pr
+
+
+def repo_has_required_checks(repo, base):
+    """Return True if repo has required status checks or merge queue; raise on transient non-404 API errors."""
+    proc = sp.run(["gh", "api", f"repos/{repo}/branches/{base}/protection/required_status_checks"],
+                  capture_output=True, text=True, timeout=20)
+    if proc.returncode == 0:
+        data = json.loads(proc.stdout)
+        if data.get("contexts") or data.get("checks"):
+            return True
+    elif "404" not in (proc.stderr or ""):
+        raise RuntimeError(f"transient GitHub API error checking protection: {proc.stderr.strip()[:160]}")
+    rproc = sp.run(["gh", "api", f"repos/{repo}/rules/branches/{base}"], capture_output=True, text=True, timeout=20)
+    if rproc.returncode == 0:
+        rules = json.loads(rproc.stdout)
+        if any(r.get("type") in ("required_status_checks", "merge_queue") for r in rules):
+            return True
+    elif "404" not in (rproc.stderr or ""):
+        raise RuntimeError(f"transient GitHub API error checking branch rules: {rproc.stderr.strip()[:160]}")
+    return False
+
+
+def disable_pr_auto_merge(repo, pr_num):
+    """Disable auto-merge on a PR and confirm via re-read that autoMergeRequest is cleared."""
+    proc = sp.run(["gh", "pr", "merge", str(pr_num), "-R", repo, "--disable-auto"],
+                  capture_output=True, text=True, timeout=30)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()[:200]
+        if is_transient_error(detail):
+            raise RuntimeError(f"transient error disabling auto-merge on #{pr_num}: {detail}")
+        raise ValueError(f"failed to disable auto-merge on #{pr_num}: {detail}")
+    check = json.loads(run_cmd("gh", "pr", "view", str(pr_num), "-R", repo,
+                               "--json", "autoMergeRequest", timeout=30))
+    require(not check.get("autoMergeRequest"), f"PR #{pr_num} still has auto-merge enabled after --disable-auto")
+
+
+def drain_envelope_mq(conn, repo, policy, state_dir=STATE, observe=False):
+    """Envelope-MQ adapter: respects pause/observe/depends_on, validates PR identity, reconciles all waiting states."""
+    base = policy["base"]
+    lane = conn.execute("SELECT * FROM lanes WHERE repo = ? AND base = ?", (repo, base)).fetchone()
+    if lane and lane["paused"]:
+        return dict(action="paused", reason=lane["paused_reason"])
+
+    now_check = time.time()
+    raw_queued = conn.execute(
+        "SELECT * FROM items WHERE repo = ? AND base = ? AND mode = 'envelope-mq' AND status = 'queued' "
+        "AND COALESCE(infra_next_retry_at, 0.0) <= ? "
+        "ORDER BY priority ASC, created_at ASC",
+        (repo, base, now_check if not observe else float("inf")),
+    ).fetchall()
+    queued = filter_ready_dependencies(conn, raw_queued, state_dir, mutate=not observe)
+    in_flight = conn.execute(
+        "SELECT * FROM items WHERE repo = ? AND base = ? AND mode = 'envelope-mq' AND status IN ('enqueued_mq', 'awaiting_owner') "
+        "ORDER BY updated_at ASC",
+        (repo, base),
+    ).fetchall()
+    if observe:
+        return dict(action="observe_mq", queued=[r["id"] for r in queued], in_flight=[r["id"] for r in in_flight])
+
+    actions = []
+    # 1. Reconcile BOTH enqueued_mq and awaiting_owner PRs with strict identity & manual-only enforcement!
+    for r in in_flight:
+        pr_num = r["pr_number"]
+        try:
+            fields = "number,state,mergedAt,mergeCommit,autoMergeRequest,headRefOid,headRefName,baseRefName,isCrossRepository,author"
+            pr = json.loads(run_cmd("gh", "pr", "view", str(pr_num), "-R", repo, "--json", fields, timeout=30))
+            now = time.time()
+            if pr["state"] == "MERGED":
+                # Validate identity BEFORE recording as approved landing!
+                head_ok = pr["headRefOid"] == r["head_sha"]
+                author_ok = (pr.get("author") or {}).get("login") == OWNER
+                base_ok = pr["baseRefName"] == r["base"] and not pr["isCrossRepository"]
+                if not (head_ok and author_ok and base_ok):
+                    reason = "PR identity/head changed before merge; not recording as approved landing"
+                    conn.execute("UPDATE items SET status = 'bounced', reason = ?, updated_at = ? WHERE id = ?",
+                                 (reason, now, r["id"]))
+                    append_ledger(dict(event="bounced", id=r["id"], repo=repo, base=base, pr=pr_num, reason=reason), state_dir)
+                    conn.commit()
+                    actions.append(dict(id=r["id"], pr=pr_num, status="bounced", reason="identity_mismatch"))
+                    continue
+                msha = (pr.get("mergeCommit") or {}).get("oid") or pr["headRefOid"]
+                merged_ts = parse_iso_ts(pr.get("mergedAt"), now)
+                conn.execute("UPDATE items SET status = 'landed', landed_sha = ?, landed_at = ?, updated_at = ? WHERE id = ?",
+                             (msha, merged_ts, now, r["id"]))
+                conn.execute("INSERT INTO outcomes (repo, item_id, outcome, strategy, duration_s, recorded_at) VALUES (?, ?, 'landed', 'envelope-mq', 0, ?)",
+                             (repo, r["id"], now))
+                append_ledger(dict(event="landed", id=r["id"], repo=repo, base=base, pr=pr_num,
+                                   landed_sha=msha, tier=r["tier"], strategy="envelope-mq"), state_dir)
+                conn.commit()
+                actions.append(dict(id=r["id"], pr=pr_num, status="landed", sha=msha))
+            elif pr["state"] == "CLOSED":
+                conn.execute("UPDATE items SET status = 'bounced', reason = 'PR closed without merge', updated_at = ? WHERE id = ?",
+                             (now, r["id"]))
+                append_ledger(dict(event="bounced", id=r["id"], repo=repo, base=base, pr=pr_num,
+                                   reason="PR closed without merge"), state_dir)
+                conn.commit()
+                actions.append(dict(id=r["id"], pr=pr_num, status="bounced"))
+            elif pr["headRefOid"] != r["head_sha"]:
+                # Disable auto-merge and confirm cleared BEFORE bouncing so an unreviewed head cannot auto-merge!
+                if pr.get("autoMergeRequest"):
+                    disable_pr_auto_merge(repo, pr_num)
+                conn.execute("UPDATE items SET status = 'bounced', reason = 'PR head changed externally', updated_at = ? WHERE id = ?",
+                             (now, r["id"]))
+                append_ledger(dict(event="bounced", id=r["id"], repo=repo, base=base, pr=pr_num,
+                                   reason="PR head changed externally"), state_dir)
+                conn.commit()
+                actions.append(dict(id=r["id"], pr=pr_num, status="bounced", reason="head_moved"))
+            else:
+                # Enforce manual-only status on ALL awaiting_owner PRs (both gate changes AND unprotected repos)!
+                if r["status"] == "awaiting_owner" and pr.get("autoMergeRequest"):
+                    disable_pr_auto_merge(repo, pr_num)
+                    append_ledger(dict(event="disabled_re_enabled_automerge", id=r["id"], repo=repo, pr=pr_num), state_dir)
+                actions.append(dict(id=r["id"], pr=pr_num, status=r["status"]))
+        except (RuntimeError, ValueError, OSError, sp.SubprocessError) as exc:
+            actions.append(dict(id=r["id"], pr=pr_num, status="reconcile_error", reason=str(exc)[:200]))
+
+    # 2. Enqueue new queued envelope-mq items (isolated per item, committing per item!)
+    for r in queued:
+        pr_num = r["pr_number"]
+        try:
+            if not pr_num:
+                branch_name = f"land/{r['id']}"
+                require(bool(policy["checkout"]), f"missing checkout for {repo}")
+                verify_checkout_remote(policy["checkout"], policy["remote"], expected_repo=repo)
+                run_cmd("git", "push", "--no-follow-tags", policy["remote"],
+                        f"{r['head_sha']}:refs/heads/{branch_name}", cwd=policy["checkout"], timeout=60)
+                body = f"{r['intent']}\n\nManaged by `devloop-land` (`{r['id']}`, tier `{r['tier']}`)."
+                if r["loosened_gate"]:
+                    body += "\n\n**Gate/policy change: requires explicit manual owner merge (auto-merge disabled).**"
+                if r["issue_number"]:
+                    body += f"\n\nCloses #{r['issue_number']}"
+                out = run_cmd("gh", "pr", "create", "-R", repo, "--base", r["base"], "--head", branch_name,
+                              "--title", r["intent"][:72], "--body", body, timeout=60)
+                m = re.search(r"/pull/(\d+)", out)
+                require(m is not None, f"could not parse PR number from: {out}")
+                pr_num = int(m.group(1))
+                conn.execute("UPDATE items SET pr_number = ?, updated_at = ? WHERE id = ?", (pr_num, time.time(), r["id"]))
+                conn.commit()
+            pr = verify_pr_identity(repo, pr_num, r["base"], r["head_sha"])
+            require(pr["state"] == "OPEN" and not pr["isDraft"], "PR must be open and non-draft")
+            if r["loosened_gate"]:
+                if pr.get("autoMergeRequest"):
+                    disable_pr_auto_merge(repo, pr_num)
+                conn.execute("UPDATE items SET status = 'awaiting_owner', updated_at = ? WHERE id = ?", (time.time(), r["id"]))
+                append_ledger(dict(event="awaiting_owner_gate_pr", id=r["id"], repo=repo, pr=pr_num), state_dir)
+                conn.commit()
+                actions.append(dict(id=r["id"], pr=pr_num, status="awaiting_owner"))
+                continue
+            if not repo_has_required_checks(repo, r["base"]):
+                # Unprotected repo: ensure auto-merge is OFF, then park cleanly in awaiting_owner!
+                if pr.get("autoMergeRequest"):
+                    disable_pr_auto_merge(repo, pr_num)
+                conn.execute("UPDATE items SET status = 'awaiting_owner', reason = 'no required checks; manual merge required', updated_at = ? WHERE id = ?",
+                             (time.time(), r["id"]))
+                append_ledger(dict(event="awaiting_owner_unprotected", id=r["id"], repo=repo, pr=pr_num), state_dir)
+                conn.commit()
+                actions.append(dict(id=r["id"], pr=pr_num, status="awaiting_owner"))
+                continue
+            proc = sp.run(
+                ["gh", "pr", "merge", str(pr_num), "-R", repo, "--auto", "--squash",
+                 "--match-head-commit", r["head_sha"]],
+                capture_output=True, text=True, timeout=60,
+            )
+            if proc.returncode == 0:
+                conn.execute("UPDATE items SET status = 'enqueued_mq', updated_at = ? WHERE id = ?", (time.time(), r["id"]))
+                append_ledger(dict(event="enqueued_mq", id=r["id"], repo=repo, pr=pr_num, tier=r["tier"]), state_dir)
+                conn.commit()
+                actions.append(dict(id=r["id"], pr=pr_num, status="enqueued_mq"))
+            else:
+                detail = (proc.stderr or proc.stdout or "").strip()[:200]
+                if is_transient_error(detail):
+                    raise RuntimeError(f"transient error enabling auto-merge on #{pr_num}: {detail}")
+                actions.append(dict(id=r["id"], pr=pr_num, status="waiting", detail=detail))
+        except (RuntimeError, OSError, sp.SubprocessError) as exc:
+            # Transient GitHub API / network error -> bounded infra retry with backoff, NEVER permanent bounce!
+            now_err = time.time()
+            tries = int(r["infra_retries"] or 0) + 1
+            if tries >= MAX_INFRA_RETRIES:
+                conn.execute("UPDATE items SET status = 'parked', infra_retries = ?, infra_next_retry_at = 0.0, reason = ?, updated_at = ? WHERE id = ?",
+                             (tries, f"parked after {tries} transient MQ errors: {str(exc)[:200]}", now_err, r["id"]))
+                actions.append(dict(id=r["id"], pr=pr_num, status="parked"))
+            else:
+                backoff = INFRA_BACKOFF_BASE_S * (2 ** (tries - 1))
+                conn.execute("UPDATE items SET infra_retries = ?, infra_next_retry_at = ?, updated_at = ? WHERE id = ?",
+                             (tries, now_err + backoff, now_err, r["id"]))
+                actions.append(dict(id=r["id"], pr=pr_num, status="infra_retry", reason=str(exc)[:200]))
+            conn.commit()
+        except ValueError as exc:
+            msg = str(exc)
+            now_err = time.time()
+            # Shared transient classifier covering BOTH gh and git transport errors (timeouts, 429, 5xx, DNS, resets).
+            if is_transient_error(msg):
+                tries = int(r["infra_retries"] or 0) + 1
+                if tries >= MAX_INFRA_RETRIES:
+                    conn.execute("UPDATE items SET status = 'parked', infra_retries = ?, infra_next_retry_at = 0.0, reason = ?, updated_at = ? WHERE id = ?",
+                                 (tries, f"parked after {tries} transient errors: {msg[:200]}", now_err, r["id"]))
+                    actions.append(dict(id=r["id"], pr=pr_num, status="parked"))
+                else:
+                    backoff = INFRA_BACKOFF_BASE_S * (2 ** (tries - 1))
+                    conn.execute("UPDATE items SET infra_retries = ?, infra_next_retry_at = ?, updated_at = ? WHERE id = ?",
+                                 (tries, now_err + backoff, now_err, r["id"]))
+                    actions.append(dict(id=r["id"], pr=pr_num, status="infra_retry", reason=msg[:200]))
+                conn.commit()
+                continue
+            conn.execute("UPDATE items SET status = 'bounced', reason = ?, updated_at = ? WHERE id = ?",
+                         (msg[:400], now_err, r["id"]))
+            append_ledger(dict(event="bounced", id=r["id"], repo=repo, base=base, pr=pr_num,
+                               reason=msg[:300]), state_dir)
+            conn.commit()
+            actions.append(dict(id=r["id"], pr=pr_num, status="bounced", reason=msg[:200]))
+
+    return dict(action="mq_drained", results=actions)
+
+
+def default_devloop_ci_verifier(repo, policy):
+    """Run devloop-ci test-ref across Tier-1 workflows, supplying local checkout objects & explicit worker."""
+    workflows = policy["tier1_workflows"]
+    require(bool(workflows), f"no tier1_workflows configured for {repo}")
+
+    def verify(base_sha, subset, chain, worker=None):
+        final_sha = chain[-1][1]
+        requires_macos = any(it["requires_macos"] for it in subset)
+        receipts = []
+        for wf in workflows:
+            cmd = ["devloop-ci", "test-ref", repo, wf, "--base", base_sha, "--head", final_sha, "--json"]
+            if policy.get("checkout"):
+                cmd.extend(["--repo-dir", policy["checkout"]])
+            if worker:
+                cmd.extend(["--worker", worker])
+            try:
+                proc = sp.run(cmd, capture_output=True, text=True, timeout=1400)
+            except sp.TimeoutExpired:
+                return False, f"{wf} timed out (1400s)", True, []
+            lines = [ln for ln in proc.stdout.splitlines() if ln.strip().startswith("{")]
+            if not lines:
+                # Missing JSON (e.g. GitHub 502 / network error / crash before receipt) -> infra fault, never false bounce!
+                return False, proc.stderr.strip()[:200] or f"{wf} produced no JSON receipt", True, []
+            rec = json.loads(lines[-1])
+            if proc.returncode != 0:
+                return False, rec.get("reason") or f"{wf} failed", bool(rec.get("infra_fault")), []
+            receipts.append(rec)
+        try:
+            check_receipt_invariants(receipts, workflows, requires_macos=requires_macos)
+        except ValueError as exc:
+            return False, str(exc), False, []
+        return True, "", False, receipts
+
+    return verify
+
+
+def default_tier2_verifier(repo, sha, workflows):
+    """Run post-land workflows via devloop-ci test-ref on exact landed SHA. Missing JSON => infra retry."""
+    receipts = []
+    for wf in workflows:
+        try:
+            proc = sp.run(
+                ["devloop-ci", "test-ref", repo, wf, "--base", sha, "--head", sha, "--json"],
+                capture_output=True, text=True, timeout=1400,
+            )
+        except sp.TimeoutExpired:
+            return False, True, []
+        lines = [ln for ln in proc.stdout.splitlines() if ln.strip().startswith("{")]
+        if not lines:
+            return False, True, []
+        rec = json.loads(lines[-1])
+        if proc.returncode != 0:
+            if rec.get("infra_fault"):
+                return False, True, []
+            return False, False, receipts
+        receipts.append(rec)
+    return True, False, receipts
+
+
+def run_deterministic_simulation(seeds=1000):
+    """Run seeded deterministic fault-injection exercising real production bisect, speculative,
+    interaction-fault rejection, gate/rename/platform invariants, and SQLite Tier-2 freeze/revert."""
+    stats = dict(
+        seeds=seeds, landed=0, bounced=0, interaction_catches=0,
+        infra_retries=0, auto_reverts=0, lane_freezes=0, invariant_violations=0,
+    )
+    with tempfile.TemporaryDirectory(prefix="devloop-sim-") as tmp:
+        sim_state = Path(tmp)
+        conn = connect_db(sim_state)
+        try:
+            for seed in range(seeds):
+                rng = random.Random(seed)
+                # 1. Production classifier & invariant fault injection
+                if seed % 7 == 0:
+                    c = classify_diff(["docs/goals.md", "AGENTS.md"], requested_tier="T0")
+                    if not (c["tier"] == "T2" and c["loosened_gate"] and c["core_solo"]):
+                        stats["invariant_violations"] += 1
+                if seed % 11 == 0:
+                    c = classify_diff([".pickcheck.json", "app/ui.dart"], requested_tier="T0")
+                    if not (c["tier"] == "T2" and c["core_solo"] and c["loosened_gate"]):
+                        stats["invariant_violations"] += 1
+                if seed % 13 == 0:
+                    try:
+                        check_migration_uniqueness(["supabase/migrations/0370_a.sql", "supabase/migrations/0370_b.sql"])
+                        stats["invariant_violations"] += 1
+                    except ValueError:
+                        pass
+                if seed % 17 == 0:
+                    # Linux-only receipt on macOS diff MUST fail closed even with mac_fallback=False!
+                    try:
+                        check_receipt_invariants(
+                            [{"workflow": "check.yml", "state": "success", "platform": "linux", "mac_fallback": False}],
+                            ["check.yml"], requires_macos=True,
+                        )
+                        stats["invariant_violations"] += 1
+                    except ValueError:
+                        pass
+                if seed % 19 == 0:
+                    try:
+                        check_receipt_invariants([{"workflow": "check.yml", "state": "success", "skipped": True}],
+                                                 ["check.yml"], requires_macos=False)
+                        stats["invariant_violations"] += 1
+                    except ValueError:
+                        pass
+
+                # 2. Production choose_strategy + bisect_group (WITH interaction faults!) + run_speculative
+                n_items = rng.randint(1, 5)
+                items = []
+                for idx in range(n_items):
+                    bad = rng.random() < 0.18
+                    core = rng.random() < 0.15
+                    t2 = rng.random() < 0.12
+                    items.append(dict(
+                        id=f"s{seed}-i{idx}",
+                        bad=bad,
+                        tier="T2" if t2 else ("T0" if rng.random() < 0.3 else "T1"),
+                        core_solo=core or t2,
+                        touches_state=t2 or rng.random() < 0.1,
+                        files=[f"pkg_{idx}/file_{idx}.py"],
+                    ))
+                rolling_p = rng.choice([0.02, 0.08, 0.15, 0.25])
+                burn = rng.uniform(0.05, 0.55)
+                strategy, selected = choose_strategy(items, rolling_p, boat_burn_ratio=burn, available_workers=3)
+
+                if len(selected) > 1 and any(it["core_solo"] or it["tier"] == "T2" for it in selected):
+                    stats["invariant_violations"] += 1
+                if rolling_p >= SPECULATIVE_FAIL_MAX and (strategy != "circuit-breaker-solo" or len(selected) != 1):
+                    stats["invariant_violations"] += 1
+
+                # Inject real pairwise interaction fault (e.g. A passes, C passes, A+C fails!)
+                interact_pair = None
+                if len(selected) >= 3 and rng.random() < 0.20:
+                    interact_pair = {selected[0]["id"], selected[2]["id"]}
+                oom_target = rng.randrange(len(selected)) if rng.random() < 0.12 else -1
+                tested_sets = []
+
+                def sim_verify(subset, worker=None):
+                    ids = frozenset(it["id"] for it in subset)
+                    tested_sets.append(ids)
+                    if oom_target != -1 and selected[oom_target]["id"] in ids and rng.random() < 0.5:
+                        return False, "exit 137 OOM", True, [], []
+                    for it in subset:
+                        if it["bad"]:
+                            return False, f"test failed in {it['id']}", False, [], []
+                    if interact_pair and interact_pair.issubset(ids):
+                        return False, "pairwise interaction failure", False, [], []
+                    chain = [(it["id"], hashlib.sha1(it["id"].encode()).hexdigest(), "0" * 40) for it in subset]
+                    return True, "", False, chain, [{"workflow": "check.yml", "state": "success", "platform": "linux"}]
+
+                if strategy == "speculative":
+                    clean, vchain, _, bounced, infra_f, deferred = run_speculative(selected, sim_verify, workers=["b1", "b2", "b3"])
+                    requeued = infra_f + deferred
+                elif strategy == "batch":
+                    ok, reason, infra, chain, recs = sim_verify(selected)
+                    if ok:
+                        clean, vchain, bounced, requeued = selected, chain, [], []
+                    elif infra:
+                        clean, vchain, bounced, requeued = [], [], [], selected
+                    else:
+                        clean, vchain, _, bounced, infra_f, deferred = bisect_group(selected, sim_verify)
+                        requeued = infra_f + deferred
+                else:
+                    ok, reason, infra, chain, _ = sim_verify(selected)
+                    clean, vchain, bounced, requeued = (
+                        (selected, chain, [], []) if ok else (([], [], [], selected) if infra else ([], [], [(selected[0], reason)], []))
+                    )
+
+                # Hard invariants:
+                if any(it["bad"] for it in clean):
+                    stats["invariant_violations"] += 1
+                clean_ids = frozenset(it["id"] for it in clean)
+                if interact_pair and interact_pair.issubset(clean_ids):
+                    stats["invariant_violations"] += 1
+                if interact_pair and clean and not interact_pair.issubset(clean_ids):
+                    stats["interaction_catches"] += 1
+                # Every landed combination MUST have actually been verified as a whole!
+                if clean and clean_ids not in tested_sets:
+                    stats["invariant_violations"] += 1
+                for it, _ in bounced:
+                    valid_interaction_bounce = bool(
+                        interact_pair and it["id"] in interact_pair and (interact_pair - {it["id"]}).issubset(clean_ids)
+                    )
+                    if not it["bad"] and not valid_interaction_bounce:
+                        stats["invariant_violations"] += 1
+                if len(vchain) != len(clean):
+                    stats["invariant_violations"] += 1
+
+                stats["landed"] += len(clean)
+                stats["bounced"] += len(bounced)
+                stats["infra_retries"] += len(requeued)
+
+                # 3. Exercise REAL production handle_tier2_result against a real isolated Git fixture!
+                if clean and seed % 50 == 0:
+                    victim = clean[-1]
+                    sim_bare = sim_state / f"bare-{seed}.git"
+                    sim_work = sim_state / f"work-{seed}"
+                    sim_bare.mkdir()
+                    git_env = {**os.environ, "GIT_AUTHOR_NAME": "Sim", "GIT_AUTHOR_EMAIL": "s@example.com",
+                               "GIT_COMMITTER_NAME": "Sim", "GIT_COMMITTER_EMAIL": "s@example.com",
+                               "GIT_CONFIG_NOSYSTEM": "1"}
+                    sp.run(["git", "init", "--bare", "-b", "main"], cwd=sim_bare, env=git_env, check=True, stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+                    sp.run(["git", "clone", str(sim_bare), str(sim_work)], cwd=sim_state, env=git_env, check=True, stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+                    (sim_work / "base.txt").write_text("base\n")
+                    sp.run(["git", "add", "base.txt"], cwd=sim_work, env=git_env, check=True)
+                    sp.run(["git", "commit", "-m", "init"], cwd=sim_work, env=git_env, check=True, stdout=sp.DEVNULL)
+                    (sim_work / "chg.txt").write_text(f"seed {seed}\n")
+                    sp.run(["git", "add", "chg.txt"], cwd=sim_work, env=git_env, check=True)
+                    sp.run(["git", "commit", "-m", "change"], cwd=sim_work, env=git_env, check=True, stdout=sp.DEVNULL)
+                    sp.run(["git", "push", "origin", "main"], cwd=sim_work, env=git_env, check=True, stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+                    vsha = run_cmd("git", "rev-parse", "HEAD", cwd=sim_work)
+                    conn.execute(
+                        """INSERT OR REPLACE INTO items (id, repo, base, mode, head_sha, land_ref, intent, tier, core_solo,
+                           loosened_gate, touches_state, requires_macos, files_json, review_json, status, landed_sha, created_at, updated_at)
+                           VALUES (?, 'ElbertePlinio/sim', 'main', 'direct-cas', ?, 'refs/land/x', 'sim', ?, 0, 0, ?, 0, '["chg.txt"]', '{}', 'landed', ?, 1.0, 1.0)""",
+                        (f"sim-{seed}", vsha, victim["tier"], int(victim["touches_state"]), vsha),
+                    )
+                    conn.commit()
+                    pol = dict(mode="direct-cas", checkout=str(sim_work), remote="origin",
+                               tier1_workflows=["check.yml"], tier2_workflows=["app.yml"], auto_revert_tier2=True)
+                    out = handle_tier2_result(conn, "ElbertePlinio/sim", "main", vsha, [], [], False, pol, state_dir=sim_state)
+                    if victim["tier"] == "T2" or victim["touches_state"]:
+                        if out["action"] != "frozen":
+                            stats["invariant_violations"] += 1
+                        stats["lane_freezes"] += 1
+                    else:
+                        if out["action"] != "auto_revert_queued":
+                            stats["invariant_violations"] += 1
+                        rev_row = conn.execute("SELECT priority, status FROM items WHERE id = ?", (out.get("revert_id"),)).fetchone()
+                        if not rev_row or rev_row["priority"] != 0 or rev_row["status"] != "queued":
+                            stats["invariant_violations"] += 1
+                        stats["auto_reverts"] += 1
+        finally:
+            conn.close()
+
+    assert stats["invariant_violations"] == 0, f"invariant violations: {stats['invariant_violations']}"
+    return stats
+
+
+def cmd_submit(args, state_dir=STATE):
+    cwd = Path(args.cwd or os.getcwd()).resolve()
+    branch = run_cmd("git", "symbolic-ref", "--short", "HEAD", cwd=cwd)
+    require(not branch.lower().startswith("devloop-release")
+            and not re.fullmatch(r"release/.+-v.+-[a-f0-9]{8}", branch, re.I),
+            "release branches are owner-only and excluded from devloop-land")
+    require(not run_cmd("git", "status", "--porcelain", cwd=cwd), "commit or isolate uncommitted changes first")
+    repo = verify_checkout_remote(cwd, args.remote, expected_repo=args.repo)
+    policy = repo_policy(repo)
+    base = args.base or policy["base"]
+    head_sha = run_cmd("git", "rev-parse", "HEAD", cwd=cwd)
+    base_ref = f"{args.remote}/{base}"
+    base_sha = run_cmd("git", "merge-base", head_sha, base_ref, cwd=cwd)
+    require(head_sha != base_sha, "nothing to land (HEAD equals base)")
+    changed = diff_paths_no_renames(cwd, base_sha, head_sha)
+    classification = classify_diff(changed, requested_tier=args.tier)
+
+    tree_files = run_cmd("git", "ls-tree", "-r", "--name-only", head_sha, cwd=cwd).splitlines()
+    check_migration_uniqueness(tree_files)
+
+    if args.review_receipt:
+        review_info = load_review_receipt(args.review_receipt, head_sha)
+    else:
+        review_info = dict(verdict="", families=0, head_sha=head_sha)
+    check_admission(classification, review_info, policy)
+
+    effective_mode = policy["mode"]
+    # Loosened-gate diffs and T2 diffs ALWAYS route through envelope-mq (owner-visible PR).
+    if classification["loosened_gate"] or (classification["tier"] == "T2" and effective_mode == "direct-cas" and not policy["direct_t2"]):
+        effective_mode = "envelope-mq"
+    if effective_mode == "direct-cas" and not args.dry_run:
+        verify_repo_private(repo)
+
+    item_id = "land-" + secrets.token_hex(6)
+    land_ref = f"refs/land/{item_id}"
+    intent = args.intent or run_cmd("git", "log", "-1", "--format=%s", head_sha, cwd=cwd)
+
+    if args.dry_run:
+        return dict(action="dry-run", id=item_id, repo=repo, base=base, mode=effective_mode,
+                    head_sha=head_sha, land_ref=land_ref, **classification)
+
+    if not args.no_push_ref:
+        run_cmd("git", "push", "--no-follow-tags", args.remote, f"{head_sha}:{land_ref}", cwd=cwd, timeout=60)
+
+    now = time.time()
+    local_only = 1 if args.no_push_ref else 0
+    with connect_db(state_dir) as conn:
+        conn.execute(
+            """INSERT INTO items (id, repo, base, mode, head_sha, land_ref, pr_number, issue_number,
+               intent, tier, core_solo, loosened_gate, touches_state, requires_macos,
+               files_json, review_json, depends_on, priority, local_only, status, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 10, ?, 'queued', ?, ?)""",
+            (item_id, repo, base, effective_mode, head_sha, land_ref, args.pr, args.issue,
+             intent, classification["tier"], int(classification["core_solo"]),
+             int(classification["loosened_gate"]), int(classification["touches_state"]),
+             int(classification["requires_macos"]), json.dumps(classification["files"]),
+             json.dumps(review_info), args.depends_on, local_only, now, now),
+        )
+        conn.commit()
+    append_ledger(dict(event="submitted", id=item_id, repo=repo, base=base, mode=effective_mode,
+                       head_sha=head_sha, tier=classification["tier"], core_solo=classification["core_solo"],
+                       issue=args.issue), state_dir)
+    return dict(action="submitted", id=item_id, repo=repo, base=base, mode=effective_mode,
+                head_sha=head_sha, land_ref=land_ref, tier=classification["tier"],
+                core_solo=classification["core_solo"])
+
+
+def cmd_status(args, state_dir=STATE):
+    with connect_db(state_dir) as conn:
+        where = "WHERE repo = ?" if args.repo else ""
+        params = (args.repo,) if args.repo else ()
+        items = [dict(r) for r in conn.execute(
+            f"SELECT id, repo, base, mode, tier, core_solo, status, head_sha, landed_sha, reason, infra_retries, updated_at "
+            f"FROM items {where} ORDER BY updated_at DESC LIMIT 30", params
+        ).fetchall()]
+        lanes = [dict(r) for r in conn.execute(f"SELECT * FROM lanes {where}", params).fetchall()]
+        repos = sorted({r["repo"] for r in items} | {l["repo"] for l in lanes})
+        rates = {rp: round(rolling_failure_rate(conn, rp), 4) for rp in repos}
+    waiting_on_me = [i for i in items if i["status"] in ("bounced", "parked", "awaiting_owner") or i["tier"] == "T2"]
+    landing = [i for i in items if i["status"] in ("queued", "publishing", "enqueued_mq")]
+    return dict(waiting_on_me=waiting_on_me, landing=landing, lanes=lanes,
+                rolling_fail_rate=rates, recent=items[:15])
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    subs = parser.add_subparsers(dest="command", required=True)
+
+    subs.add_parser("init")
+
+    sub_s = subs.add_parser("submit")
+    sub_s.add_argument("--repo")
+    sub_s.add_argument("--base")
+    sub_s.add_argument("--remote", default="origin")
+    sub_s.add_argument("--cwd")
+    sub_s.add_argument("--intent")
+    sub_s.add_argument("--tier", choices=["T0", "T1", "T2"])
+    sub_s.add_argument("--issue", type=int)
+    sub_s.add_argument("--pr", type=int)
+    sub_s.add_argument("--review-receipt", help="path to SHA-bound review receipt JSON")
+    sub_s.add_argument("--depends-on")
+    sub_s.add_argument("--no-push-ref", action="store_true")
+    sub_s.add_argument("--dry-run", action="store_true")
+
+    sub_d = subs.add_parser("drain")
+    sub_d.add_argument("--repo")
+    sub_d.add_argument("--observe", action="store_true")
+
+    sub_st = subs.add_parser("status")
+    sub_st.add_argument("--repo")
+
+    sub_p = subs.add_parser("pause")
+    sub_p.add_argument("repo")
+    sub_p.add_argument("--base", default="main")
+    sub_p.add_argument("--reason", required=True)
+
+    sub_r = subs.add_parser("resume")
+    sub_r.add_argument("repo")
+    sub_r.add_argument("--base", default="main")
+
+    sub_g = subs.add_parser("green")
+    sub_g.add_argument("repo")
+    sub_g.add_argument("sha")
+
+    sub_sim = subs.add_parser("simulate")
+    sub_sim.add_argument("--seeds", type=int, default=1000)
+
+    subs.add_parser("verify-ledger")
+
+    args = parser.parse_args()
+    if args.command == "init":
+        with connect_db() as conn:
+            conn.commit()
+        print(json.dumps(dict(action="initialized", state=str(STATE))))
+        return
+    if args.command == "simulate":
+        print(json.dumps(run_deterministic_simulation(args.seeds), sort_keys=True))
+        return
+    if args.command == "verify-ledger":
+        print(json.dumps(dict(action="verified", entries=verify_ledger())))
+        return
+    if args.command == "green":
+        print(json.dumps(check_green_receipt(args.repo, args.sha), sort_keys=True))
+        return
+    if args.command == "submit":
+        print(json.dumps(cmd_submit(args), sort_keys=True))
+        return
+    if args.command == "status":
+        print(json.dumps(cmd_status(args), sort_keys=True))
+        return
+    if args.command in ("pause", "resume"):
+        with connect_db() as conn:
+            paused = 1 if args.command == "pause" else 0
+            reason = args.reason if args.command == "pause" else None
+            conn.execute(
+                """INSERT INTO lanes (repo, base, paused, paused_reason, updated_at)
+                   VALUES (?, ?, ?, ?, ?)
+                   ON CONFLICT(repo, base) DO UPDATE SET paused = excluded.paused,
+                   paused_reason = excluded.paused_reason, updated_at = excluded.updated_at""",
+                (args.repo, args.base, paused, reason, time.time()),
+            )
+            conn.commit()
+        print(json.dumps(dict(action=args.command, repo=args.repo, base=args.base)))
+        return
+    if args.command == "drain":
+        STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with (STATE / "drain.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            cfg = load_config()
+            repos = [args.repo] if args.repo else sorted(cfg.get("repos", {}).keys())
+            workers, burn = live_boat_pool()
+            out = {}
+            with connect_db() as conn:
+                for rp in repos:
+                    pol = repo_policy(rp, cfg)
+                    res = {}
+                    # Reconcile merged PRs BEFORE direct-cas so GitHub PR landings are recorded ahead of new direct commits!
+                    try:
+                        res["envelope_mq"] = drain_envelope_mq(conn, rp, pol, observe=args.observe)
+                    except (ValueError, OSError, sp.SubprocessError) as exc:
+                        res["envelope_mq"] = dict(action="error", reason=str(exc)[:300])
+                    if pol["mode"] == "direct-cas":
+                        try:
+                            res["direct_cas"] = drain_direct_cas(
+                                conn, rp, pol, default_devloop_ci_verifier(rp, pol),
+                                observe=args.observe, boat_burn=burn, workers=workers or None,
+                            )
+                        except (ValueError, OSError, sp.SubprocessError) as exc:
+                            res["direct_cas"] = dict(action="error", reason=str(exc)[:300])
+                    try:
+                        res["tier2"] = drain_tier2(conn, rp, pol, default_tier2_verifier, observe=args.observe)
+                    except (ValueError, OSError, sp.SubprocessError) as exc:
+                        res["tier2"] = dict(action="error", reason=str(exc)[:300])
+                    out[rp] = res
+            print(json.dumps(out, sort_keys=True))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, OSError, sqlite3.Error, sp.SubprocessError) as exc:
+        print(json.dumps(dict(action="error", reason=str(exc))), file=sys.stderr)
+        sys.exit(1)

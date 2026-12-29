@@ -41,10 +41,70 @@ def save(path, value):
 
 
 def github(slug, path, data=None):
-    args = ["gh", "api", "repos/" + slug + "/" + path]
+    route = "repos/" + slug + ("/" + path if path else "")
+    args = ["gh", "api", route]
     if data is not None:
         args += ["--method", "POST", "--input", "-"]
     return json.loads(run(*args, data=json.dumps(data) if data is not None else None))
+
+
+BILLING_PATTERNS = ("spending limit", "payments have failed", "billing limit", "account has been locked", "locked due to a billing issue")
+
+
+def is_private_billing_blocked(slug, sha, checks):
+    """Return True ONLY when slug is a private owner repo and every failed Actions job has positive billing-refusal evidence."""
+    if not slug.startswith(OWNER + "/"):
+        return False
+    meta = github(slug, "")
+    if not meta.get("private"):
+        return False
+    jobs = checks.get("check_runs") or []
+    if not jobs or checks.get("total_count") != len(jobs):
+        return False
+    failed_actions = []
+    for j in jobs:
+        if j.get("head_sha") != sha or j.get("status") != "completed":
+            return False
+        app_slug = (j.get("app") or {}).get("slug")
+        concl = j.get("conclusion")
+        if concl in ("success", "skipped"):
+            continue
+        if app_slug == "github-actions" and concl == "failure":
+            failed_actions.append(j)
+            continue
+        return False
+    if not failed_actions:
+        return False
+    # Prove every failed Actions job had zero started steps AND a GitHub billing/spending-limit annotation.
+    for j in failed_actions:
+        jid = int(j["id"])
+        job_detail = github(slug, f"actions/jobs/{jid}")
+        if job_detail.get("steps"):
+            return False
+        anns = github(slug, f"check-runs/{jid}/annotations")
+        if not isinstance(anns, list) or not anns:
+            return False
+        messages = " ".join((a.get("message") or "").lower() for a in anns)
+        if not any(pat in messages for pat in BILLING_PATTERNS):
+            return False
+    return True
+
+
+def local_green_verified(slug, sha):
+    """Accept verified devloop-land or complete devloop-ci shadow/local gate for private Personal repos."""
+    if not slug.startswith(OWNER + "/"):
+        return False
+    for cmd in (
+        ["devloop-land", "green", slug, sha],
+        ["devloop-ci", "green", "--allow-shadow", slug, sha],
+    ):
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            if res.returncode == 0:
+                return True
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return False
 
 
 def green(slug, sha, allow_empty=False):
@@ -52,10 +112,19 @@ def green(slug, sha, allow_empty=False):
     jobs = checks["check_runs"]
     if not jobs and checks["total_count"] == 0:
         return allow_empty
-    return (checks["total_count"] == len(jobs)
-            and any((j.get("app") or {}).get("slug") == "github-actions" and j["conclusion"] == "success" for j in jobs)
-            and all(j["head_sha"] == sha and j["status"] == "completed"
-                    and j["conclusion"] in ("success", "skipped") for j in jobs))
+    github_ok = (
+        checks["total_count"] == len(jobs)
+        and any((j.get("app") or {}).get("slug") == "github-actions" and j["conclusion"] == "success" for j in jobs)
+        and all(j["head_sha"] == sha and j["status"] == "completed"
+                and j["conclusion"] in ("success", "skipped") for j in jobs)
+    )
+    if github_ok:
+        return True
+    # Strict preparation-only fallback (allow_empty=True; finish() passes False and stays 100% strict):
+    # Requires private owner repo + proven 0-step Actions billing block + complete local verification.
+    if allow_empty and is_private_billing_blocked(slug, sha, checks):
+        return local_green_verified(slug, sha)
+    return False
 
 
 def release_settings(c, suffix=""):

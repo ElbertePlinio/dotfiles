@@ -1,5 +1,7 @@
 # One final validation at a time per destination
 
+When a repository is enrolled in `~/.config/devloop/land.json` and `devloop-land.timer` is active, prefer fire-and-forget `devloop-land submit` instead of holding this serial lock across validation and CI. Use `merge_window.py` below for non-enrolled repositories or during rollback.
+
 Use this for every authorized merge in owner GitHub projects (ElbertePlinio and Pickforge). It also covers new repositories there. Skip narrower requests, forks into other owners and release automation. Never edit or merge a devloop-release PR. This cooperative queue grants no permissions and cannot control manual or external merges.
 
 Run M as `python3 -IB ~/.agents/skills/kickoff/scripts/merge_window.py` in the lead's worktree. Use `--remote NAME` before the action throughout if the canonical target remote differs from origin. Keep the same lead, host, branch and checkout. The owner PC holds the only queue. Other machines can execute the lead's checks against the same revisions. Return proof to the lead. Never initialize a second queue or proceed without the owner host. A remote lead needs an authorized handoff to the PC.

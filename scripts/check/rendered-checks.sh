@@ -144,6 +144,24 @@ else
   err "CI controller tests failed"
   cat "$TMP/devloop-ci.log" >&2
 fi
+if python3 -IB "$ROOT/scripts/test-devloop-land.py" >"$TMP/devloop-land.log" 2>&1; then
+  pass "devloop-land preserves CAS, batching, bisect, migration, and recovery invariants"
+else
+  err "devloop-land tests failed"
+  cat "$TMP/devloop-land.log" >&2
+fi
+if python3 -IB "$ROOT/scripts/test-devloop-release.py" >"$TMP/devloop-release.log" 2>&1; then
+  pass "devloop-release accepts verified local gates only on private personal repos"
+else
+  err "devloop-release tests failed"
+  cat "$TMP/devloop-release.log" >&2
+fi
+if python3 -IB "$ROOT/scripts/test-devloop-perf-demon.py" >"$TMP/devloop-perf-demon.log" 2>&1; then
+  pass "Perf Demon cancels linear drift under ABBA and catches surviving diff mutants"
+else
+  err "devloop-perf-demon tests failed"
+  cat "$TMP/devloop-perf-demon.log" >&2
+fi
 check_retired_target_removals
 check_active_retired_references
 check_retired_reference_scanner_regressions

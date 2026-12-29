@@ -217,9 +217,19 @@ class Routing(unittest.TestCase):
             self.assertEqual(contexts, ["context=devloop-ci/cli-ui.yml", "context=devloop-ci/ui-tokens.yml"])
 
     def test_coverage_worker_cannot_mask_a_failed_test_or_claim_success_without_a_report(self):
+        import io
+        import tarfile
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            data = b"SF:src/a.ts\nLF:10\nLH:9\nend_of_record\n"
+            info = tarfile.TarInfo(name="coverage/lcov.info")
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+        good_archive = buf.getvalue()
+
         def run(argv, stdin, stdout, **kwargs):
             self.assertEqual(argv[:3], ["prlimit", "--fsize=33554432", "--"])
-            stdout.write(bytes.fromhex("1f8b") + bytes(30))
+            stdout.write(good_archive)
             return Mock(returncode=1)
 
         with patch("subprocess.run", side_effect=run), self.assertRaisesRegex(ValueError, "worker failed"):
@@ -228,7 +238,13 @@ class Routing(unittest.TestCase):
         self.assertEqual(report.stat().st_mode & 0o077, 0)
         with patch("subprocess.run", return_value=Mock(returncode=0)), self.assertRaisesRegex(ValueError, "missing"):
             ci["collect_coverage"](["ssh"], None, self.sha)
-        self.assertEqual(report.stat().st_size, 32)
+        # Small gzip payload with no lcov.info must be rejected by zero-work guard!
+        def run_empty_gz(argv, stdin, stdout, **kwargs):
+            stdout.write(bytes.fromhex("1f8b") + bytes(30))
+            return Mock(returncode=0)
+        with patch("subprocess.run", side_effect=run_empty_gz), self.assertRaisesRegex(ValueError, "zero-work guard"):
+            ci["collect_coverage"](["ssh"], None, self.sha)
+        self.assertEqual(report.stat().st_size, len(good_archive))
 
     def test_coverage_uses_live_develop_base_without_changing_main(self):
         record = dict(self.job, blob=ci["COVERAGE"], mode="local", results={})
@@ -882,6 +898,81 @@ with f.ThreadPoolExecutor(1) as pool:
             read("workflow/disable", "PUT")
         self.assertEqual(read("workflow"), "new")
         self.assertEqual(fetch.call_count, 4)
+
+    def test_zero_work_guard_blocks_zero_tests_and_allows_passing_suites(self):
+        ci["check_zero_work"](b"running 4 tests\ntest result: ok. 4 passed; 0 failed", ci["CLI_UI"])
+        ci["check_zero_work"](b"00:02 +12: All tests passed!", ci["PICKDECK_APP"])
+        ci["check_zero_work"](b"No tests found", self.job["blob"])  # audit blob is exempt
+        for bad in (b"0 tests ran\n", b"No tests found\n", b"Ran 0 tests in 0.001s",
+                    b"test result: ok. 0 passed; 0 failed; 0 ignored",
+                    b"test result: ok. 0 passed; 0 failed; 3 ignored"):
+            with self.assertRaisesRegex(ValueError, "zero-work guard"):
+                ci["check_zero_work"](bad, ci["PICKDECK_APP"])
+        with self.assertRaisesRegex(ValueError, "zero-work guard"):
+            ci["check_zero_work"](b"No tests found", "83849cf54b9d115b0bf9eee3bcd4a42c1287e590")
+
+    def test_oom_137_and_enospc_classify_as_lost_infra_fault(self):
+        real = ci["sp"].run
+
+        def here(argv, **kwargs):
+            return real(["bash", "-c", argv[-1]], **kwargs)
+
+        with patch.dict(module, STATE=self.root / "s"), patch("subprocess.run", here):
+            with self.assertRaises(ci["Lost"]):
+                ci["run_logged"]([], ["bash", "-c", "exit 137"], self.source, 30, "oom")
+            with self.assertRaises(ci["Lost"]):
+                ci["run_logged"]([], ["bash", "-c", "echo 'No space left on device' >&2; exit 1"], self.source, 30, "disk")
+
+    def test_pool_workers_prefers_idle_vms_and_skips_unstartable(self):
+        cfg = self.root / ".config"
+        cfg.mkdir(parents=True, exist_ok=True)
+        (cfg / "t3-workers.json").write_text(json.dumps({
+            "workers": [
+                {"name": "boat", "sshHost": "t3-boat-vm", "provider": {"kind": "boat"}},
+                {"name": "boat-2", "sshHost": "t3-boat-vm-2", "provider": {"kind": "boat"}},
+                {"name": "boat-3", "sshHost": "t3-boat-vm-3", "provider": {"kind": "boat"}},
+            ]
+        }))
+        status = json.dumps({
+            "workers": [
+                {"name": "boat", "boat": {"state": "stopped", "startable": True}},
+                {"name": "boat-2", "boat": {"state": "idle", "startable": False}},
+                {"name": "boat-3", "boat": {"state": "stopped", "startable": False}},
+            ]
+        })
+        with patch.dict(module, call=lambda *a, **kw: status):
+            workers = ci["pool_workers"]()
+        self.assertEqual(workers, [("boat-2", "t3-boat-vm-2"), ("boat", "t3-boat-vm")])
+
+    def test_test_ref_emits_receipt_and_shadow_gate_requires_complete_workflow_set(self):
+        base, head, tree = "a" * 40, "b" * 40, "c" * 40
+        def fake_verify(info, pull, receipt, local_repo_dir=None, trusted=None):
+            self.assertIs(trusted, False)
+            receipt.update(platform="linux", mac_fallback=True, worker="t3-boat-vm-2", duration_s=1.2)
+            return tree
+        with patch.dict(module, verify=fake_verify, fingerprint=lambda *a, **kw: "fp-1"):
+            rec = ci["test_ref"]("pickforge/test", "ci.yml", base, head)
+        self.assertEqual((rec["state"], rec["tree"], rec["mac_fallback"], rec["worker"]),
+                         ("success", tree, True, "t3-boat-vm-2"))
+        # Shadow gate requires EVERY active non-release workflow to be covered and green!
+        main = dict(state="success", tree=self.sha, sha=self.sha, runner="worker")
+        ci["save"](self.path, dict(self.job, mode="shadow", results=dict(main=main)))
+        self.assertEqual(ci["gate"](self.job["repo"], self.sha, allow_shadow=False), "github")
+        # Single active workflow covered -> local
+        one_wf = {"total_count": 1, "workflows": [{"path": ".github/workflows/ci.yml", "state": "active"}]}
+        with patch.dict(module, api=lambda route, *a: one_wf if "actions/workflows" in route else self.api(route, *a)):
+            self.assertEqual(ci["gate"](self.job["repo"], self.sha, allow_shadow=True), "local")
+        # Second active non-release workflow missing -> fails closed!
+        two_wfs = {"total_count": 2, "workflows": [
+            {"path": ".github/workflows/ci.yml", "state": "active"},
+            {"path": ".github/workflows/app.yml", "state": "active"},
+        ]}
+        with patch.dict(module, api=lambda route, *a: two_wfs if "actions/workflows" in route else self.api(route, *a)):
+            with self.assertRaisesRegex(ValueError, "incomplete shadow coverage"):
+                ci["gate"](self.job["repo"], self.sha, allow_shadow=True)
+        # Untested shadow SHA fails closed
+        with self.assertRaisesRegex(ValueError, "untested shadow"):
+            ci["gate"](self.job["repo"], "d" * 40, allow_shadow=True)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,11 @@
+[Unit]
+Description=Run Perf Demon nightly off the merge critical path
+
+[Timer]
+OnCalendar=*-*-* 04:15:00
+RandomizedDelaySec=20min
+Persistent=true
+Unit=devloop-perf-demon.service
+
+[Install]
+WantedBy=timers.target
