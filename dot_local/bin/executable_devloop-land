@@ -784,12 +784,17 @@ def recheck_item(paths, item, policy):
     return plan
 
 
+EMPTY_STEP = "defer: no change against speculative predecessor"
+
+
 def check_composed_reviews(repo_dir, base_sha, subset, chain, policy):
     """A neighboring item's reviewers cannot cover a newly exposed path."""
     parent = base_sha
     for item, (_, commit, _) in zip(subset, chain, strict=True):
         if not item["is_auto_revert"]:
             paths = diff_paths_no_renames(repo_dir, parent, commit)
+            # A preceding candidate can supply the same change, but its push can still fail.
+            require(paths, EMPTY_STEP)
             plan = recheck_item(paths, item, policy)
             require(not plan["owner_required"], "owner approval required on composed item")
             require(plan["tier"] != "T2" or policy["direct_t2"], "T2 requires PR")
@@ -910,6 +915,9 @@ def run_speculative(group, verify_fn, workers=None):
         if ok:
             green_len = idx + 1
             best_chain, best_receipts = chain, receipts
+        elif reason == EMPTY_STEP:
+            # Retry against the live base. Only that check can resolve an item as noop.
+            return group[:green_len], best_chain, best_receipts, [], [], group[idx:]
         elif infra:
             # Only group[idx] hit the infra fault; group[idx+1:] are deferred innocently.
             return group[:green_len], best_chain, best_receipts, [], [group[idx]], group[idx + 1:]

@@ -119,6 +119,13 @@ def attempt(case, rules, model):
     return {True: "pass", False: "fail", None: "not exercised"}[passed], why, trace
 
 
+def case_context(source, rules, case):
+    """Use the skill bodies from the same checkout as the rendered instructions."""
+    folder = source / "dot_agents/skills"
+    bodies = [(folder / skill / "SKILL.md").read_text() for skill in getattr(case, "SKILLS", ())]
+    return "\n\n".join([rules, *bodies])
+
+
 def main():
     names = sorted(p.stem for p in (HERE / "cases").glob("*.py"))
     parser = argparse.ArgumentParser(description=__doc__)
@@ -139,8 +146,7 @@ def main():
     with ThreadPoolExecutor(2) as pool, stop_on_interrupt(pool):
         for name in args.cases or names:
             case = load(HERE / "cases" / f"{name}.py")
-            selected = [source / "dot_agents/skills" / name / "SKILL.md" for name in getattr(case, "SKILLS", ())]
-            context = "\n\n".join([rules, *(path.read_text() for path in selected)])
+            context = case_context(source, rules, case)
             results = list(pool.map(lambda _: attempt(case, context, args.model), range(args.runs)))
             counts = collections.Counter(verdict for verdict, _, _ in results)
             print(f"{name}: " + ", ".join(f"{n} {verdict}" for verdict, n in counts.items()))
