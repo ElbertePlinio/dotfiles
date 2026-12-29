@@ -6,4 +6,4 @@ disable-model-invocation: true
 
 Be unreasonably ambitious.
 
-Apply this to the task given with this invocation, or to the current task when none is given. Aim for the best result that can exist, not the first result that works. For this task, this bar takes precedence over the smallest-change rule and the limit on scope. The rules on safety, secrets, pushes, and confirmation stay in force. Verify the result against this bar before you stop.
+Apply this to the requested outcome, or the active task if none is named. Pursue the best result you can verify. Explore beyond the smallest change when that materially improves the outcome. Keep the authorized endpoint, safety, privacy, push and confirmation rules. A question remains an assessment. Choose the simplest approach that meets this bar. Extra agents, scope and rounds need a concrete benefit and the normal review limits still apply.

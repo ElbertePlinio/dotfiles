@@ -38,3 +38,11 @@ Use `agent-metrics --save` to check write access and refresh the files. Each fil
 To stop collection, run `systemctl --user disable --now agent-metrics.timer`. Snapshots stay local.
 
 Run `python3 -IB scripts/test-agent-metrics.py` to check the projection contract using a disposable WAL database.
+
+## Review outcomes
+
+[Record one sample per integrated revision](../dot_agents/skills/review-loop/references/measurement.md) on the owner machine. These optional observations have their own coverage and can include authorized queue integrations without a PR. The existing delivery count still comes from linked PRs. Review time is elapsed time including fixes. Medians exclude changes without review. Each extra round counts once even when several reviewers work concurrently.
+
+Use `agent-metrics --json` for the number of samples, rounds, unique confirmed causes and findings exclusive to each reviewer family by risk tier. Use the same numeric identifier for duplicate reports. Only explicitly checked post-merge outcomes enter the regression denominator. Attribute later observations to the original merge week. Missing measurements stay unknown. The comparison counts group observed current and proposed tiers on both delivery routes. Late observations stay in the local record, but only merges within the two reporting weeks appear in the aggregate. These data cannot establish causation or savings.
+
+Summary files retain only counts, time, tier, merge date and observed outcome, keyed locally by full merge SHA. They contain no free text, project paths or conversation IDs. Repeating the same observation is idempotent. A conflicting sample or attempted reversal of a confirmed regression fails. Stop recording to opt out. Existing snapshots remain readable.

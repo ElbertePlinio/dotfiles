@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import re
 import sqlite3
 import stat
 import sys
@@ -138,6 +139,94 @@ def period(start, deliveries, answers):
     }
 
 
+TIERS = ("T0", "T1", "T2")
+
+
+def finding_counts(confirmed):
+    """One numeric id per verified cause, shared by reviewers who found the same issue."""
+    if not isinstance(confirmed, dict) or not confirmed.keys() <= FAMILIES.keys():
+        raise ValueError("unknown reviewer")
+    owners = defaultdict(set)
+    for provider, ids in confirmed.items():
+        if not isinstance(ids, list) or any(type(i) is not int or i < 1 for i in ids):
+            raise ValueError("expected numeric cause ids")
+        for i in ids:
+            owners[i].add(provider)
+    exclusive = Counter(next(iter(group)) for group in owners.values() if len(group) == 1)
+    return len(owners), {FAMILIES[p]: exclusive[p] for p in confirmed}
+
+
+def review_sample(data):
+    if not isinstance(data, dict) or data.get("tier") not in TIERS:
+        raise ValueError("missing tier")
+    merged = instant(data.get("merged_at"))
+    rounds, seconds = data.get("rounds"), data.get("seconds")
+    if not merged or any(type(n) is not int or n < 0 for n in (rounds, seconds)):
+        raise ValueError("invalid review measurements")
+    total, exclusive = finding_counts(data.get("confirmed"))
+    if bool(rounds) != bool(exclusive) or (not rounds and seconds):
+        raise ValueError("reviewers and rounds must agree")
+    comparison = {}
+    if "current_tier" in data or "proposed_tier" in data:
+        if data.get("current_tier") not in TIERS or data.get("proposed_tier") not in TIERS:
+            raise ValueError("expected both observed tiers")
+        comparison = dict(current_tier=data["current_tier"], proposed_tier=data["proposed_tier"])
+    return dict(comparison, tier=data["tier"], merged_at=merged.astimezone(ZONE).isoformat(), rounds=rounds,
+                seconds=seconds, confirmed=total, exclusive=exclusive, regression=None)
+
+
+def review_state(home):
+    state = home / ".local/state/agent-metrics"
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = state.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o077 or info.st_uid != os.getuid():
+        raise ValueError("private directory required")
+    return state
+
+
+def record_review(home, sha, data=None, regression=None):
+    if not re.fullmatch("[0-9a-f]{40}", sha):
+        raise ValueError("expected full merge SHA")
+    path = review_state(home) / ("review-" + sha + ".json")
+    if path.is_symlink():
+        raise ValueError("unsafe record")
+    if regression is None:
+        sample = review_sample(data)
+        if path.exists():
+            previous = json.loads(path.read_text())
+            if dict(previous, regression=None) != sample:
+                raise ValueError("conflicting record")
+            return
+    else:
+        sample = json.loads(path.read_text())
+        if sample["regression"] and not regression:
+            raise ValueError("cannot clear a confirmed regression")
+        sample["regression"] = regression
+    with staged(path, json.dumps(sample)) as temp:
+        temp.replace(path)
+
+
+def review_period(start, samples):
+    groups = defaultdict(list)
+    for sample in samples:
+        if start <= instant(sample["merged_at"]) < start + WEEK:
+            groups[sample["tier"]].append(sample)
+    result = {}
+    for tier in TIERS:
+        rows = groups[tier]
+        reviewed = [r for r in rows if r["rounds"]]
+        observed = [r for r in rows if r["regression"] is not None]
+        comparison = Counter(f"{r['current_tier']}->{r['proposed_tier']}" for r in rows if "current_tier" in r)
+        result[tier] = dict(deliveries=len(rows), comparison=dict(comparison), time=timing([r["seconds"] for r in reviewed]),
+                            rounds=sum(r["rounds"] for r in rows),
+                            extra_rounds=sum(r["rounds"] - 1 for r in reviewed),
+                            confirmed=sum(r["confirmed"] for r in rows),
+                            exclusive={name: sum(r["exclusive"].get(name, 0) for r in rows)
+                                       for name in FAMILIES.values()},
+                            observed=len(observed), regressions=sum(r["regression"] for r in observed))
+    return result
+
+
 def collect(home, now):
     end = now.astimezone(ZONE).replace(hour=0, minute=0, second=0, microsecond=0)
     path = home / ".t3/userdata/statev2.sqlite"
@@ -152,9 +241,11 @@ def collect(home, now):
                    if root in leads and p in FAMILIES and (stamp := instant(at))]
     rows = [delivery(group, roots, leads) for group in links.values()]
     valid = [row for row in rows if row]
+    samples = [json.loads(p.read_text()) for p in (home / ".local/state/agent-metrics").glob("review-*.json")
+               if not p.is_symlink()]
     return {"as_of": end.date().isoformat(), "timezone": ZONE.key,
-            "current": period(end - WEEK, valid, answers),
-            "previous": period(end - WEEK * 2, valid, answers)}
+            "current": dict(period(end - WEEK, valid, answers), reviews=review_period(end - WEEK, samples)),
+            "previous": dict(period(end - WEEK * 2, valid, answers), reviews=review_period(end - WEEK * 2, samples))}
 
 
 def duration(sample):
@@ -176,6 +267,15 @@ def summary(result):
     rows.extend([["Início até integração", *(duration(s["lead_to_merge"]) for s in periods)],
                  ["Vínculo até integração", *(duration(s["link_to_merge"]) for s in periods)],
                  ["Pedidos respondidos", *(s["answered"] for s in periods)]])
+    for tier in TIERS:
+        readings = [s["reviews"][tier] for s in periods]
+        if any(r["deliveries"] for r in readings):
+            rows.extend([[f"{tier} · tempo de revisão", *(duration(r["time"]) for r in readings)],
+                         [f"{tier} · rodadas extras", *(r["extra_rounds"] for r in readings)],
+                         [f"{tier} · causas confirmadas", *(r["confirmed"] for r in readings)],
+                         [f"{tier} · regressões observadas", *(
+                             f"{r['regressions']}/{r['observed']}" if r["observed"] else "sem amostra"
+                             for r in readings)]])
     table = "\n".join("| " + " | ".join(map(str, row)) + " |" for row in rows)
     return (f"Indicadores do T3 até 00h de {result['as_of']} em São Paulo\n\n{table}\n\n"
             "Cada PR conta uma vez na assinatura que liderava no vínculo.\n"
@@ -196,11 +296,7 @@ def staged(path, content):
 
 
 def save(home, result):
-    state = home / ".local/state/agent-metrics"
-    state.mkdir(mode=0o700, parents=True, exist_ok=True)
-    info = state.lstat()
-    if not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o077 or info.st_uid != os.getuid():
-        raise ValueError("private directory required")
+    state = review_state(home)
     archive = state / (result["as_of"] + ".json")
     latest = state / "latest.md"
     with staged(archive, json.dumps(result, indent=2) + "\n") as data, staged(latest, summary(result)) as text:
@@ -213,10 +309,22 @@ def main():
     mode = cli.add_mutually_exclusive_group()
     mode.add_argument("--save", action="store_true", help="write the private daily snapshot quietly")
     mode.add_argument("--json", action="store_true", help="print aggregate JSON")
+    mode.add_argument("--record-review", metavar="MERGE_SHA", help="read one sanitized review summary from stdin")
+    mode.add_argument("--regression", nargs=2, metavar=("MERGE_SHA", "yes|no"), help="record observed outcome")
     args = cli.parse_args()
+    if args.record_review or args.regression:
+        try:
+            if args.record_review:
+                record_review(Path.home(), args.record_review, json.load(sys.stdin))
+            else:
+                sha, result = args.regression
+                record_review(Path.home(), sha, regression={"yes": True, "no": False}[result])
+        except (ValueError, KeyError, OSError, TypeError):
+            cli.error("registro inválido, conflitante ou indisponível")
+        return
     try:
         result = collect(Path.home(), datetime.now(ZONE))
-    except (sqlite3.Error, OSError, ValueError) as error:
+    except (sqlite3.Error, OSError, ValueError, KeyError, TypeError) as error:
         sys.exit(f"Falha ao ler os dados locais do T3 ({type(error).__name__}).")
     if not args.save:
         print(json.dumps(result, indent=2) if args.json else summary(result), end="\n" if args.json else "")

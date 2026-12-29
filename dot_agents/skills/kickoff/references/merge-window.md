@@ -1,6 +1,6 @@
 # One final validation at a time per destination
 
-When a repository is enrolled in `~/.config/devloop/land.json` and `devloop-land.timer` is active, prefer fire-and-forget `devloop-land submit` instead of holding this serial lock across validation and CI. Use `merge_window.py` below for non-enrolled repositories or during rollback.
+Use the queue only for an enrolled owner repository with an active devloop-land.timer, configured behavior proof and supported independent run evidence. See [admission](../../review-loop/references/admission.md). Otherwise use the window below before submitting anything. Never run both paths or fall back after a submission without reconciling the exact candidate.
 
 Use this for every authorized merge in owner GitHub projects (ElbertePlinio and Pickforge). It also covers new repositories there. Skip narrower requests, forks into other owners and release automation. Never edit or merge a devloop-release PR. This cooperative queue grants no permissions and cannot control manual or external merges.
 

@@ -4,7 +4,7 @@
 
 ## Architecture
 
-Agents (or trusted collaborators) finish a change, run fast local Tier-0 checks, and execute `devloop-land submit`. The command pushes an immutable candidate ref (`refs/land/<id>`) to the remote, records the intent in `~/.local/state/devloop-land/state.db`, and exits immediately.
+Agents finish a change, run the focused checks, inspect `devloop-land plan`, collect independent review when required and execute `devloop-land submit` with the matching evidence. The command pushes an immutable candidate ref (`refs/land/<id>`) to the remote, records the intent in `~/.local/state/devloop-land/state.db`, and exits immediately.
 
 Two integration adapters share one hash-chained ledger (`~/.local/state/devloop-land/ledger.jsonl`) and one mechanical policy engine:
 
@@ -23,6 +23,16 @@ Two integration adapters share one hash-chained ledger (`~/.local/state/devloop-
   - `p >= 22%`: circuit-breaker drops to `B=1` serial.
 - **Safe Tier-2 promotion (`devloop` & `devloop-release`):** Nightly installs follow verified green receipts (`devloop-land green <repo> <sha>`), never raw unverified `main`. Tier-2 failures auto-revert safe T0/T1 code commits and freeze the lane on T2/state commits.
 - **Release isolation:** `release/*` and `devloop-release*` branches are rejected; `devloop-release` remains owner-only.
+
+## Review and proof
+
+Risk tiers control review depth. The numbered CI stages below are separate. Follow the [admission procedure](../dot_agents/skills/review-loop/references/admission.md) from a clean branch. Plan prints the effective decision without submitting or running configured commands. Always supply the assessed tier. Paths cannot establish intent.
+
+- The default `review_policy` is `shadow`. Compare `current_tier` and `proposed_tier` on the same paths. The higher floor applies, including for database files, sensitive file names and code inside presentation directories. Inspect discrepancies and retained owner holds before opting in.
+- An owner can explicitly set `review_policy` to `evidence` per repository. Informational Markdown notes under the lesson store then require at least T1 and keep manual owner integration. Changes to permissions, executable checks, policy or other sensitive behavior still require T2. Keep `t0_review` at `single` until the owner opts into `mechanical-only` with sufficient coverage. To undo a trial, restore shadow and single before the next submission. Drain or reconcile in-flight items separately.
+- Configure `proof_commands` locally with a nonempty list of trusted argument arrays for each enrolled project. For example, a Python project might use `[["python3", "-IB", "tests/behavior.py"]]`. Use meaningful tests that fail when no cases run. Do not supply credentials or run untrusted changes. On submit, including dry-run, each command runs in the clean checkout with a 30-minute timeout. The queue stores the base and head, recipe digest and passed step count. The owner chooses coverage. Exit status cannot establish test quality.
+- The old self-reported receipt is retired. Each run is checked against the completed local projection, provider and final verdict for the repository, merge base, candidate and tier. Only declared authors can be excluded automatically. The lead must verify actual authorship, all objections and evidence. No raw conversation or command output enters the ledger. Missing proof, stale verdicts and unsupported providers stop admission. Use the documented PR window before submission when the machine lacks a supported proof or review route. Never silently drop coverage.
+- Queue readiness also requires an active timer. The configuration skeleton below omits project-specific commands and cannot admit candidates until these are provisioned. Installing these scripts never enables a timer.
 
 ## Configuration (`~/.config/devloop/land.json`)
 
