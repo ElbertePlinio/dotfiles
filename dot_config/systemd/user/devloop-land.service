@@ -1,0 +1,9 @@
+[Unit]
+Description=Drain devloop-land queues and advance verified green refs
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/devloop-land drain
+Nice=5
+IOSchedulingClass=best-effort

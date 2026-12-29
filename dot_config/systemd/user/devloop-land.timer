@@ -1,0 +1,11 @@
+[Unit]
+Description=Poll devloop-land every 20 seconds when active
+
+[Timer]
+OnBootSec=1min
+OnUnitInactiveSec=20s
+AccuracySec=5s
+Unit=devloop-land.service
+
+[Install]
+WantedBy=timers.target

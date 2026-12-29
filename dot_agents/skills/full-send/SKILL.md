@@ -11,7 +11,7 @@ Grant. A full-send request lets you merge the PR when the merge gate passes, and
 
 Use [the delivery contract](../kickoff/references/delivery.md) at intake, on every wake and before handback. Follow [Brontes recovery](../kickoff/references/brontes.md) for a suspected lab failure.
 
-For owner projects follow the [merge window](../kickoff/references/merge-window.md). Keep focused proof and review parallel. Reserve and update the target before final checks in step 3. Keep the window through required CI. Recheck before step 6. Release on failure, other waits or verified merge.
+For owner projects enrolled in `~/.config/devloop/land.json`, hand off reviewed changes to `devloop-land submit` instead of babysitting CI under a lock. Otherwise follow the [merge window](../kickoff/references/merge-window.md). Keep focused proof and review parallel. Reserve and update the target before final checks in step 3. Keep the window through required CI. Recheck before step 6. Release on failure, other waits or verified merge.
 
 Steps.
 

@@ -19,6 +19,15 @@ Export the same value for manual commands. Install Docker and verify the host ke
 first. Run `devloop-ci prepare` after switching workers. This creates a CI network
 and builds the scanner, Rust and Node coverage images.
 
+When `DEVLOOP_CI_HOST` is unset and multiple Boat workers are configured in
+`~/.config/t3-workers.json`, `poll` distributes jobs across available Boat VMs
+(preferring already-running/idle VMs first, keeping 1 container per 8 GB VM).
+Build caches persist under `/var/tmp/devloop-ci-cache` (LRU-capped at 15 GiB;
+set `DEVLOOP_CI_NO_CACHE=1` to disable). Exit 137 (OOM) and `ENOSPC` classify
+as retryable infrastructure faults (`Lost`), and test recipes fail closed on
+zero executed tests. Use `devloop-ci test-ref OWNER/REPO WORKFLOW --base SHA --head SHA --json`
+to verify candidate refs without a GitHub PR (used by `devloop-land`).
+
 Enable the timer with `systemctl --user enable --now devloop-ci.timer`.
 The controller checks the latest default branch and eligible open PRs every
 three minutes after the last run. It reads the CPUs and memory of the worker once

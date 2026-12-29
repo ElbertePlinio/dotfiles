@@ -158,6 +158,17 @@ cmd_build() {
       set_field state ok
       return 0
     fi
+    if [[ $force == 0 && -n ${XDG_RUNTIME_DIR:-} && -e $XDG_RUNTIME_DIR/modo-jogo ]]; then
+      set_field state deferred-game-mode
+      return 0
+    fi
+    local debounce="${DEVLOOP_DEBOUNCE_SECONDS:-900}" last_upd now_ts
+    last_upd=$(field updated_at)
+    now_ts=$(date +%s)
+    if [[ $force == 0 && $debounce -gt 0 && -n $last_upd && $(field state) == ok && $((now_ts - last_upd)) -lt $debounce ]]; then
+      set_field state debounced
+      return 0
+    fi
     # A fetch is not proof of a green merge. Require an exact local receipt.
     local channel
     channel=$(field channel)
@@ -299,8 +310,19 @@ green_checks() {
   [[ $url =~ ^(git@github.com:|https://github.com/)(pickforge|ElbertePlinio)/[[:alnum:]_.-]+$ ]] || return 1
   slug=${url#*github.com?}
   slug=${slug%.git}
+  # Prefer an exact verified Tier-1 + Tier-2 green receipt from devloop-land when present.
+  if command -v devloop-land >/dev/null && timeout 15 devloop-land green "$slug" "$target" >/dev/null 2>&1; then
+    return 0
+  fi
   if command -v devloop-ci >/dev/null; then
-    signal=$(timeout 60 devloop-ci gate "$slug" "$target" 2>/dev/null) || return 1
+    signal=$(timeout 60 devloop-ci gate "$slug" "$target" 2>/dev/null) || {
+      # Private Personal repos with exhausted Actions may hold complete verified shadow records.
+      if [[ $slug == ElbertePlinio/* ]]; then
+        signal=$(timeout 60 devloop-ci gate --allow-shadow "$slug" "$target" 2>/dev/null) || return 1
+      else
+        return 1
+      fi
+    }
     case $signal in
       local) local_green=true ;;
       github) ;;
@@ -309,10 +331,13 @@ green_checks() {
   elif [[ -d $HOME/.local/state/devloop-ci ]]; then
     return 1
   fi
+  if [[ $local_green == true && $slug == ElbertePlinio/* ]]; then
+    return 0
+  fi
   GH_PROMPT_DISABLED=1 timeout 15 gh api "repos/$slug/commits/$target/check-runs?per_page=100" |
     jq -e --arg sha "$target" --argjson local_green "$local_green" '
       .total_count == (.check_runs | length) and
-      ($local_green or any(.check_runs[]; .app.slug == "github-actions" and .conclusion == "success")) and
+      ($local_green or ((.check_runs | length) > 0 and any(.check_runs[]; .app.slug == "github-actions" and .conclusion == "success"))) and
       all(.check_runs[]; .head_sha == $sha and .status == "completed" and
         (.conclusion == "success" or .conclusion == "skipped"))' >/dev/null
 }

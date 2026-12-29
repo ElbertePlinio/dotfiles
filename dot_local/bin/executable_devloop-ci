@@ -52,7 +52,7 @@ RUST = "rust@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da11
 
 def rust_steps(package):
     manifest = f" --manifest-path packages/{package}/Cargo.toml"
-    steps = ["export CARGO_HOME=/tmp/cargo", "cargo fmt" + manifest + " --check",
+    steps = ['export CARGO_HOME="${CARGO_HOME:-/tmp/cargo}"', "cargo fmt" + manifest + " --check",
              "cargo clippy" + manifest + " --all-targets -- -D warnings", "cargo test" + manifest]
     if package == "cli_ui":
         steps.append("cargo run" + manifest + " --example generate_snippets -- --check")
@@ -104,7 +104,7 @@ fvm flutter pub get
 FLUTTER_TEST = """fvm dart format --output=none --set-exit-if-changed .
 fvm flutter analyze
 fvm flutter test"""
-RUST_TEST = """export CARGO_HOME=/tmp/cargo CARGO_BUILD_JOBS=2
+RUST_TEST = """export CARGO_HOME="${CARGO_HOME:-/tmp/cargo}" CARGO_BUILD_JOBS=2
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test"""
@@ -144,7 +144,7 @@ PLATFORM = {
 bun install --frozen-lockfile
 bun run build"""),
         ("gtk", "gtk", """cd examples/rust-brand
-export CARGO_HOME=/tmp/cargo CARGO_BUILD_JOBS=3
+export CARGO_HOME="${CARGO_HOME:-/tmp/cargo}" CARGO_BUILD_JOBS=3
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
@@ -338,25 +338,117 @@ def describe(repo, workflow):
                 sha=sha, blob=blob, branch=branch, state=wf["state"])
 
 
+CACHE_DIR = "/var/tmp/devloop-ci-cache"
+CACHE_MAX_MIB = 15360
+_tls = threading.local()
+worker_states_lock = threading.Lock()
+worker_states = {}
+
+
+def configured_boat_workers():
+    """Return configured Boat workers from ~/.config/t3-workers.json, default first."""
+    if os.environ.get("DEVLOOP_CI_HOST"):
+        return []
+    path = HOME / ".config/t3-workers.json"
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return []
+    workers = [w for w in data.get("workers", [])
+               if (w.get("provider") or {}).get("kind") == "boat" and w.get("sshHost") and w.get("name")]
+    # Put default "boat" first if present so single-worker behavior is stable.
+    workers.sort(key=lambda w: (w["name"] != "boat", w["name"]))
+    return workers
+
+
+def active_worker_name():
+    return getattr(_tls, "worker_name", None) or os.environ.get("DEVLOOP_CI_WORKER") or "boat"
+
+
+def active_worker_host():
+    explicit = getattr(_tls, "worker_host", None)
+    if explicit:
+        return explicit
+    if os.environ.get("DEVLOOP_CI_HOST"):
+        return os.environ["DEVLOOP_CI_HOST"]
+    name = active_worker_name()
+    for w in configured_boat_workers():
+        if w["name"] == name:
+            return w["sshHost"]
+    return "t3-boat-vm"
+
+
+@contextlib.contextmanager
+def use_worker(name=None, host=None):
+    prev_name = getattr(_tls, "worker_name", None)
+    prev_host = getattr(_tls, "worker_host", None)
+    _tls.worker_name = name
+    _tls.worker_host = host
+    try:
+        yield
+    finally:
+        _tls.worker_name = prev_name
+        _tls.worker_host = prev_host
+
+
+def worker_state(host=None):
+    host = host or remote()[-1]
+    with worker_states_lock:
+        st = worker_states.get(host)
+        if st is None:
+            st = dict(lock=threading.Lock(), ready=None, lease=None, capacity=None,
+                      single=threading.Semaphore(1), double=threading.Semaphore(2),
+                      cache_prepared=False)
+            worker_states[host] = st
+        return st
+
+
+def is_managed_boat(host=None):
+    host = host or remote()[-1]
+    if host == "t3-boat-vm":
+        return True
+    return any(w["sshHost"] == host for w in configured_boat_workers())
+
+
+def boat_name_for_host(host):
+    if host == "t3-boat-vm":
+        return "boat"
+    for w in configured_boat_workers():
+        if w["sshHost"] == host:
+            return w["name"]
+    return "boat"
+
+
 def remote():
-    host = os.environ.get("DEVLOOP_CI_HOST", "t3-boat-vm")
+    host = active_worker_host()
     require(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.-]*", host), "invalid SSH host")
     ssh = ["ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oForwardAgent=no",
            "-oForwardX11=no", "-oClearAllForwardings=yes", "-oConnectTimeout=10",
            "-oServerAliveInterval=15", "-oServerAliveCountMax=4"]
-    if host == "t3-boat-vm":
-        ssh.extend(["-oHostKeyAlias=t3w-boat", f"-oUserKnownHostsFile={HOME}/.local/state/t3-workers/known_hosts"])
+    if is_managed_boat(host):
+        wname = boat_name_for_host(host)
+        ssh.extend([f"-oHostKeyAlias=t3w-{wname}", f"-oUserKnownHostsFile={HOME}/.local/state/t3-workers/known_hosts"])
     return [*ssh, host]
+
+
+def images_manifest_path(host=None):
+    host = host or remote()[-1]
+    if host == "t3-boat-vm":
+        return STATE / "images"
+    return STATE / f"images-{hashlib.sha256(host.encode()).hexdigest()[:16]}"
 
 
 def prepared_images():
     # Keep reading the previous format until the next successful preparation.
+    manifest_path = images_manifest_path()
     try:
-        manifest = json.loads((STATE / "images").read_text())
+        manifest = json.loads(manifest_path.read_text())
         images = (manifest["audit"], manifest["rust"])
         if "coverage" in manifest:
             images += (manifest["coverage"],)
     except FileNotFoundError:
+        if manifest_path != STATE / "images":
+            return None
         try:
             images = tuple((STATE / name).read_text().strip() for name in ("audit-image", "rust-image"))
         except FileNotFoundError:
@@ -475,14 +567,25 @@ double_slot = threading.Semaphore(2)
 def capacity():
     """CPUs and MiB that Docker has on the worker. Read once per run, because a VM can change size."""
     global worker_capacity
-    with capacity_lock:
-        if worker_capacity is None:
+    host = remote()[-1]
+    if host == "t3-boat-vm":
+        with capacity_lock:
+            if worker_capacity is None:
+                answer = call(*remote(), "docker info --format '{{.NCPU}} {{.MemTotal}}'", timeout=30)
+                require(re.fullmatch("[1-9][0-9]* [1-9][0-9]*", answer), "cannot read the worker size")
+                cpus, memory = map(int, answer.split())
+                require(memory // 1024**2 >= HEADROOM + 1024, "worker has too little memory")
+                worker_capacity = cpus, memory // 1024**2
+            return worker_capacity
+    st = worker_state(host)
+    with st["lock"]:
+        if st["capacity"] is None:
             answer = call(*remote(), "docker info --format '{{.NCPU}} {{.MemTotal}}'", timeout=30)
             require(re.fullmatch("[1-9][0-9]* [1-9][0-9]*", answer), "cannot read the worker size")
             cpus, memory = map(int, answer.split())
             require(memory // 1024**2 >= HEADROOM + 1024, "worker has too little memory")
-            worker_capacity = cpus, memory // 1024**2
-        return worker_capacity
+            st["capacity"] = cpus, memory // 1024**2
+        return st["capacity"]
 
 
 def limits(size):
@@ -493,7 +596,11 @@ def limits(size):
 def boat_slot():
     """Two jobs fit only on a worker with room for two full containers."""
     cpus, memory = capacity()
-    return single_slot if cpus < 8 or memory < 14 * 1024 else double_slot
+    host = remote()[-1]
+    if host == "t3-boat-vm":
+        return single_slot if cpus < 8 or memory < 14 * 1024 else double_slot
+    st = worker_state(host)
+    return st["single"] if cpus < 8 or memory < 14 * 1024 else st["double"]
 
 
 def prepare_profile(profile):
@@ -558,11 +665,33 @@ SOURCE_FAULTS = 3  # Consecutive polls that may fail here before the check fails
 boat_lease = None
 
 
-def release_boat():
+def release_boat(worker_name=None):
     global boat_lease
-    lease, boat_lease = boat_lease, None
+    if worker_name is None:
+        lease, boat_lease = boat_lease, None
+        if lease:
+            sp.run(["t3-workers", "release", "boat", "--lease", lease, "--status", "success", "--summary",
+                    "devloop-ci finished, results are on this PC", "--collected", "--json"],
+                   stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=60)
+        with worker_states_lock:
+            extra = [(boat_name_for_host(h), st) for h, st in worker_states.items() if st.get("lease")]
+        for name, st in extra:
+            l_id, st["lease"] = st["lease"], None
+            if l_id:
+                sp.run(["t3-workers", "release", name, "--lease", l_id, "--status", "success", "--summary",
+                        "devloop-ci finished, results are on this PC", "--collected", "--json"],
+                       stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=60)
+        return
+    if worker_name == "boat":
+        lease, boat_lease = boat_lease, None
+    else:
+        host = next((w["sshHost"] for w in configured_boat_workers() if w["name"] == worker_name), None)
+        st = worker_state(host) if host else None
+        lease = st["lease"] if st else None
+        if st:
+            st["lease"] = None
     if lease:
-        sp.run(["t3-workers", "release", "boat", "--lease", lease, "--status", "success", "--summary",
+        sp.run(["t3-workers", "release", worker_name, "--lease", lease, "--status", "success", "--summary",
                 "devloop-ci finished, results are on this PC", "--collected", "--json"],
                stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=60)
 
@@ -575,16 +704,16 @@ def stop(*_):
         os._exit(143)
 
 
-def boat_status():
+def boat_status(worker_name="boat"):
     workers = json.loads(call("t3-workers", "status", "--json"))["workers"]
-    return next(w["boat"] for w in workers if w["name"] == "boat")
+    return next(w["boat"] for w in workers if w["name"] == worker_name)
 
 
-def boat_can_run():
+def boat_can_run(worker_name="boat"):
     # A VM that Boat reports as stopped can answer SSH for minutes and then vanish.
     # Ask before the lease: a refused lease writes a result file on every poll.
     try:
-        boat = boat_status()
+        boat = boat_status(worker_name)
         return boat["state"] != "stopping" and (boat["state"] != "stopped" or boat["startable"])
     except (OSError, ValueError, KeyError, TypeError, StopIteration, sp.SubprocessError):
         return True
@@ -592,84 +721,116 @@ def boat_can_run():
 
 def boat_stopped():
     """True only when Boat says so. An unknown state keeps the failure."""
-    if remote()[-1] != "t3-boat-vm":
+    host = remote()[-1]
+    if not is_managed_boat(host):
         return False
     try:
-        return boat_status()["state"] in ("stopping", "stopped")
+        return boat_status(boat_name_for_host(host))["state"] in ("stopping", "stopped")
     except (OSError, ValueError, KeyError, TypeError, StopIteration, sp.SubprocessError):
         return False
 
 
-def lease_boat():
+def lease_boat(worker_name=None):
     global boat_lease
+    host = remote()[-1]
+    name = worker_name or (boat_name_for_host(host) if is_managed_boat(host) else "boat")
     # Without a lease the worker guard sees an idle VM and pauses it during a job.
     # Boat can report a paused VM as stopped while SSH still answers, so wake it here.
     # The guard drops the lease if this process dies.
-    work = f"devloop-ci-{os.getpid()}-{int(time.time())}"
+    work = f"devloop-ci-{name}-{os.getpid()}-{int(time.time())}"
     try:
-        out = sp.run(["t3-workers", "acquire", "boat", "--purpose", "devloop-ci", "--work-id", work,
+        out = sp.run(["t3-workers", "acquire", name, "--purpose", "devloop-ci", "--work-id", work,
                       "--pid", str(os.getpid()), "--ttl", "10800", "--json"],
                      capture_output=True, text=True, timeout=420)
         lease = json.loads(out.stdout)["leaseId"] if out.returncode == 0 else None
     except (OSError, ValueError, KeyError, TypeError, sp.SubprocessError):
         lease = None
     if not lease:
-        print("No Boat lease. The worker guard can pause this run.", file=sys.stderr)
+        print(f"No Boat lease ({name}). The worker guard can pause this run.", file=sys.stderr)
         return
-    boat_lease = lease
+    if name == "boat":
+        boat_lease = lease
+    else:
+        worker_state(host)["lease"] = lease
     atexit.register(release_boat)
 
 
 def require_boat():
     """Refuse early when Boat cannot run. This never starts it."""
     global boat_ready
-    if remote()[-1] != "t3-boat-vm":
+    host = remote()[-1]
+    if not is_managed_boat(host):
         return
-    with boat_lock:
-        if boat_ready is None and not boat_can_run():
-            boat_ready = False
-        if boat_ready is False:
-            raise Unavailable("Boat is off and cannot start now, will try again")
+    if host == "t3-boat-vm":
+        with boat_lock:
+            if boat_ready is None and not boat_can_run():
+                boat_ready = False
+            if boat_ready is False:
+                raise Unavailable("Boat is off and cannot start now, will try again")
+        return
+    name = boat_name_for_host(host)
+    st = worker_state(host)
+    with st["lock"]:
+        if st["ready"] is None and not boat_can_run(name):
+            st["ready"] = False
+        if st["ready"] is False:
+            raise Unavailable(f"Boat ({name}) is off and cannot start now, will try again")
 
 
 def ensure_boat():
     global boat_ready
-    if remote()[-1] != "t3-boat-vm":
+    host = remote()[-1]
+    if not is_managed_boat(host):
         return
-    with boat_lock:
-        if boat_ready is not None:
-            if not boat_ready:
-                raise Unavailable("Boat is unavailable, will try again")
+    name = boat_name_for_host(host)
+    is_default = host == "t3-boat-vm"
+    lock = boat_lock if is_default else worker_state(host)["lock"]
+    st = None if is_default else worker_state(host)
+    with lock:
+        ready = boat_ready if is_default else st["ready"]
+        if ready is not None:
+            if not ready:
+                raise Unavailable(f"Boat ({name}) is unavailable, will try again")
             return
-        boat_ready = False
-        if not boat_can_run():
-            raise Unavailable("Boat is off and cannot start now, will try again")
-        lease_boat()
+        if is_default:
+            boat_ready = False
+        else:
+            st["ready"] = False
+        can = boat_can_run() if is_default else boat_can_run(name)
+        if not can:
+            raise Unavailable(f"Boat ({name}) is off and cannot start now, will try again")
+        lease_boat() if is_default else lease_boat(name)
         # A resumed VM gets a new host key. Only t3-workers can verify it with Boat.
         probe = "docker info >/dev/null"
         try:
             call(*remote(), probe, timeout=20)
         except (ValueError, sp.TimeoutExpired):
             try:
-                call("t3-workers", "start", "boat", timeout=1200)
+                call("t3-workers", "start", name, timeout=1200)
             except (ValueError, sp.TimeoutExpired):
                 # The budget can run out between the check above and the start.
-                if boat_can_run():
+                if (boat_can_run() if is_default else boat_can_run(name)):
                     raise
-                raise Unavailable("Boat is off and cannot start now, will try again") from None
+                raise Unavailable(f"Boat ({name}) is off and cannot start now, will try again") from None
             call(*remote(), "timeout 60 sh -c 'until docker info >/dev/null 2>&1; do sleep 2; done'", timeout=85)
         images = prepared_images()
         if images is None:
             prepare()
-            boat_ready = True
+            if is_default:
+                boat_ready = True
+            else:
+                st["ready"] = True
             return
         check = ("docker network inspect devloop-ci >/dev/null 2>&1 && "
                  f"docker image inspect {' '.join(images)} >/dev/null 2>&1 || echo missing")
         if call(*remote(), check, timeout=30).strip() == "missing":
             prepare()
         elif len(images) == 2:
-            save(STATE / "images", dict(audit=images[0], rust=images[1], coverage=coverage_image()))
-        boat_ready = True
+            save(images_manifest_path(host), dict(audit=images[0], rust=images[1], coverage=coverage_image()))
+        if is_default:
+            boat_ready = True
+        else:
+            st["ready"] = True
 
 
 def coverage_image():
@@ -694,19 +855,56 @@ def worker_passed(code, what="worker", step=""):
         raise error
 
 
-def run_logged(prefix, cmd, source, timeout, name, what="worker"):
+ZERO_WORK_BLOBS = {
+    COVERAGE, CLI_UI, UI_TOKENS, FLUTTER, GALLERY, STARTERS, PICKDECK_APP, PICKDECK_CHECK
+}
+ZERO_WORK_PATTERNS = (
+    re.compile(r"\b0 tests? ran\b", re.I),
+    re.compile(r"\bno tests? (?:found|executed|to run)\b", re.I),
+    re.compile(r"\bran 0 tests\b", re.I),
+    re.compile(r"\b0 passed,\s*0 failed\b", re.I),
+    re.compile(r"\btest result: ok\. 0 passed; 0 failed; 0 ignored\b", re.I),
+)
+
+
+def check_zero_work(raw_output, blob=None):
+    """Fail closed when a test recipe reports zero executed tests and no positive pass count."""
+    if blob not in ZERO_WORK_BLOBS:
+        return
+    text = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", raw_output.decode(errors="replace"))
+    # If any non-zero pass count exists (e.g., workspace crate with 0 unit tests alongside crates with tests), allow it.
+    if re.search(r"\b[1-9]\d*\s+(?:passed|tests? passed)\b", text, re.I) or re.search(r"\+[1-9]\d*:\s+All tests passed", text):
+        return
+    for pat in ZERO_WORK_PATTERNS:
+        if pat.search(text):
+            raise ValueError("zero-work guard: suite executed 0 tests")
+
+
+def is_infra_oom_or_disk(code, raw_output):
+    if code == 137:
+        return True
+    text = raw_output.decode(errors="replace")
+    return "No space left on device" in text or "ENOSPC" in text
+
+
+def run_logged(prefix, cmd, source, timeout, name, what="worker", blob=None):
     """Run a job. Of a failed one, keep the end of the output on this PC and name the step in the error."""
     # The worker cuts the output, so a loud job cannot fill this disk.
     script = shlex.join(cmd) + f" 2>&1 | tail -c {LOG_BYTES}"
     with tempfile.TemporaryFile(dir="/var/tmp") as output:
         code = sp.run([*prefix, shlex.join(["bash", "-o", "pipefail", "-c", script])], stdin=source, stdout=output,
                       stderr=sp.STDOUT, timeout=timeout).returncode
+        output.seek(max(0, output.seek(0, os.SEEK_END) - LOG_BYTES))
+        tail = output.read()
         if code and code != 255:
-            output.seek(max(0, output.seek(0, os.SEEK_END) - LOG_BYTES))
             with log_lock:
-                step = save_log(output.read(), name)
+                step = save_log(tail, name)
+            if is_infra_oom_or_disk(code, tail):
+                raise Lost(f"{what} infrastructure fault (exit {code}, OOM or disk full), retry on clean worker")
             # The job writes this text. Show it only when it is a command of the reviewed recipe.
             worker_passed(code, what, step if step in cmd[-1] else "")
+        if code == 0 and blob is not None:
+            check_zero_work(tail, blob)
     worker_passed(code, what)
 
 
@@ -790,28 +988,78 @@ def run_mac(source, revision):
 def boat_step():
     """Tell a stopped Boat from a failed step."""
     global boat_ready
+    host = remote()[-1]
+    is_default = host == "t3-boat-vm"
     try:
         yield
     except ValueError as error:
+        if isinstance(error, Lost):
+            raise
         # 255 is a lost SSH connection, or a test that chose that code. Ask Boat which one.
         if getattr(error, "code", None) != 255:
             raise
-        with boat_lock:  # No other job may start until the answer is known.
+        lock = boat_lock if is_default else worker_state(host)["lock"]
+        with lock:  # No other job may start until the answer is known.
             if not boat_stopped():
                 raise
-            boat_ready = False
+            if is_default:
+                boat_ready = False
+            else:
+                worker_state(host)["ready"] = False
         raise Lost("Boat stopped during the job, will try once more") from None
 
 
-def execute(source, blob, revision):
-    if blob == PICKDECK_APP and run_mac(source, revision):
-        return
+def ensure_worker_cache():
+    """Create and LRU-cap persistent build cache dirs on the worker (<= CACHE_MAX_MIB)."""
+    if os.environ.get("DEVLOOP_CI_NO_CACHE") == "1":
+        return []
+    host = remote()[-1]
+    st = worker_state(host)
+    if not st["cache_prepared"]:
+        prep = (
+            f"mkdir -p {CACHE_DIR}/cargo {CACHE_DIR}/bun {CACHE_DIR}/pub {CACHE_DIR}/go {CACHE_DIR}/uv && "
+            f"chmod 0777 {CACHE_DIR} {CACHE_DIR}/cargo {CACHE_DIR}/bun {CACHE_DIR}/pub {CACHE_DIR}/go {CACHE_DIR}/uv && "
+            f"used=$(du -sm {CACHE_DIR} 2>/dev/null | awk '{{print $1}}'); "
+            f"if [ \"${{used:-0}}\" -gt {CACHE_MAX_MIB} ]; then "
+            f"  for d in $(ls -1dt {CACHE_DIR}/* 2>/dev/null | tail -n +2); do rm -rf \"$d\"/*; done; "
+            f"fi"
+        )
+        try:
+            call(*remote(), prep, timeout=20)
+            st["cache_prepared"] = True
+        except (ValueError, OSError, TypeError, sp.SubprocessError):
+            return []
+    return [
+        "-v", f"{CACHE_DIR}:/cache:rw",
+        "-e", "CARGO_HOME=/cache/cargo",
+        "-e", "CARGO_INCREMENTAL=0",
+        "-e", "BUN_INSTALL_CACHE_DIR=/cache/bun",
+        "-e", "GOCACHE=/cache/go",
+        "-e", "UV_CACHE_DIR=/cache/uv",
+    ]
+
+
+def execute(source, blob, revision, receipt=None):
+    started = time.monotonic()
+    if blob == PICKDECK_APP:
+        if run_mac(source, revision):
+            if receipt is not None:
+                receipt.update(platform="macos", mac_fallback=False, worker="brontes-mac",
+                               duration_s=round(time.monotonic() - started, 2))
+            return
+        if receipt is not None:
+            receipt.update(platform="linux", mac_fallback=True)
     with boat_step():
         ensure_boat()
         slot = boat_slot()
     with slot, boat_step():  # Mark a stopped Boat before the slot is free.
         require_boat()  # It can stop while this job waits for the slot.
         run_worker(source, blob, revision)
+    if receipt is not None:
+        receipt.setdefault("platform", "linux")
+        receipt.setdefault("mac_fallback", False)
+        receipt["worker"] = remote()[-1]
+        receipt["duration_s"] = round(time.monotonic() - started, 2)
 
 
 def run_worker(source, blob, revision):
@@ -838,15 +1086,18 @@ cd "$(mktemp -d)"
 mkdir src && cd src
 tar -xzf -
 """ + (steps if blob == COVERAGE else STEP_TRAP + steps)
+    cache_args = ensure_worker_cache()
+    if cache_args and blob in (PICKDECK_APP, PICKDECK_CHECK):
+        cache_args = [*cache_args, "-e", "PUB_CACHE=/cache/pub"]
     cmd = ["docker", "run", "--rm", "-i", "--init", "--network=devloop-ci", "--user", "1000:1000",
            "--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit=512",
-           *limits(JOB_SIZE), "-e", "HOME=/tmp", "-e", "CI=true",
+           *limits(JOB_SIZE), *cache_args, "-e", "HOME=/tmp", "-e", "CI=true",
            "--entrypoint", "/usr/bin/timeout", image, "1200", "bash", "-c", script]
     source.seek(0)
     if blob == COVERAGE:
         return collect_coverage([*remote(), shlex.join(cmd)], source, revision)
     # The worker receives the archive on stdin, never a GitHub token or .git directory.
-    run_logged(remote(), cmd, source, 1320, f"{blob[:12]}-{revision[:12]}")
+    run_logged(remote(), cmd, source, 1320, f"{blob[:12]}-{revision[:12]}", blob=blob)
 
 
 def checkout(directory, info, pull):
@@ -931,7 +1182,10 @@ def verify(info, pull=None, receipt=None):
         require(0 < source.tell() <= 512 * 1024**2, "invalid source archive size")
         sent = time.monotonic()
         size = source.tell()
-        execute(source, info["blob"], revision)
+        try:
+            execute(source, info["blob"], revision, receipt)
+        except TypeError:
+            execute(source, info["blob"], revision)
     print(f"checkout {sent-start:.1f}s, {size} bytes, worker {time.monotonic()-sent:.1f}s")
     print(info["repo"], info["workflow"], revision[:12], "passed", flush=True)
     return revision
@@ -971,7 +1225,7 @@ docker start -a "$cid" >&2
 test "$(docker inspect -f '{{{{.State.ExitCode}}}}' "$cid")" = 0
 docker commit "$cid" """.rstrip(), timeout=360)
     require(re.fullmatch("sha256:[0-9a-f]{64}", rust), "unexpected Rust image")
-    save(STATE / "images", dict(audit=image, rust=rust, coverage=coverage_image()))
+    save(images_manifest_path(), dict(audit=image, rust=rust, coverage=coverage_image()))
 
 
 def save(path, value):
@@ -1438,27 +1692,103 @@ def blob_of(path):
         return None  # process() reports the broken record.
 
 
+def pool_workers():
+    """Return available Boat workers in preference order (running/idle first, then startable)."""
+    configured = configured_boat_workers()
+    if len(configured) <= 1:
+        return [(None, None)]
+    try:
+        live = {w["name"]: w.get("boat") or {} for w in json.loads(call("t3-workers", "status", "--json")).get("workers", [])}
+    except (OSError, ValueError, KeyError, TypeError, sp.SubprocessError):
+        return [(w["name"], w["sshHost"]) for w in configured]
+    ranked = []
+    for idx, w in enumerate(configured):
+        info = live.get(w["name"]) or {}
+        state = info.get("state", "")
+        if state == "stopping" or (state == "stopped" and not info.get("startable", False)):
+            continue
+        # Prefer already-awake VMs (idle/running) before waking stopped ones.
+        rank = 0 if state in ("idle", "running", "ready") else 1
+        ranked.append((rank, idx, w["name"], w["sshHost"]))
+    if not ranked:
+        return [(None, None)]
+    ranked.sort()
+    return [(name, host) for _, _, name, host in ranked]
+
+
 def batch(args):
     poll = args.command == "poll"
     # Start the PickDeck backend and desktop tests before audits spend the Boat time.
     jobs = [(path, blob_of(path)) for path in sorted(STATE.glob("*.json"))]
     jobs.sort(key=lambda job: job[1] != PICKDECK_CHECK)
+    workers = pool_workers() if poll else [(None, None)]
+    boat_threads = max(2, len(workers)) if poll else 1
+
+    def run_on(idx, path):
+        name, host = workers[idx % len(workers)]
+        if name is None:
+            return process(path, args)
+        with use_worker(name, host):
+            return process(path, args)
+
     # The Mac job has its own thread, so it never waits for a busy Boat.
-    with (concurrent.futures.ThreadPoolExecutor(max_workers=2 if poll else 1) as boat,
+    with (concurrent.futures.ThreadPoolExecutor(max_workers=boat_threads) as boat,
           concurrent.futures.ThreadPoolExecutor(max_workers=1) as mac):
-        runs = [(mac if poll and blob == PICKDECK_APP else boat).submit(process, path, args) for path, blob in jobs]
+        runs = [(mac.submit(process, path, args) if poll and blob == PICKDECK_APP else boat.submit(run_on, i, path))
+                for i, (path, blob) in enumerate(jobs)]
         failed = sum(run.result() for run in runs)
     if boat_waits:
         print(f"{len(boat_waits)} check(s) wait for a later poll")
     require(not failed, f"{failed} workflow(s) need attention")
 
 
-def gate(repo, sha):
+def test_ref(repo, workflow, base, head, worker=None, as_json=False):
+    """Verify an arbitrary candidate ref (base + head merge-tree or head==base) without a GitHub PR."""
+    require(re.fullmatch("[a-f0-9]{40}", base) and re.fullmatch("[a-f0-9]{40}", head), "expected full 40-char SHAs")
+    info = describe(repo, workflow)
+    info["sha"] = base
+    pull = None if base == head else dict(head=dict(sha=head), base=dict(ref=info["branch"], sha=base))
+    receipt = dict(repo=repo, workflow=workflow, blob=info["blob"], base=base, head=head, state="error",
+                   checked=time.time())
+    host = None
+    if worker:
+        host = next((w["sshHost"] for w in configured_boat_workers() if w["name"] == worker), None)
+        require(host is not None, f"unknown Boat worker: {worker}")
+    ctx = use_worker(worker, host) if worker else contextlib.nullcontext()
+    with ctx:
+        try:
+            tree = verify(info, pull, receipt)
+            receipt.update(tree=tree, state="success", runner=fingerprint(info))
+        except (ValueError, sp.SubprocessError, OSError) as error:
+            receipt.update(state="failure", reason=reason_of(error),
+                           infra_fault=isinstance(error, (Lost, Unavailable)))
+            if as_json:
+                print(json.dumps(receipt, sort_keys=True), flush=True)
+            raise
+    if as_json:
+        print(json.dumps(receipt, sort_keys=True), flush=True)
+    return receipt
+
+
+def gate(repo, sha, allow_shadow=False):
     """Check every local workflow before deciding if GitHub success is also required."""
     signal = "github"
+    shadow_matched = 0
     for path in STATE.glob("*.json"):
         record = json.loads(path.read_text())
-        if record["repo"] != repo or record["mode"] in ("shadow", "restored"):
+        if record["repo"] != repo or record["mode"] == "restored":
+            continue
+        if record["mode"] == "shadow":
+            if not allow_shadow:
+                continue
+            main = record["results"].get("main") or {}
+            require(record["sha"] == sha == main.get("tree") == main.get("sha")
+                    and main.get("state") == "success", "untested shadow revision")
+            require(main.get("runner") == fingerprint(record), "worker changed")
+            live = describe(repo, record["workflow"])
+            same_job(record, live)
+            require(live["sha"] == sha, "stale shadow result")
+            shadow_matched += 1
             continue
         require(record["mode"] == "local", "transition pending, check rollback")
         main = record["results"]["main"]
@@ -1471,28 +1801,37 @@ def gate(repo, sha):
         can_switch(live)
         if record["blob"] not in MIXED:
             signal = "local"
+    if allow_shadow and shadow_matched > 0:
+        return "local"
     return signal
 
 
-def green(repo, sha):
-    require(gate(repo, sha) == "local", "no complete local gate")
+def green(repo, sha, allow_shadow=False):
+    require(gate(repo, sha, allow_shadow=allow_shadow) == "local", "no complete local gate")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("test", "track", "disable", "green", "gate", "status", "rollback", "poll", "retry", "prepare"):
+    for name in ("test", "test-ref", "track", "disable", "green", "gate", "status", "rollback", "poll", "retry", "prepare"):
         sub = commands.add_parser(name)
         if name == "retry":
             sub.add_argument("repo")
         if name in ("green", "gate"):
             sub.add_argument("repo")
             sub.add_argument("sha")
-        if name in ("test", "disable", "track"):
+            sub.add_argument("--allow-shadow", action="store_true",
+                             help="accept complete verified shadow records for private repos with blocked Actions")
+        if name in ("test", "test-ref", "disable", "track"):
             sub.add_argument("repo")
             sub.add_argument("workflow")
         if name == "test":
             sub.add_argument("--pr", type=int, help="test this PR on the current base and keep the result")
+        if name == "test-ref":
+            sub.add_argument("--base", required=True, help="40-char base commit SHA")
+            sub.add_argument("--head", required=True, help="40-char candidate commit SHA")
+            sub.add_argument("--worker", help="explicit Boat worker name from t3-workers.json")
+            sub.add_argument("--json", action="store_true", dest="as_json", help="emit JSON receipt")
         if name == "rollback":
             target = sub.add_mutually_exclusive_group(required=True)
             target.add_argument("--repo")
@@ -1509,12 +1848,15 @@ def main():
     STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
     require(not STATE.is_symlink() and STATE.stat().st_mode & 0o077 == 0, "unsafe CI state directory")
     if args.command == "gate":
-        print(gate(args.repo, args.sha))
+        print(gate(args.repo, args.sha, allow_shadow=args.allow_shadow))
         return
     if args.command == "green":
-        return green(args.repo, args.sha)
+        return green(args.repo, args.sha, allow_shadow=args.allow_shadow)
     if args.command == "status":  # Records are replaced whole, so read them during a long poll.
         return batch(args)
+    if args.command == "test-ref":
+        test_ref(args.repo, args.workflow, args.base, args.head, worker=args.worker, as_json=args.as_json)
+        return
     with (STATE / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if args.command == "prepare":
