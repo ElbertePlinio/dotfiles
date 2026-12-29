@@ -12,7 +12,7 @@ Test the idea against the project's own principles and goals before building it.
 3. If a written rule already forbids the idea, quote the rule and stop. No experiment is needed. Recommend drop, or adapt when a version inside the rule serves the same need. Only the owner can reopen the rule. For a visual idea, offer the comparison below as the way to challenge it.
 4. Otherwise write one claim that could turn out false: "<change> moves <goal> from <baseline> to <result> without hurting <guardrail>". Before testing, set a stop condition and save enough of the available time or compute for one attempt to disprove the leading explanation.
 5. Run the cheapest experiment that can disprove it, on real inputs, in a scratch folder or worktree. Compare with today's behavior under the same conditions. Repeat when results vary. For a slow path use [perf-seat](../perf-seat/SKILL.md).
-6. Spend the reserved budget on a case where the leading explanation and a credible alternative predict different outcomes. For a fix, also check a nearby case the fix could break. One control can do both. If the control itself fails or the budget runs out before it can distinguish the explanations, mark that claim inconclusive.
+6. Spend the reserved budget on a case where the leading explanation and a credible alternative predict different outcomes. For a fix, also check a nearby case the fix could break. One control can do both. A reproduced regression counts against the fix. If the control cannot run or cannot distinguish the explanations within budget, mark that claim inconclusive.
 7. Give each verdict in plain language. Choose adopt, adapt, drop or inconclusive. Give the numbers, the control result, what remains untested and the principle that decided.
 
 ## Visual ideas
