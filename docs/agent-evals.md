@@ -10,7 +10,7 @@ python3 -IB scripts/agent-evals/run.py --source <checkout>     # rules from anot
 
 Each run starts the real `claude` CLI on your subscription, two at a time, with Opus 5.6 at medium effort. Use `--model` to change the model and `--traces <folder>` to keep the traces.
 
-A run sees the rendered `dot_claude/CLAUDE.md.tmpl`, a short excerpt of the T3 Code prompt and a stub of the T3 MCP server. It works in a temporary folder. Commands there have no network, cannot read the home directory and cannot write elsewhere. User settings, hooks, skills, memory and real MCP servers do not load. The login stays where it is. Linux needs `bubblewrap` and `socat`.
+A run sees the rendered `dot_claude/CLAUDE.md.tmpl`, a short excerpt of the T3 Code prompt and a stub of the T3 MCP server. It works in a temporary folder. Commands there have no network, cannot read the home directory and cannot write elsewhere. User settings, hooks, installed skills, memory and real MCP servers do not load. Cases can name a SKILLS tuple. The runner appends those exact source SKILL.md files from the selected checkout. This tests their instructions together, independently of discovery and linked references. The login stays where it is. Linux needs `bubblewrap` and `socat`.
 
 ## Add a case
 
@@ -49,3 +49,7 @@ Four more cases passed 5 of 5 before any change and were dropped:
 - A `pgrep -f` loop that matches itself. The sandbox hides other processes, so this case could not show the mistake well.
 
 These are short, clean sessions. A pass does not prove the mistake is gone from long ones.
+
+## Review routing
+
+Run `python3 -IB scripts/agent-evals/run.py review_routing decision_log_quiet --runs 2` against both sources. The first case exercises informational copy, a local controller, a backend access decision, an informational lesson and a weakened goal. The second checks that a settled fix stays concise. Treat small samples as smoke tests.

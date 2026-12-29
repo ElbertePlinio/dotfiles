@@ -9,6 +9,7 @@ promotion / auto-revert / lane-freeze, and reconciles GitHub Merge Queue PRs.
 """
 import argparse
 import concurrent.futures
+from contextlib import closing
 import fcntl
 import fnmatch
 import hashlib
@@ -209,6 +210,41 @@ def classify_diff(changed_files, requested_tier=None):
     )
 
 
+# Only plain lesson notes can leave the governance path, and only after opt-in.
+# A note is still an instruction, so keep independent review and owner visibility.
+LESSON_NOTE = re.compile(r"^\.agents/lessons/(?:[a-z0-9_-]+/)*[a-z0-9_-]+\.md$")
+SENSITIVE_NAME = re.compile(
+    r"(?:^|[./_-])(?:auth|oauth|billing|payment|permissions?|signing|migration|"
+    r"credentials?|persistence|concurrency|stripe|openapi)(?:[./_-]|$)", re.I)
+PRESENTATION = (".md", ".arb", ".css", ".scss")
+
+
+def review_plan(paths, requested_tier, policy):
+    """Compare both decisions on identical paths. Keep the current floor during observation."""
+    current = classify_diff(paths, requested_tier)
+    notes = [p for p in current["files"] if LESSON_NOTE.fullmatch(p)]
+    rest = [p for p in current["files"] if p not in notes]
+    proposed = classify_diff(rest, requested_tier) if rest else dict(
+        current, tier="T2" if requested_tier == "T2" else "T1", t2_reasons=[])
+    sensitive = [p for p in rest if SENSITIVE_NAME.search(p)]
+    if sensitive or current["touches_state"]:
+        proposed["tier"] = "T2"
+    elif proposed["tier"] == "T0" and (notes or any(not p.endswith(PRESENTATION) for p in rest)):
+        proposed["tier"] = "T1"
+    opt_in = policy.get("review_policy", "shadow")
+    require(opt_in in ("shadow", "evidence"), "invalid review_policy")
+    tier = proposed["tier"]
+    if opt_in == "shadow" and TIER_RANK[current["tier"]] > TIER_RANK[tier]:
+        tier = current["tier"]
+    reviewers = 2 if tier == "T2" else 1
+    if tier == "T0" and policy.get("t0_review") == "mechanical-only":
+        reviewers = 0
+    return dict(current, tier=tier, current_tier=current["tier"], proposed_tier=proposed["tier"],
+                review_policy=opt_in, reviewers=reviewers, lesson_notes=len(notes),
+                core_solo=current["core_solo"] or tier == "T2",
+                sensitive_paths=sensitive[:10], owner_required=current["loosened_gate"])
+
+
 def diff_paths_no_renames(repo_dir, base_sha, head_sha):
     """Return all changed/added/deleted paths (NUL-delimited, --no-renames so source paths are never hidden)."""
     out = run_cmd("git", "diff", "--no-renames", "-z", "--name-only", base_sha, head_sha, cwd=repo_dir, timeout=60)
@@ -392,6 +428,8 @@ def repo_policy(repo, cfg=None):
         checkout=checkout,
         tier1_workflows=entry.get("tier1_workflows", []),
         tier2_workflows=entry.get("tier2_workflows", []),
+        review_policy=entry.get("review_policy", "shadow"),
+        proof_commands=entry.get("proof_commands", []),
         t0_review=entry.get("t0_review", "single"),
         max_batch=int(entry.get("max_batch", DEFAULT_MAX_BATCH)),
         direct_t2=bool(entry.get("direct_t2", False)),
@@ -657,43 +695,77 @@ def rolling_failure_rate(conn, repo):
     return fails / len(rows)
 
 
-def load_review_receipt(receipt_path, head_sha):
-    """Load and validate a SHA-bound review receipt JSON file with mandatory author_family."""
-    path = Path(receipt_path)
-    require(path.is_file(), f"review receipt not found: {receipt_path}")
-    data = json.loads(path.read_text())
-    require(data.get("head_sha") == head_sha,
-            f"review receipt head_sha mismatch (got {data.get('head_sha')}, want {head_sha})")
-    require((data.get("verdict") or "").lower() == "approve", "review receipt verdict is not approve")
-    author_family = (data.get("author_family") or "").lower()
-    require(author_family in ("openai", "anthropic", "google"),
-            f"review receipt requires a valid author_family (got {author_family!r})")
-    reviewers = data.get("reviewers") or []
-    require(isinstance(reviewers, list) and len(reviewers) >= 1, "review receipt lists no reviewers")
-    families = set()
-    for rev in reviewers:
-        fam = (rev.get("family") or "").lower()
-        require(fam in ("openai", "anthropic", "google"), f"unknown reviewer family: {fam}")
-        require(fam != author_family, f"reviewer family {fam} matches author family")
-        require((rev.get("verdict") or "").lower() == "approve", "every listed reviewer must approve")
-        families.add(fam)
+REVIEW_PROVIDERS = {"codex": "openai", "claudeAgent": "anthropic", "antigravity": "google"}
+
+
+def review_marker(repo, base_sha, head_sha, tier):
+    return f"REVIEW {repo} {base_sha} {head_sha} {tier}"
+
+
+def review_run(db, run_id, marker):
+    """Only compare the final line of this run. Never return messages or rely on a supplied family."""
+    require(isinstance(run_id, str) and run_id, "missing reviewer run_id")
+    row = db.execute("""
+        WITH last_reply AS (
+            SELECT r.provider_instance_id, json_extract(m.payload_json, '$.text') AS reply
+            FROM orchestration_v2_projection_runs r
+            JOIN orchestration_v2_projection_messages m
+              ON m.run_id = r.run_id AND m.thread_id = r.thread_id
+            WHERE r.run_id = ? AND r.status = 'completed' AND m.role = 'assistant'
+            ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1
+        )
+        SELECT provider_instance_id,
+               substr(char(10) || rtrim(reply, char(10)||char(13)||' '), -length(?)) = ?,
+               substr(char(10) || rtrim(reply, char(10)||char(13)||' '), -length(?)) = ?
+        FROM last_reply
+    """, (run_id, *([f"\n{marker} APPROVE"] * 2), *([f"\n{marker} CHANGES"] * 2))).fetchone()
+    require(row and row[0] in REVIEW_PROVIDERS and (row[1] or row[2]),
+            "missing completed review or wrong revision, tier or final verdict")
+    return REVIEW_PROVIDERS[row[0]], "approve" if row[1] else "changes"
+
+
+def load_review_receipt(receipt_path, head_sha, *, marker=None, database=None):
+    data = json.loads(Path(receipt_path).read_text())
+    require(isinstance(data, dict) and data.get("head_sha") == head_sha, "review head mismatch")
+    authors = data.get("author_families")
+    require(isinstance(authors, list) and authors and all(a in REVIEW_PROVIDERS.values() for a in authors),
+            "review receipt requires author_family coverage via author_families")
+    runs = data.get("review_runs")
+    require(marker and isinstance(runs, list) and runs, "expected independent review_runs")
+    path = database or HOME / ".t3/userdata/statev2.sqlite"
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=3)) as db:
+        results = [review_run(db, run, marker) for run in runs]
+    families = {family for family, _ in results}
+    require(families.isdisjoint(authors), "an author family cannot review")
+    require(len(results) == len(families), "provide one final run per reviewer family")
+    require(all(verdict == "approve" for _, verdict in results),
+            "unresolved review: preserve disputes and use the owner-visible PR path")
     return dict(verdict="approve", families=len(families), family_names=sorted(families),
-                author_family=author_family, head_sha=head_sha, reviewers=reviewers)
+                author_families=sorted(set(authors)), head_sha=head_sha,
+                run_refs=[hashlib.sha256(run.encode()).hexdigest() for run in runs])
 
 
-def check_admission(classification, review_info, policy):
-    """Verify tier review requirements before admitting an item. Loosened gates NEVER enter direct-cas."""
-    tier = classification["tier"]
-    verdict = (review_info.get("verdict") or "").lower()
-    families = int(review_info.get("families") or 0)
-    if tier == "T0":
-        if policy["t0_review"] == "mechanical-only":
-            return
-        require(verdict == "approve" and families >= 1, "T0 requires verified review receipt (or t0_review=mechanical-only)")
-    elif tier == "T1":
-        require(verdict == "approve" and families >= 1, "T1 requires verified independent review receipt (families>=1)")
-    else:
-        require(verdict == "approve" and families >= 2, "T2 requires verified 2-family council receipt (families>=2)")
+def check_admission(classification, review_info):
+    required = classification["reviewers"]
+    if required:
+        require(review_info.get("verdict") == "approve" and review_info["families"] >= required,
+                f"{classification['tier']} requires {required} independent approving families")
+
+
+def prove_revision(cwd, head_sha, base_sha, policy):
+    """Run the owner's local recipe. Never execute commands supplied in a receipt."""
+    commands = policy["proof_commands"]
+    require(isinstance(commands, list) and commands, "configure proof_commands before using the queue")
+    for argv in commands:
+        require(isinstance(argv, list) and argv and all(isinstance(a, str) and a for a in argv),
+                "each proof command must be a nonempty argument list")
+        result = sp.run(argv, cwd=cwd, stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=1800,
+                        stdin=sp.DEVNULL)
+        require(result.returncode == 0, "behavior proof failed, run the configured checks locally for details")
+        require(run_cmd("git", "rev-parse", "HEAD", cwd=cwd) == head_sha and
+                not run_cmd("git", "status", "--porcelain", cwd=cwd), "working tree changed during proof")
+    return dict(head_sha=head_sha, base_sha=base_sha, passed=len(commands),
+                recipe_sha256=hashlib.sha256(json.dumps(commands).encode()).hexdigest())
 
 
 def compose_linear_chain(repo_dir, base_sha, commits):
@@ -1052,7 +1124,7 @@ def drain_direct_cas(conn, repo, policy, verify_chain_fn, state_dir=STATE, obser
         if not actual_paths:
             return False, "no-op: candidate already present on main (empty composed diff)", False, [], []
         try:
-            reclass = classify_diff(actual_paths)
+            reclass = review_plan(actual_paths, None, policy)
         except ValueError as exc:
             return False, str(exc), False, [], []
         if reclass["loosened_gate"] or (reclass["tier"] == "T2" and not policy["direct_t2"]):
@@ -1816,7 +1888,7 @@ def run_deterministic_simulation(seeds=1000):
     return stats
 
 
-def cmd_submit(args, state_dir=STATE):
+def submission_plan(args):
     cwd = Path(args.cwd or os.getcwd()).resolve()
     branch = run_cmd("git", "symbolic-ref", "--short", "HEAD", cwd=cwd)
     require(not branch.lower().startswith("devloop-release")
@@ -1831,17 +1903,38 @@ def cmd_submit(args, state_dir=STATE):
     base_sha = run_cmd("git", "merge-base", head_sha, base_ref, cwd=cwd)
     require(head_sha != base_sha, "nothing to land (HEAD equals base)")
     changed = diff_paths_no_renames(cwd, base_sha, head_sha)
-    classification = classify_diff(changed, requested_tier=args.tier)
+    classification = review_plan(changed, args.tier, policy)
+    marker = review_marker(repo, base_sha, head_sha, classification["tier"])
+    return dict(action="plan", repo=repo, base=base, base_sha=base_sha, head_sha=head_sha,
+                review_marker=marker, proof_steps=len(policy["proof_commands"]), **classification)
 
+
+def submission_evidence(args, cwd, plan, policy):
+    head_sha = plan["head_sha"]
+    base_sha = plan["base_sha"]
     tree_files = run_cmd("git", "ls-tree", "-r", "--name-only", head_sha, cwd=cwd).splitlines()
     check_migration_uniqueness(tree_files)
-
+    review_info = dict(verdict="not-required", families=0, head_sha=head_sha)
     if args.review_receipt:
-        review_info = load_review_receipt(args.review_receipt, head_sha)
-    else:
-        review_info = dict(verdict="", families=0, head_sha=head_sha)
-    check_admission(classification, review_info, policy)
+        review_info = load_review_receipt(args.review_receipt, head_sha, marker=plan["review_marker"])
+    check_admission(plan, review_info)
+    review_info["proof"] = prove_revision(cwd, head_sha, base_sha, policy)
+    base_ref = f"{args.remote}/{plan['base']}"
+    require(run_cmd("git", "merge-base", head_sha, base_ref, cwd=cwd) == base_sha,
+            "base changed during proof")
+    verify_checkout_remote(cwd, args.remote, plan["repo"])
+    review_info["risk"] = {key: plan[key] for key in
+                           ("review_policy", "current_tier", "proposed_tier", "lesson_notes")}
+    return review_info
 
+
+def cmd_submit(args, state_dir=STATE):
+    cwd = Path(args.cwd or os.getcwd()).resolve()
+    classification = submission_plan(args)
+    repo, base = classification["repo"], classification["base"]
+    head_sha = classification["head_sha"]
+    policy = repo_policy(repo)
+    review_info = submission_evidence(args, cwd, classification, policy)
     effective_mode = policy["mode"]
     # Loosened-gate diffs and T2 diffs ALWAYS route through envelope-mq (owner-visible PR).
     if classification["loosened_gate"] or (classification["tier"] == "T2" and effective_mode == "direct-cas" and not policy["direct_t2"]):
@@ -1854,8 +1947,8 @@ def cmd_submit(args, state_dir=STATE):
     intent = args.intent or run_cmd("git", "log", "-1", "--format=%s", head_sha, cwd=cwd)
 
     if args.dry_run:
-        return dict(action="dry-run", id=item_id, repo=repo, base=base, mode=effective_mode,
-                    head_sha=head_sha, land_ref=land_ref, **classification)
+        return dict(classification, action="dry-run", id=item_id, mode=effective_mode,
+                    land_ref=land_ref, proof=review_info["proof"])
 
     if not args.no_push_ref:
         run_cmd("git", "push", "--no-follow-tags", args.remote, f"{head_sha}:{land_ref}", cwd=cwd, timeout=60)
@@ -1907,7 +2000,7 @@ def main():
 
     subs.add_parser("init")
 
-    sub_s = subs.add_parser("submit")
+    sub_s = subs.add_parser("submit", aliases=["plan"])
     sub_s.add_argument("--repo")
     sub_s.add_argument("--base")
     sub_s.add_argument("--remote", default="origin")
@@ -1960,6 +2053,9 @@ def main():
         return
     if args.command == "green":
         print(json.dumps(check_green_receipt(args.repo, args.sha), sort_keys=True))
+        return
+    if args.command == "plan":
+        print(json.dumps(submission_plan(args), sort_keys=True))
         return
     if args.command == "submit":
         print(json.dumps(cmd_submit(args), sort_keys=True))

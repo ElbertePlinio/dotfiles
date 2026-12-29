@@ -139,7 +139,9 @@ def main():
     with ThreadPoolExecutor(2) as pool, stop_on_interrupt(pool):
         for name in args.cases or names:
             case = load(HERE / "cases" / f"{name}.py")
-            results = list(pool.map(lambda _: attempt(case, rules, args.model), range(args.runs)))
+            selected = [source / "dot_agents/skills" / name / "SKILL.md" for name in getattr(case, "SKILLS", ())]
+            context = "\n\n".join([rules, *(path.read_text() for path in selected)])
+            results = list(pool.map(lambda _: attempt(case, context, args.model), range(args.runs)))
             counts = collections.Counter(verdict for verdict, _, _ in results)
             print(f"{name}: " + ", ".join(f"{n} {verdict}" for verdict, n in counts.items()))
             for number, (verdict, why, trace) in enumerate(results, 1):
