@@ -937,8 +937,20 @@ class Routing(unittest.TestCase):
             self.assertIn("group caf", (self.root / "logs/app.log").read_text())
             self.assertNotIn("group caf", json.dumps(receipt))
             failed[-3]["error"] = "No space left on device"
+            failed[6]["group"]["testCount"] += 300
+            for i in range(300):
+                failed[-1:-1] = [
+                    dict(type="testStart", test=dict(id=5+i, name=f"late {i}", suiteID=0, groupIDs=[2])),
+                    dict(type="testDone", testID=5+i, result="success", hidden=False, skipped=False),
+                ]
             with self.assertRaises(ci["Lost"]):
-                run(self.flutter_bytes(failed), 1)
+                run(self.flutter_bytes(failed), 1, setup="setup; seq 250")
+            log = (self.root / "logs/app.log").read_text()
+            self.assertIn("group caf", log)
+            self.assertIn("No space left on device", log)
+            self.assertTrue(receipt["tests"]["complete"])
+            self.assertNotIn("group caf", json.dumps(receipt))
+            self.assertNotIn("No space left", json.dumps(receipt))
             with self.assertRaisesRegex(ValueError, "zero-work"):
                 run(b"0 tests ran")
             with patch.dict(module, FLUTTER_REPORT_BYTES=200):

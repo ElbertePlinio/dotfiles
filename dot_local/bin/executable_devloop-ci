@@ -902,7 +902,7 @@ def is_infra_oom_or_disk(code, raw_output):
 FLUTTER_REPORT_BYTES = 16 * 1024 * 1024
 
 
-def flutter_receipt(stream, code):
+def flutter_receipt(stream, code, diagnostics=None):
     """Read one bounded Flutter machine stream. Keep only exact, path-qualified test hashes."""
     incomplete = dict(version=1, complete=False, cases={})
     if code not in (0, 1) or stream.seek(0, os.SEEK_END) > FLUTTER_REPORT_BYTES:
@@ -925,6 +925,7 @@ def flutter_receipt(stream, code):
     expected = success = None
     suites, groups, remaining, tests, results = {}, {}, {}, {}, {}
     errors, hooks = set(), set()
+    names = {}
     try:
         while line := stream.readline(256 * 1024):
             check(line.endswith(b"\n"))
@@ -969,11 +970,21 @@ def flutter_receipt(stream, code):
                     hooks.add(tid)
                 key = hashlib.sha256((suites[sid] + "\n" + name).encode()).hexdigest()
                 tests[tid] = sid, key
+                if code == 1:
+                    names[tid] = name[:500]
             elif kind in ("testDone", "error", "print"):
                 tid = identifier(event["testID"])
                 check(tid in tests)
                 if kind == "error":
                     errors.add(tid)  # Errors can arrive even after a successful testDone.
+                    if code == 1 and diagnostics is not None:
+                        # The first error may be followed by thousands of passing tests.
+                        # Retain bounded diagnostics for the private log, not the evidence.
+                        if len(diagnostics) < 8:
+                            entry = [names[tid], event.get("error", ""), event.get("stackTrace", "")]
+                            diagnostics.append(json.dumps(entry, ensure_ascii=False).encode(errors="replace")[:4096])
+                        if is_infra_oom_or_disk(code, line) and b"ENOSPC" not in diagnostics:
+                            diagnostics.append(b"ENOSPC")
                 elif kind == "testDone":
                     result, hidden, skipped = event["result"], event["hidden"], event["skipped"]
                     check(tid not in results and type(hidden) is bool and type(skipped) is bool)
@@ -1021,7 +1032,8 @@ def run_logged(prefix, cmd, source, timeout, name, what="worker", blob=None, rec
                       stdout=report if machine else output, stderr=output if machine else sp.STDOUT,
                       timeout=timeout).returncode
         if machine:
-            tests = flutter_receipt(report, code)
+            diagnostics = []
+            tests = flutter_receipt(report, code, diagnostics)
             if receipt is not None and code != 255:
                 receipt["tests"] = tests
             if not code:
@@ -1035,10 +1047,10 @@ def run_logged(prefix, cmd, source, timeout, name, what="worker", blob=None, rec
         if code == 0 and blob is not None and not (machine and tests["complete"]):
             check_zero_work(tail, blob)
         if machine and code == 1:
-            # Test errors and stack frames now travel via stdout. Keep the private failure
-            # tail for diagnostics and disk classification, never inside the receipt.
-            report.seek(max(0, report.seek(0, os.SEEK_END) - LOG_BYTES // 2))
-            tail = report.read() + b"\n" + tail[-LOG_BYTES // 2:]
+            if not diagnostics:  # Invalid or incomplete stream. Keep the end for diagnosis.
+                report.seek(max(0, report.seek(0, os.SEEK_END) - LOG_BYTES // 2))
+                diagnostics.append(report.read())
+            tail = tail[-LOG_BYTES // 2:] + b"\n" + b"\n".join(diagnostics)
         if code and code != 255:
             with log_lock:
                 step = save_log(tail, name)
