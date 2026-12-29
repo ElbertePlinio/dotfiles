@@ -134,6 +134,8 @@ class DevloopLandTests(unittest.TestCase):
                VALUES ('dep-a', 'ElbertePlinio/demo', 'main', 'direct-cas', ?, 'refs/land/a', 'feat: a', 'T1', 0, 0, 0, 0, '["pkg/a.py"]', '{}', 10, 'queued', 2.0, 2.0)""",
             (s_a,),
         )
+        # Push real published refs for dep-a and dep-b so S21 remote validation succeeds
+        git(self.work, "push", "-q", "origin", f"{s_a}:refs/land/a", f"{s_b}:refs/land/b")
         conn.execute(
             """INSERT INTO items (id, repo, base, mode, head_sha, land_ref, intent, tier, core_solo,
                loosened_gate, touches_state, requires_macos, files_json, review_json, depends_on, priority, status, created_at, updated_at)
@@ -154,7 +156,8 @@ class DevloopLandTests(unittest.TestCase):
         oom = lambda b, sub, ch, w=None: (False, "exit 137 OOM", True, [])
         mod = land["drain_direct_cas"].__globals__
         with patch.dict(mod, verify_repo_private=lambda r: {"private": True},
-                        verify_checkout_remote=lambda *a, **kw: "ElbertePlinio/demo"):
+                        verify_checkout_remote=lambda *a, **kw: "ElbertePlinio/demo",
+                        INFRA_BACKOFF_BASE_S=0.0):
             for _ in range(3):
                 res = land["drain_direct_cas"](conn, "ElbertePlinio/demo", policy, oom, state_dir=self.state)
             self.assertEqual(res["parked"], ["dep-a"])
@@ -181,6 +184,7 @@ class DevloopLandTests(unittest.TestCase):
         for idx, (sha, path, msg) in enumerate([(s1, "pkg1/a.py", "feat: add a"),
                                                 (s2, "pkg2/b.py", "feat: add b"),
                                                 (s3, "pkg3/c.py", "feat: add c")]):
+            git(self.work, "push", "-q", "origin", f"{sha}:refs/land/it-{idx}")
             conn.execute(
                 """INSERT INTO items (id, repo, base, mode, head_sha, land_ref, intent, tier, core_solo,
                    loosened_gate, touches_state, requires_macos, files_json, review_json, priority, status, created_at, updated_at)
@@ -233,6 +237,7 @@ class DevloopLandTests(unittest.TestCase):
         self.assertGreaterEqual(land["verify_ledger"](self.state), 4)
 
         # No-op duplicate commit already on main -> resolves cleanly as noop without jamming the lane!
+        git(self.work, "push", "-q", "origin", f"{s1}:refs/land/noop")
         conn.execute(
             """INSERT INTO items (id, repo, base, mode, head_sha, land_ref, intent, tier, core_solo,
                loosened_gate, touches_state, requires_macos, files_json, review_json, priority, status, created_at, updated_at)
@@ -247,6 +252,7 @@ class DevloopLandTests(unittest.TestCase):
 
         # Push transport error after remote accepted push -> recovers idempotently without duplicate commit!
         s4 = self.make_commit("f4", "pkg4/d.py", "d = 4\n", "feat: add d")
+        git(self.work, "push", "-q", "origin", f"{s4}:refs/land/it-4")
         conn.execute(
             """INSERT INTO items (id, repo, base, mode, head_sha, land_ref, intent, tier, core_solo,
                loosened_gate, touches_state, requires_macos, files_json, review_json, priority, status, created_at, updated_at)
@@ -344,6 +350,105 @@ class DevloopLandTests(unittest.TestCase):
         conn.commit()
         freeze_out = land["handle_tier2_result"](conn, "ElbertePlinio/bat", "main", rev_out["revert_sha"], [], [], False, bat_pol, state_dir=self.state)
         self.assertEqual(freeze_out["action"], "frozen")
+
+    def test_r4_regressions_n1_n2_n3_n4_s2_s21(self):
+        conn = land["connect_db"](self.state)
+        self.addCleanup(conn.close)
+        # 1. N1: Failing or parked auto-revert in Tier-1 MUST freeze the lane in the same transaction!
+        s_rev = self.make_commit("rev-fail", "pkg/rf.py", "rf=1\n", "revert: bad")
+        conn.execute(
+            """INSERT INTO items (id, repo, base, mode, head_sha, land_ref, intent, tier, core_solo,
+               loosened_gate, touches_state, requires_macos, files_json, review_json, priority, local_only, is_auto_revert, status, created_at, updated_at)
+               VALUES ('rev-n1', 'ElbertePlinio/n1', 'main', 'direct-cas', ?, 'refs/local/rev-n1', 'revert', 'T1', 1, 0, 0, 0, '["pkg/rf.py"]', '{}', 0, 1, 1, 'queued', 1.0, 1.0)""",
+            (s_rev,),
+        )
+        conn.commit()
+        pol_n1 = dict(mode="direct-cas", base="main", remote="origin", checkout=str(self.work),
+                      tier1_workflows=["check.yml"], tier2_workflows=[], max_batch=3, direct_t2=False, auto_revert_tier2=True)
+        with patch.dict(land["drain_direct_cas"].__globals__, verify_repo_private=lambda r: {"private": True},
+                        verify_checkout_remote=lambda *a, **kw: "ElbertePlinio/n1"):
+            land["drain_direct_cas"](conn, "ElbertePlinio/n1", pol_n1, lambda *a: (False, "tier1 broke", False, []), state_dir=self.state)
+        lane_n1 = conn.execute("SELECT paused, paused_reason FROM lanes WHERE repo = 'ElbertePlinio/n1'").fetchone()
+        self.assertEqual(lane_n1["paused"], 1)
+        self.assertIn("auto-revert", lane_n1["paused_reason"])
+
+        # 2. N3 / Astra-New: landed_unverified satisfies depends_on!
+        conn.execute(
+            """INSERT INTO items (id, repo, base, mode, head_sha, land_ref, intent, tier, core_solo,
+               loosened_gate, touches_state, requires_macos, files_json, review_json, status, created_at, updated_at)
+               VALUES ('dep-u', 'ElbertePlinio/n3', 'main', 'envelope-mq', ?, 'refs/local/u', 'u', 'T1', 0, 0, 0, 0, '["a"]', '{}', 'landed_unverified', 1.0, 1.0)""",
+            (s_rev,),
+        )
+        conn.execute(
+            """INSERT INTO items (id, repo, base, mode, head_sha, land_ref, intent, tier, core_solo,
+               loosened_gate, touches_state, requires_macos, files_json, review_json, depends_on, status, created_at, updated_at)
+               VALUES ('child-u', 'ElbertePlinio/n3', 'main', 'envelope-mq', ?, 'refs/local/c', 'c', 'T1', 0, 0, 0, 0, '["b"]', '{}', 'dep-u', 'queued', 2.0, 2.0)""",
+            (s_rev,),
+        )
+        conn.commit()
+        rows_n3 = conn.execute("SELECT * FROM items WHERE id = 'child-u'").fetchall()
+        self.assertEqual([r["id"] for r in land["filter_ready_dependencies"](conn, rows_n3, self.state)], ["child-u"])
+
+        # 3. S21: Deleted published remote ref MUST bounce even when the commit object exists locally!
+        item_pub = dict(id="pub-1", head_sha=s_rev, land_ref="refs/land/deleted-remote", local_only=False)
+        ready_p, bounced_p, _ = land["ensure_candidate_objects_per_item"](self.work, "origin", [item_pub])
+        self.assertEqual(ready_p, [])
+        self.assertEqual(len(bounced_p), 1)
+        self.assertIn("missing published remote ref", bounced_p[0][1])
+
+        # 4. N2: Git ancestry orders ancestor BEFORE descendant even when descendant has an earlier landed_at!
+        s_anc = self.make_commit("n2-anc", "pkg/n2a.py", "a=1\n", "feat: anc")
+        git(self.work, "checkout", "-q", s_anc)
+        (self.work / "pkg/n2b.py").write_text("b=1\n")
+        git(self.work, "add", "pkg/n2b.py")
+        git(self.work, "commit", "-q", "-m", "feat: desc")
+        s_desc = git(self.work, "rev-parse", "HEAD")
+        git(self.work, "checkout", "-q", "main")
+        sorted_rows = land["sort_rows_by_ancestry"](
+            [dict(id="desc", landed_sha=s_desc, landed_at=50.0), dict(id="anc", landed_sha=s_anc, landed_at=999.0)],
+            self.work,
+        )
+        self.assertEqual([r["id"] for r in sorted_rows], ["anc", "desc"])
+
+        # 5. N4: Shared transient classifier handles TLS/429/git 502 and ignores PR #1500!
+        self.assertTrue(land["is_transient_error"]("Post https://api.github.com: TLS handshake timeout"))
+        self.assertTrue(land["is_transient_error"]("gh pr view failed (1): HTTP 429 API rate limit exceeded"))
+        self.assertTrue(land["is_transient_error"]("git push failed (128): The requested URL returned error: 502"))
+        self.assertFalse(land["is_transient_error"]("PR #1500 head moved"))
+
+        # 6. S2 / N6: awaiting_owner reconciliation on unprotected PR MUST disable re-enabled auto-merge and verify result!
+        conn.execute(
+            """INSERT INTO items (id, repo, base, mode, head_sha, land_ref, pr_number, intent, tier, core_solo,
+               loosened_gate, touches_state, requires_macos, files_json, review_json, status, created_at, updated_at)
+               VALUES ('mq-unp', 'pickforge/demo', 'main', 'envelope-mq', ?, 'refs/local/m', 42, 'x', 'T1', 0, 0, 0, 0, '["a"]', '{}', 'awaiting_owner', 1.0, 1.0)""",
+            (s_rev,),
+        )
+        conn.commit()
+        pol_mq = dict(mode="envelope-mq", base="main", remote="origin", checkout=str(self.work),
+                      tier1_workflows=[], tier2_workflows=[], auto_revert_tier2=True)
+        disabled_calls = []
+
+        def fake_run_cmd(*argv, **kw):
+            if argv[:3] == ("gh", "pr", "view"):
+                return json.dumps({
+                    "number": 42, "state": "OPEN", "mergedAt": None, "mergeCommit": None,
+                    "autoMergeRequest": None if disabled_calls else {"enabledAt": "2026-01-01T00:00:00Z"},
+                    "headRefOid": s_rev, "headRefName": "land/mq-unp", "baseRefName": "main",
+                    "isCrossRepository": False, "author": {"login": "ElbertePlinio"},
+                })
+            raise AssertionError(f"unexpected cmd: {argv}")
+
+        def fake_sp_run(argv, **kw):
+            if "--disable-auto" in argv:
+                disabled_calls.append(argv)
+                return sp.CompletedProcess(argv, 0, "", "")
+            raise AssertionError(f"unexpected sp.run: {argv}")
+
+        with patch.dict(land["drain_envelope_mq"].__globals__, run_cmd=fake_run_cmd), \
+             patch.object(sp, "run", side_effect=fake_sp_run):
+            res_mq = land["drain_envelope_mq"](conn, "pickforge/demo", pol_mq, state_dir=self.state)
+        self.assertEqual(len(disabled_calls), 1)
+        self.assertEqual(res_mq["results"][0]["status"], "awaiting_owner")
 
 
 if __name__ == "__main__":

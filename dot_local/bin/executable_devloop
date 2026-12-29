@@ -326,7 +326,7 @@ private_billing_blocked() {
     [[ -n $run_id ]] || continue
     GH_PROMPT_DISABLED=1 timeout 15 gh api "repos/$slug/actions/jobs/$run_id" --jq '(.steps // []) | length == 0' 2>/dev/null | grep -qx true || return 1
     GH_PROMPT_DISABLED=1 timeout 15 gh api "repos/$slug/check-runs/$run_id/annotations" --jq \
-      'any(.[]; ((.message // "") | ascii_downcase) | (contains("spending limit") or contains("payments have failed") or contains("billing limit") or contains("account has been locked")))' 2>/dev/null | grep -qx true || return 1
+      'any(.[]; ((.message // "") | ascii_downcase) | (contains("spending limit") or contains("payments have failed") or contains("billing limit") or contains("account has been locked") or contains("locked due to a billing issue")))' 2>/dev/null | grep -qx true || return 1
   done < <(echo "$runs_json" | jq -r '.check_runs[] | select(.app.slug == "github-actions" and .conclusion == "failure") | .id')
   return 0
 }

@@ -48,7 +48,7 @@ def github(slug, path, data=None):
     return json.loads(run(*args, data=json.dumps(data) if data is not None else None))
 
 
-BILLING_PATTERNS = ("spending limit", "payments have failed", "billing limit", "account has been locked")
+BILLING_PATTERNS = ("spending limit", "payments have failed", "billing limit", "account has been locked", "locked due to a billing issue")
 
 
 def is_private_billing_blocked(slug, sha, checks):
