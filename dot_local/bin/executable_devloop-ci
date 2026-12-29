@@ -924,7 +924,7 @@ def flutter_receipt(stream, code):
     started = False
     expected = success = None
     suites, groups, remaining, tests, results = {}, {}, {}, {}, {}
-    errors = set()
+    errors, hooks = set(), set()
     try:
         while line := stream.readline(256 * 1024):
             check(line.endswith(b"\n"))
@@ -965,6 +965,8 @@ def flutter_receipt(stream, code):
                 tid, sid, name = identifier(test["id"]), identifier(test["suiteID"]), test["name"]
                 check(tid not in tests and sid in suites and isinstance(name, str) and name)
                 check(isinstance(test["groupIDs"], list) and all(groups[identifier(g)] == sid for g in test["groupIDs"]))
+                if name.endswith(("(setUpAll)", "(tearDownAll)")):
+                    hooks.add(tid)
                 key = hashlib.sha256((suites[sid] + "\n" + name).encode()).hexdigest()
                 tests[tid] = sid, key
             elif kind in ("testDone", "error", "print"):
@@ -979,6 +981,7 @@ def flutter_receipt(stream, code):
                     check((result == "success") == (tid not in errors))
                     check(result == "success" or not (hidden or skipped))
                     if not hidden:
+                        check(tid not in hooks)
                         remaining[tests[tid][0]] -= 1
                     results[tid] = None if hidden else "skipped" if skipped else "passed"
             elif kind == "done":
@@ -1019,6 +1022,8 @@ def run_logged(prefix, cmd, source, timeout, name, what="worker", blob=None, rec
                       timeout=timeout).returncode
         if machine:
             tests = flutter_receipt(report, code)
+            if receipt is not None and code != 255:
+                receipt["tests"] = tests
             if not code:
                 if tests["complete"] and all(v == "skipped" for v in tests["cases"].values()):
                     raise ValueError("zero-work guard: suite executed 0 tests")
@@ -1027,10 +1032,13 @@ def run_logged(prefix, cmd, source, timeout, name, what="worker", blob=None, rec
                     check_zero_work(report.read(), blob)
         output.seek(max(0, output.seek(0, os.SEEK_END) - LOG_BYTES))
         tail = output.read()
-        if code == 0 and blob is not None:
+        if code == 0 and blob is not None and not (machine and tests["complete"]):
             check_zero_work(tail, blob)
-        if machine and receipt is not None:
-            receipt["tests"] = tests
+        if machine and code == 1:
+            # Test errors and stack frames now travel via stdout. Keep the private failure
+            # tail for diagnostics and disk classification, never inside the receipt.
+            report.seek(max(0, report.seek(0, os.SEEK_END) - LOG_BYTES // 2))
+            tail = report.read() + b"\n" + tail[-LOG_BYTES // 2:]
         if code and code != 255:
             with log_lock:
                 step = save_log(tail, name)
@@ -1200,14 +1208,14 @@ def ensure_worker_cache(repo=None, trusted=False):
 
 
 @contextlib.contextmanager
-def cross_process_worker_lock(host, max_slots=1):
+def cross_process_worker_lock(host, max_slots=1, timeout=60):
     """Bound container concurrency per worker across independent devloop-ci / devloop-land processes."""
     if not STATE.is_dir():
         yield
         return
     h = hashlib.sha256(host.encode()).hexdigest()[:12]
     # A busy worker can defer this check to the next poll. Never evict its current jobs.
-    deadline = time.monotonic() + 60
+    deadline = time.monotonic() + timeout
     while True:
         for idx in range(max_slots):
             with (STATE / f"worker-{h}-slot-{idx}.lock").open("a") as slot:
@@ -1223,29 +1231,27 @@ def cross_process_worker_lock(host, max_slots=1):
         time.sleep(min(1, remaining))
 
 
-def execute(source, blob, revision, receipt=None, repo=None, trusted=False):
+def execute(source, blob, revision, receipt=None, repo=None, trusted=False, slot_timeout=60):
     started = time.monotonic()
-    if blob == PICKDECK_APP:
-        if run_mac(source, revision, receipt):
-            if receipt is not None:
-                receipt.update(platform="macos", mac_fallback=False, worker="brontes-mac",
-                               duration_s=round(time.monotonic() - started, 2))
+    host = "brontes-mac" if blob == PICKDECK_APP else None
+    try:
+        if host and run_mac(source, revision, receipt):
             return
-        if receipt is not None:
-            receipt.update(platform="linux", mac_fallback=True)
-    with boat_step():
-        ensure_boat()
-        slot = boat_slot()
-        max_slots = 1 if slot in (single_slot, worker_state(remote()[-1])["single"]) else 2
-    host = remote()[-1]
-    with slot, cross_process_worker_lock(host, max_slots=max_slots), boat_step():  # Mark a stopped Boat before the slot is free.
-        require_boat()  # It can stop while this job waits for the slot.
-        run_worker(source, blob, revision, repo=repo, trusted=trusted, receipt=receipt)
-    if receipt is not None:
-        receipt.setdefault("platform", "linux")
-        receipt.setdefault("mac_fallback", False)
-        receipt["worker"] = host
-        receipt["duration_s"] = round(time.monotonic() - started, 2)
+        host = remote()[-1]
+        with boat_step():
+            ensure_boat()
+            slot = boat_slot()
+            max_slots = 1 if slot in (single_slot, worker_state(host)["single"]) else 2
+        with slot, cross_process_worker_lock(host, max_slots, slot_timeout), boat_step():
+            require_boat()  # It can stop while this job waits for the slot.
+            run_worker(source, blob, revision, repo=repo, trusted=trusted, receipt=receipt)
+    finally:
+        # A failed job must be identifiable even if the next poll uses another worker.
+        if receipt is not None and host:
+            mac = host == "brontes-mac"
+            receipt.update(platform="macos" if mac else "linux", worker=host,
+                           mac_fallback=blob == PICKDECK_APP and not mac,
+                           duration_s=round(time.monotonic() - started, 2))
 
 
 def run_worker(source, blob, revision, repo=None, trusted=False, receipt=None):
@@ -1360,7 +1366,7 @@ def local_step():
         raise
 
 
-def verify(info, pull=None, receipt=None, local_repo_dir=None, trusted=None):
+def verify(info, pull=None, receipt=None, local_repo_dir=None, trusted=None, slot_timeout=60):
     start = time.monotonic()
     if info["blob"] != PICKDECK_APP:  # The Mac can take this one.
         require_boat()
@@ -1387,7 +1393,7 @@ def verify(info, pull=None, receipt=None, local_repo_dir=None, trusted=None):
         require(0 < source.tell() <= 512 * 1024**2, "invalid source archive size")
         sent = time.monotonic()
         size = source.tell()
-        execute(source, info["blob"], revision, receipt, repo=info["repo"], trusted=trusted)
+        execute(source, info["blob"], revision, receipt, repo=info["repo"], trusted=trusted, slot_timeout=slot_timeout)
     print(f"checkout {sent-start:.1f}s, {size} bytes, worker {time.monotonic()-sent:.1f}s")
     print(info["repo"], info["workflow"], revision[:12], "passed", flush=True)
     return revision
@@ -2015,7 +2021,9 @@ def test_ref(repo, workflow, base, head, worker=None, repo_dir=None, as_json=Fal
             require(host is not None, f"unknown Boat worker: {worker}")
         ctx = use_worker(worker, host) if worker else contextlib.nullcontext()
         with ctx:
-            tree = verify(info, pull, receipt, local_repo_dir=repo_dir, trusted=False)
+            # Three landing attempts span a full 1320s poll job, leaving 920s
+            # per attempt inside the parent timeout. A poll itself defers after 60s.
+            tree = verify(info, pull, receipt, local_repo_dir=repo_dir, trusted=False, slot_timeout=480)
             receipt.update(tree=tree, state="success", runner=fingerprint(info))
     except (ValueError, sp.SubprocessError, OSError) as error:
         infra = isinstance(error, (Lost, Unavailable, OSError, sp.TimeoutExpired))

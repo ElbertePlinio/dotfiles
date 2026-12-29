@@ -827,6 +827,12 @@ class Routing(unittest.TestCase):
         self.assertEqual(read(self.flutter_stream(path="test/sub/example_test.dart")), good)
         failed = self.flutter_stream("failure")
         self.assertEqual(read(failed, 1)["cases"], {passed: "failed", skipped: "skipped"})
+        # A visible fixture hook must not consume the only real test's slot.
+        hook = self.flutter_stream("error")
+        hook[6]["group"]["testCount"] = 1
+        hook[7]["test"]["name"] = "(setUpAll)"
+        del hook[8:11]
+        self.assertFalse(read(hook, 1)["complete"])
         late = events[:-1] + [dict(type="error", testID=3, isFailure=False), dict(type="done", success=False)]
         self.assertEqual(read(late, 1)["cases"][passed], "failed")
         duplicate = self.flutter_stream()
@@ -874,8 +880,23 @@ class Routing(unittest.TestCase):
                 codes = iter(sequence[:-1] + [1])
                 result = ci["attempt"](dict(self.job, mode="shadow", results={}), None, False)
                 self.assertEqual(result["state"], "failure")
+                self.assertEqual(result["platform"], platform)
+                self.assertIn("worker", result)
+                self.assertIn("duration_s", result)
                 self.assertIn("failed", result["tests"]["cases"].values())
                 self.assertNotIn("passed", result["tests"]["cases"].values())
+            self.job["blob"] = ci["FLUTTER"]
+            codes = iter([1])
+            host = "test-secondary"
+            job = dict(self.job, mode="shadow", results={})
+            with patch.dict(module, authorized_worker_hosts=lambda: {host},
+                            fingerprint=lambda _, host=None: host or ci["remote"]()[-1]):
+                with ci["use_worker"]("test", host):
+                    row = ci["attempt"](job, None, False)
+                self.assertEqual(row["worker"], host)
+                self.assertEqual(row["runner"], host)
+                ci["save"](self.path, dict(job, results={"3": row}))
+                self.assertEqual(ci["evidence"](job["repo"])[0]["state"], "failure")
             with patch.dict(module, run_container=(step := Mock(side_effect=TypeError("bug")))):
                 with self.assertRaises(TypeError):
                     ci["verify"](dict(self.job, blob=ci["FLUTTER"]))
@@ -887,12 +908,12 @@ class Routing(unittest.TestCase):
         def here(argv, **kwargs):
             return real(["bash", "-c", argv[-1]], **kwargs)
 
-        def run(data, status=0):
+        def run(data, status=0, setup="setup"):
             self.source.seek(0)
             self.source.truncate()
             self.source.write(data)
             self.source.seek(0)
-            steps = ci["flutter_machine"]("flutter() { cat; return " + str(status) + "; }\necho setup\nflutter test")
+            steps = ci["flutter_machine"]("flutter() { cat; return " + str(status) + "; }\necho " + setup + "\nflutter test")
             ci["run_logged"]([], ["bash", "-c", steps], self.source, 10, "app", blob=ci["FLUTTER"], receipt=receipt)
 
         receipt = {}
@@ -900,9 +921,24 @@ class Routing(unittest.TestCase):
         with patch("subprocess.run", side_effect=here):
             run(self.flutter_bytes(events))
             self.assertTrue(receipt["tests"]["complete"])
+            run(self.flutter_bytes(events), setup="no tests found")
+            receipt.clear()
             events[-2]["skipped"] = True
             with self.assertRaisesRegex(ValueError, "zero-work"):
                 run(self.flutter_bytes(events))
+            self.assertEqual(set(receipt["tests"]["cases"].values()), {"skipped"})
+            receipt.clear()
+            with self.assertRaises(ValueError):
+                run(b"", 255)
+            self.assertNotIn("tests", receipt)
+            failed = self.flutter_stream("failure")
+            with self.assertRaises(ValueError):
+                run(self.flutter_bytes(failed), 1)
+            self.assertIn("group caf", (self.root / "logs/app.log").read_text())
+            self.assertNotIn("group caf", json.dumps(receipt))
+            failed[-3]["error"] = "No space left on device"
+            with self.assertRaises(ci["Lost"]):
+                run(self.flutter_bytes(failed), 1)
             with self.assertRaisesRegex(ValueError, "zero-work"):
                 run(b"0 tests ran")
             with patch.dict(module, FLUTTER_REPORT_BYTES=200):
@@ -1165,7 +1201,8 @@ with f.ThreadPoolExecutor(1) as pool:
 
     def test_test_ref_emits_receipt_and_shadow_gate_requires_complete_workflow_set(self):
         base, head, tree = "a" * 40, "b" * 40, "c" * 40
-        def fake_verify(info, pull, receipt, local_repo_dir=None, trusted=None):
+        def fake_verify(info, pull, receipt, local_repo_dir=None, trusted=None, slot_timeout=None):
+            self.assertGreaterEqual(slot_timeout * 3, 1320)
             self.assertIs(trusted, False)
             receipt.update(platform="linux", mac_fallback=True, worker="t3-boat-vm-2", duration_s=1.2)
             return tree
