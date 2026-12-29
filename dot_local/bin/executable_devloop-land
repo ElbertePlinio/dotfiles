@@ -214,7 +214,7 @@ def classify_diff(changed_files, requested_tier=None):
 # A note is still an instruction, so keep independent review and owner visibility.
 LESSON_NOTE = re.compile(r"^\.agents/lessons/(?:[a-z0-9_-]+/)*[a-z0-9_-]+\.md$")
 SENSITIVE_NAME = re.compile(
-    r"(?:^|[./_-])(?:auth|oauth|billing|payment|permissions?|signing|migration|"
+    r"(?:^|[./_-])(?:auth|authentication|authorization|oauth|billing|payments?|permissions?|signing|migrations?|"
     r"credentials?|persistence|concurrency|stripe|openapi)(?:[./_-]|$)", re.I)
 PRESENTATION = (".md", ".arb", ".css", ".scss")
 
@@ -226,8 +226,9 @@ def review_plan(paths, requested_tier, policy):
     rest = [p for p in current["files"] if p not in notes]
     proposed = classify_diff(rest, requested_tier) if rest else dict(
         current, tier="T2" if requested_tier == "T2" else "T1", t2_reasons=[])
-    sensitive = [p for p in rest if SENSITIVE_NAME.search(p)]
-    if sensitive or current["touches_state"]:
+    sensitive = [p for p in rest if not p.endswith(PRESENTATION) and SENSITIVE_NAME.search(p)]
+    state_paths = matches_any(rest, STATE_PATTERNS)
+    if sensitive or state_paths:
         proposed["tier"] = "T2"
     elif proposed["tier"] == "T0" and (notes or any(not p.endswith(PRESENTATION) for p in rest)):
         proposed["tier"] = "T1"
@@ -242,6 +243,7 @@ def review_plan(paths, requested_tier, policy):
     return dict(current, tier=tier, current_tier=current["tier"], proposed_tier=proposed["tier"],
                 review_policy=opt_in, reviewers=reviewers, lesson_notes=len(notes),
                 core_solo=current["core_solo"] or tier == "T2",
+                t2_reasons=sorted(set(current["t2_reasons"] + sensitive + state_paths))[:10],
                 sensitive_paths=sensitive[:10], owner_required=current["loosened_gate"])
 
 
@@ -707,21 +709,28 @@ def review_run(db, run_id, marker):
     require(isinstance(run_id, str) and run_id, "missing reviewer run_id")
     row = db.execute("""
         WITH last_reply AS (
-            SELECT r.provider_instance_id, json_extract(m.payload_json, '$.text') AS reply
+            SELECT r.provider_instance_id, json_extract(r.payload_json, '$.modelSelection.model') AS model,
+                   json_extract(m.payload_json, '$.text') AS reply
             FROM orchestration_v2_projection_runs r
             JOIN orchestration_v2_projection_messages m
               ON m.run_id = r.run_id AND m.thread_id = r.thread_id
             WHERE r.run_id = ? AND r.status = 'completed' AND m.role = 'assistant'
+              AND NOT EXISTS (
+                  SELECT 1 FROM orchestration_v2_projection_runs newer
+                  WHERE newer.thread_id = r.thread_id AND newer.ordinal > r.ordinal
+              )
             ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1
         )
-        SELECT provider_instance_id,
+        SELECT provider_instance_id, model,
                substr(char(10) || rtrim(reply, char(10)||char(13)||' '), -length(?)) = ?,
                substr(char(10) || rtrim(reply, char(10)||char(13)||' '), -length(?)) = ?
         FROM last_reply
     """, (run_id, *([f"\n{marker} APPROVE"] * 2), *([f"\n{marker} CHANGES"] * 2))).fetchone()
-    require(row and row[0] in REVIEW_PROVIDERS and (row[1] or row[2]),
+    require(row and row[0] in REVIEW_PROVIDERS and (row[2] or row[3]),
             "missing completed review or wrong revision, tier or final verdict")
-    return REVIEW_PROVIDERS[row[0]], "approve" if row[1] else "changes"
+    prefix = {"codex": "gpt-", "antigravity": "gemini-", "claudeAgent": "claude-"}[row[0]]
+    require(isinstance(row[1], str) and row[1].startswith(prefix), "unsupported model for reviewer provider")
+    return REVIEW_PROVIDERS[row[0]], "approve" if row[2] else "changes"
 
 
 def load_review_receipt(receipt_path, head_sha, *, marker=None, database=None):
@@ -748,7 +757,7 @@ def load_review_receipt(receipt_path, head_sha, *, marker=None, database=None):
 def check_admission(classification, review_info):
     required = classification["reviewers"]
     if required:
-        require(review_info.get("verdict") == "approve" and review_info["families"] >= required,
+        require(review_info.get("verdict") == "approve" and review_info.get("families", 0) >= required,
                 f"{classification['tier']} requires {required} independent approving families")
 
 
@@ -757,7 +766,7 @@ def prove_revision(cwd, head_sha, base_sha, policy):
     commands = policy["proof_commands"]
     require(isinstance(commands, list) and commands, "configure proof_commands before using the queue")
     for argv in commands:
-        require(isinstance(argv, list) and argv and all(isinstance(a, str) and a for a in argv),
+        require(isinstance(argv, list) and argv and argv[0] and all(isinstance(a, str) for a in argv),
                 "each proof command must be a nonempty argument list")
         result = sp.run(argv, cwd=cwd, stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=1800,
                         stdin=sp.DEVNULL)
@@ -766,6 +775,25 @@ def prove_revision(cwd, head_sha, base_sha, policy):
                 not run_cmd("git", "status", "--porcelain", cwd=cwd), "working tree changed during proof")
     return dict(head_sha=head_sha, base_sha=base_sha, passed=len(commands),
                 recipe_sha256=hashlib.sha256(json.dumps(commands).encode()).hexdigest())
+
+
+def recheck_item(paths, item, policy):
+    plan = review_plan(paths, item["tier"], policy)
+    require(plan["tier"] == item["tier"], f"risk increased to {plan['tier']}: {plan['t2_reasons'][:3]}")
+    check_admission(plan, item["review"])
+    return plan
+
+
+def check_composed_reviews(repo_dir, base_sha, subset, chain, policy):
+    """A neighboring item's reviewers cannot cover a newly exposed path."""
+    parent = base_sha
+    for item, (_, commit, _) in zip(subset, chain, strict=True):
+        if not item["is_auto_revert"]:
+            paths = diff_paths_no_renames(repo_dir, parent, commit)
+            plan = recheck_item(paths, item, policy)
+            require(not plan["owner_required"], "owner approval required on composed item")
+            require(plan["tier"] != "T2" or policy["direct_t2"], "T2 requires PR")
+        parent = commit
 
 
 def compose_linear_chain(repo_dir, base_sha, commits):
@@ -1125,6 +1153,7 @@ def drain_direct_cas(conn, repo, policy, verify_chain_fn, state_dir=STATE, obser
             return False, "no-op: candidate already present on main (empty composed diff)", False, [], []
         try:
             reclass = review_plan(actual_paths, None, policy)
+            check_composed_reviews(repo_dir, base_sha, subset, chain, policy)
         except ValueError as exc:
             return False, str(exc), False, [], []
         if reclass["loosened_gate"] or (reclass["tier"] == "T2" and not policy["direct_t2"]):
@@ -1556,6 +1585,8 @@ def drain_envelope_mq(conn, repo, policy, state_dir=STATE, observe=False):
     for r in queued:
         pr_num = r["pr_number"]
         try:
+            recheck_item(json.loads(r["files_json"]),
+                         dict(tier=r["tier"], review=json.loads(r["review_json"])), policy)
             if not pr_num:
                 branch_name = f"land/{r['id']}"
                 require(bool(policy["checkout"]), f"missing checkout for {repo}")
@@ -1888,7 +1919,7 @@ def run_deterministic_simulation(seeds=1000):
     return stats
 
 
-def submission_plan(args):
+def planned_submission(args):
     cwd = Path(args.cwd or os.getcwd()).resolve()
     branch = run_cmd("git", "symbolic-ref", "--short", "HEAD", cwd=cwd)
     require(not branch.lower().startswith("devloop-release")
@@ -1905,8 +1936,9 @@ def submission_plan(args):
     changed = diff_paths_no_renames(cwd, base_sha, head_sha)
     classification = review_plan(changed, args.tier, policy)
     marker = review_marker(repo, base_sha, head_sha, classification["tier"])
-    return dict(action="plan", repo=repo, base=base, base_sha=base_sha, head_sha=head_sha,
+    plan = dict(action="plan", repo=repo, base=base, base_sha=base_sha, head_sha=head_sha,
                 review_marker=marker, proof_steps=len(policy["proof_commands"]), **classification)
+    return plan, policy
 
 
 def submission_evidence(args, cwd, plan, policy):
@@ -1930,10 +1962,9 @@ def submission_evidence(args, cwd, plan, policy):
 
 def cmd_submit(args, state_dir=STATE):
     cwd = Path(args.cwd or os.getcwd()).resolve()
-    classification = submission_plan(args)
+    classification, policy = planned_submission(args)
     repo, base = classification["repo"], classification["base"]
     head_sha = classification["head_sha"]
-    policy = repo_policy(repo)
     review_info = submission_evidence(args, cwd, classification, policy)
     effective_mode = policy["mode"]
     # Loosened-gate diffs and T2 diffs ALWAYS route through envelope-mq (owner-visible PR).
@@ -2055,7 +2086,7 @@ def main():
         print(json.dumps(check_green_receipt(args.repo, args.sha), sort_keys=True))
         return
     if args.command == "plan":
-        print(json.dumps(submission_plan(args), sort_keys=True))
+        print(json.dumps(planned_submission(args)[0], sort_keys=True))
         return
     if args.command == "submit":
         print(json.dumps(cmd_submit(args), sort_keys=True))

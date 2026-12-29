@@ -166,7 +166,12 @@ def review_sample(data):
     total, exclusive = finding_counts(data.get("confirmed"))
     if bool(rounds) != bool(exclusive) or (not rounds and seconds):
         raise ValueError("reviewers and rounds must agree")
-    return dict(tier=data["tier"], merged_at=merged.isoformat(), rounds=rounds,
+    comparison = {}
+    if "current_tier" in data or "proposed_tier" in data:
+        if data.get("current_tier") not in TIERS or data.get("proposed_tier") not in TIERS:
+            raise ValueError("expected both observed tiers")
+        comparison = dict(current_tier=data["current_tier"], proposed_tier=data["proposed_tier"])
+    return dict(comparison, tier=data["tier"], merged_at=merged.astimezone(ZONE).isoformat(), rounds=rounds,
                 seconds=seconds, confirmed=total, exclusive=exclusive, regression=None)
 
 
@@ -211,7 +216,8 @@ def review_period(start, samples):
         rows = groups[tier]
         reviewed = [r for r in rows if r["rounds"]]
         observed = [r for r in rows if r["regression"] is not None]
-        result[tier] = dict(deliveries=len(rows), time=timing([r["seconds"] for r in reviewed]),
+        comparison = Counter(f"{r['current_tier']}->{r['proposed_tier']}" for r in rows if "current_tier" in r)
+        result[tier] = dict(deliveries=len(rows), comparison=dict(comparison), time=timing([r["seconds"] for r in reviewed]),
                             rounds=sum(r["rounds"] for r in rows),
                             extra_rounds=sum(r["rounds"] - 1 for r in reviewed),
                             confirmed=sum(r["confirmed"] for r in rows),
@@ -318,7 +324,7 @@ def main():
         return
     try:
         result = collect(Path.home(), datetime.now(ZONE))
-    except (sqlite3.Error, OSError, ValueError) as error:
+    except (sqlite3.Error, OSError, ValueError, KeyError, TypeError) as error:
         sys.exit(f"Falha ao ler os dados locais do T3 ({type(error).__name__}).")
     if not args.save:
         print(json.dumps(result, indent=2) if args.json else summary(result), end="\n" if args.json else "")

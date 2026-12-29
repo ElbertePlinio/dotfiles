@@ -93,17 +93,18 @@ class MetricsTest(unittest.TestCase):
         self.thread("owner", "codex", [pr()])
         record = metrics["record_review"]
         sha = "a" * 40
-        row = dict(tier="T2", merged_at=MERGE, rounds=2, seconds=25, notes="private",
+        row = dict(tier="T2", current_tier="T1", proposed_tier="T2", merged_at=MERGE, rounds=2, seconds=25, notes="private",
                    confirmed={"antigravity": [1, 1, 2], "claudeAgent": [2, 3]})
         record(self.home, sha, row)
         self.assertEqual(self.result()["current"]["reviews"]["T2"]["observed"], 0)
         record(self.home, sha, regression=True)
-        record(self.home, sha, row)
+        record(self.home, sha, dict(row, merged_at="2026-12-12T00:00:00-03:00"))
         sample = self.result()["current"]["reviews"]["T2"]
         self.assertEqual((sample["deliveries"], sample["confirmed"], sample["extra_rounds"]), (1, 3, 1))
         self.assertEqual((sample["observed"], sample["regressions"]), (1, 1))
         self.assertEqual(sample["exclusive"], {"Anthropic": 1, "OpenAI": 0, "Google": 1})
         self.assertEqual(sample["time"]["median_seconds"], 25)
+        self.assertEqual(sample["comparison"], {"T1->T2": 1})
         self.assertNotIn("private", next((self.home / ".local/state/agent-metrics").glob("review-*")).read_text())
         with self.assertRaises(ValueError):
             record(self.home, sha, dict(row, seconds=10))

@@ -124,11 +124,18 @@ class DevloopLandTests(unittest.TestCase):
         live = plan(paths, None, policy)
         self.assertEqual((live["tier"], live["reviewers"], live["owner_required"]), ("T1", 1, True))
         for path in [".agents/lessons/checks.json", ".agents/lessons/AGENTS.md",
-                     "server/db/queries.go", "src/auth.ts", "api/openapi.yaml", "lib/storage/cache.dart"]:
+                     "server/db/queries.go", "src/auth.ts", "src/authorization.ts", "src/payments.ts", "api/openapi.yaml", "lib/storage/cache.dart"]:
             self.assertEqual(plan([*paths, path], "T0", policy)["tier"], "T2", path)
         self.assertEqual(plan(paths, "T2", policy)["reviewers"], 2)
         self.assertEqual(plan(["lib/theme/controller.dart"], None, policy)["reviewers"], 1)
-        self.assertEqual(plan(["README.md"], None, policy)["reviewers"], 0)
+        for doc in ("README.md", "docs/auth.md", "docs/stripe-setup.md"):
+            self.assertEqual(plan([doc], None, policy)["reviewers"], 0)
+
+        item = dict(tier="T0", review={"families": 0})
+        with self.assertRaisesRegex(ValueError, "independent"):
+            land["recheck_item"](["README.md"], item, {"t0_review": "single"})
+        with self.assertRaisesRegex(ValueError, "src/auth.ts"):
+            land["recheck_item"](["src/auth.ts"], dict(tier="T1", review={}), {"direct_t2": True})
 
     def test_plan_and_proof_only_dry_run(self):
         head = self.make_commit("doc", "docs/info.md", "help", "docs: add help")
@@ -139,7 +146,7 @@ class DevloopLandTests(unittest.TestCase):
         policy = land["repo_policy"]("ElbertePlinio/example", {"repos": {}})
         policy["t0_review"] = "mechanical-only"
         with patch.dict(land["cmd_submit"].__globals__, repo_policy=lambda repo: policy):
-            plan = land["submission_plan"](args)
+            plan, _ = land["planned_submission"](args)
             self.assertEqual((plan["reviewers"], plan["proof_steps"]), (0, 0))
             with self.assertRaisesRegex(ValueError, "proof_commands"):
                 land["cmd_submit"](args, self.state)
@@ -155,11 +162,13 @@ class DevloopLandTests(unittest.TestCase):
         db = sqlite3.connect(database, isolation_level=None)
         self.addCleanup(db.close)
         db.executescript("""
-            CREATE TABLE orchestration_v2_projection_runs(run_id, thread_id, status, provider_instance_id);
+            CREATE TABLE orchestration_v2_projection_runs(run_id, thread_id, status, provider_instance_id, payload_json, ordinal);
             CREATE TABLE orchestration_v2_projection_messages(run_id, thread_id, role, created_at, payload_json);
         """)
         for provider in ("claudeAgent", "antigravity"):
-            db.execute("INSERT INTO orchestration_v2_projection_runs VALUES (?,1,'completed',?)", (provider, provider))
+            model = "claude-opus-5-6" if provider == "claudeAgent" else "gemini-4-neon"
+            db.execute("INSERT INTO orchestration_v2_projection_runs VALUES (?,1,'completed',?,?,1)",
+                       (provider, provider, json.dumps({"modelSelection": {"model": model}})))
             db.execute("INSERT INTO orchestration_v2_projection_messages VALUES (?,1,'assistant',1,?)",
                        (provider, json.dumps({"text": "private\n" + marker + " APPROVE"})))
         path = self.root / "receipt.json"
@@ -180,6 +189,14 @@ class DevloopLandTests(unittest.TestCase):
                    (json.dumps({"text": marker + " CHANGES"}),))
         with self.assertRaises(ValueError):
             read(["openai"], runs)
+        db.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('follow',1,'running','antigravity','{}',2)")
+        with self.assertRaisesRegex(ValueError, "missing completed review"):
+            read(["openai"], ["antigravity"])
+        db.execute("UPDATE orchestration_v2_projection_runs SET status='completed' WHERE run_id='follow'")
+        db.execute("INSERT INTO orchestration_v2_projection_messages VALUES ('follow',1,'assistant',3,?)",
+                   (json.dumps({"text": marker + " CHANGES"}),))
+        with self.assertRaisesRegex(ValueError, "missing completed review"):
+            read(["openai"], ["antigravity"])
         prove = land["prove_revision"]
         commands = [["git", "diff", "--exit-code", "HEAD"]]
         self.assertEqual(prove(self.work, head, "b" * 40, {"proof_commands": commands})["passed"], 1)
@@ -205,7 +222,7 @@ class DevloopLandTests(unittest.TestCase):
         conn.execute(
             """INSERT INTO items (id, repo, base, mode, head_sha, land_ref, intent, tier, core_solo,
                loosened_gate, touches_state, requires_macos, files_json, review_json, priority, status, created_at, updated_at)
-               VALUES ('dep-a', 'ElbertePlinio/demo', 'main', 'direct-cas', ?, 'refs/land/a', 'feat: a', 'T1', 0, 0, 0, 0, '["pkg/a.py"]', '{}', 10, 'queued', 2.0, 2.0)""",
+               VALUES ('dep-a', 'ElbertePlinio/demo', 'main', 'direct-cas', ?, 'refs/land/a', 'feat: a', 'T1', 0, 0, 0, 0, '["pkg/a.py"]', '{"verdict":"approve","families":1}', 10, 'queued', 2.0, 2.0)""",
             (s_a,),
         )
         # Push real published refs for dep-a and dep-b so S21 remote validation succeeds
