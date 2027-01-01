@@ -1,0 +1,7 @@
+{{- $files := list -}}
+{{- range $file := glob (joinPath .chezmoi.sourceDir "dot_agents/skills/*/*SKILL.md") -}}
+{{-   if has (base $file) (list "SKILL.md" "private_SKILL.md") -}}
+{{-     $files = append $files $file -}}
+{{-   end -}}
+{{- end -}}
+{{- $files | toJson -}}

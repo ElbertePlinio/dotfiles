@@ -6,6 +6,19 @@ check_runtime_exclusions() {
   for path in "${RUNTIME_IGNORE_PATHS[@]}"; do
     grep -Fxq "$path" "$ROOT/.chezmoiignore" || err "runtime ignore missing: $path"
   done
+  local -a histories=()
+  for path in attempts.ndjson private_attempts.ndjson encrypted_attempts.ndjson.age encrypted_private_attempts.ndjson.age; do
+    histories+=("dot_agents/skills/*/references/$path")
+    grep -Fxq "dot_agents/skills/*/references/$path" "$ROOT/.gitignore" || err "Git ignore missing for $path"
+  done
+  if [[ -e "$ROOT/.git" ]]; then
+    local tracked
+    if ! tracked="$(git -C "$ROOT" ls-files -- "${histories[@]}")"; then
+      err 'unable to check tracked skill history'
+    elif [[ -n "$tracked" ]]; then
+      err 'skill attempt history is tracked'
+    fi
+  fi
   [[ "$fail" -eq 0 ]] && pass 'runtime state excluded from chezmoi source'
   return 0
 }

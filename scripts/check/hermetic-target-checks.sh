@@ -22,7 +22,7 @@ done
 EXPECTED=(
   dot_config/opencode/AGENTS.md.tmpl
   private_dot_copilot/copilot-instructions.md.tmpl dot_gemini/modify_GEMINI.md.tmpl
-  dot_zshenv.tmpl dot_zshrc.tmpl dot_bashrc
+  private_dot_zshenv.tmpl dot_zshrc.tmpl private_dot_bashrc
   dot_claude/CLAUDE.md.tmpl
   dot_claude/settings.json.tmpl
   dot_codex/AGENTS.md.tmpl
@@ -108,9 +108,29 @@ fi
 
 check_live_portable_links "$DEST"
 
+# Private source attributes must not change the installed names or expose the files.
+if python3 - "$DEST" <<'PY'
+import stat
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+docs = [root / ".agents/skills" / name / "SKILL.md"
+        for name in ("full-stop", "modernize", "perf-seat", "review", "takeover")]
+runner = root / ".claude/skills/codex/scripts/codex-run"
+for doc in [*docs, root / ".claude/skills/codex/SKILL.md", root / ".bashrc", root / ".zshenv", runner]:
+    assert stat.S_IMODE(doc.stat().st_mode) == (0o700 if doc == runner else 0o600), doc
+PY
+then
+  pass 'owner-only skills, launcher and shell files'
+else
+  err 'unexpected private file permissions'
+fi
+
 grep -Fxq 'existing local instructions' "$DEST/.gemini/GEMINI.md" || err 'Gemini lost local instructions'
 for adapter in "$DEST/.gemini/GEMINI.md" "$DEST/.config/opencode/AGENTS.md" "$DEST/.copilot/copilot-instructions.md"; do
   [[ "$(grep -Fc '~/.agents/skills/kickoff/references/delegation.md' "$adapter")" == 1 ]] || err "routing missing or repeated: $adapter"
+  [[ "$(grep -Fc 'Never merge a PR without my explicit confirmation' "$adapter")" == 1 ]] || err "merge consent missing or repeated: $adapter"
   [[ "$(grep -Fc 'git worktree list --porcelain' "$adapter")" == 1 ]] || err "workspace rule missing or repeated: $adapter"
 done
 check_primary_global_live_regressions

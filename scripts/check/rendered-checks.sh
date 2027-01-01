@@ -248,6 +248,7 @@ for routing_rule in \
   'claims to check, not orders' \
   'publishing stay drafts for me to submit' \
   'Never edit or merge devloop-release PRs.' \
+  'Never merge a PR without my explicit confirmation in this conversation. Reviews, kickoff, full-send and full-stop never grant it.' \
   'Never merge failing checks, even flaky ones.' \
   'Use Helium or my desktop only when I ask.' \
   'Never expose, commit, or send secrets or private production data.' \
@@ -264,6 +265,10 @@ for routing_rule in \
   'Exclude every author family.'; do
   grep -Fq "$routing_rule" dot_agents/skills/kickoff/references/delegation.md \
     || err "delegation reference missing: $routing_rule"
+done
+for policy in full-send/SKILL.md kickoff/SKILL.md kickoff/references/delivery.md babysit-pr/SKILL.md takeover/private_SKILL.md; do
+  grep -Fq 'explicit confirmation for this PR in this conversation' "dot_agents/skills/$policy" \
+    || err "merge consent missing from $policy"
 done
 for retired_rule in \
   'lanes_models' \
@@ -366,7 +371,7 @@ bash_claude_wrapper="$(awk '
   /^claude\(\) \{/ { in_function=1 }
   in_function { print }
   in_function && /^}/ { exit }
-' dot_bashrc)"
+' private_dot_bashrc)"
 if grep -Fq 'command claude --dangerously-skip-permissions "$@"' <<<"$zsh_claude_wrapper" \
   && grep -Fq 'command codex --yolo "$@"' <<<"$zsh_codex_wrapper" \
   && grep -Fq 'command claude --dangerously-skip-permissions "$@"' <<<"$bash_claude_wrapper"; then
@@ -377,7 +382,7 @@ fi
 unset zsh_claude_wrapper zsh_codex_wrapper bash_claude_wrapper
 
 launch_preflight_ok=1
-for shell_source in .chezmoitemplates/zshrc-common dot_bashrc; do
+for shell_source in .chezmoitemplates/zshrc-common private_dot_bashrc; do
   grep -Fq '"$HOME/.local/bin/agent-harness-preflight" "$harness"' "$shell_source" \
     || launch_preflight_ok=0
   for harness in claude codex grok pi omp; do

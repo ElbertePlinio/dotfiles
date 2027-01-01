@@ -60,7 +60,7 @@ check_manifest_and_sources() {
   fi
   pass "manifest JSON valid"
 
-  local skill harness src_root rel_prefix expected link_src
+  local skill
   local -a skills
 
   skills=()
@@ -70,35 +70,7 @@ check_manifest_and_sources() {
   [[ "${#skills[@]}" -gt 0 ]] || err 'manifest has no skills'
 
   for skill in "${skills[@]}"; do
-    local age="$ROOT/dot_agents/skills/${skill}/encrypted_SKILL.md.age"
-    local plain="$ROOT/dot_agents/skills/${skill}/SKILL.md"
-    local head name
-    if [[ -f "$age" && -f "$plain" ]]; then
-      err "duplicate canonical skill sources: $skill"
-      continue
-    elif [[ -f "$age" ]]; then
-      head="$(set +o pipefail; chezmoi "${SRC[@]}" decrypt "$age" 2>/dev/null | head -n 20)"
-    elif [[ -f "$plain" ]]; then
-      head="$(head -n 20 "$plain")"
-    else
-      err "canonical skill source missing: $skill"
-      continue
-    fi
-    pass "canonical source exists: $skill"
-    if [[ -z "$head" ]]; then
-      err "canonical source unreadable: $skill"
-      continue
-    fi
-    if [[ "$head" != ---$'\n'* ]]; then
-      err "frontmatter missing for $skill"
-      continue
-    fi
-    name="$(awk 'BEGIN{fm=0} /^---$/{fm++; next} fm==1 && /^name:/{sub(/^name:[[:space:]]*/,""); print; exit}' <<<"$head")"
-    if [[ "$name" == "$skill" ]]; then
-      pass "frontmatter name=$skill"
-    else
-      err "frontmatter name mismatch for $skill (got: ${name:-empty})"
-    fi
+    check_canonical_skill_source "$skill"
   done
 
   if [[ -e "$ROOT/dot_claude/skills/context7-mcp" ]]; then
@@ -107,14 +79,55 @@ check_manifest_and_sources() {
     pass 'no duplicate Context7 skill directory: dot_claude'
   fi
 
+  check_skill_symlink_sources
+}
+
+check_canonical_skill_source() {
+  local skill="$1" dir="$ROOT/dot_agents/skills/$1"
+  local candidate selected="" head name
+  for candidate in "$dir/SKILL.md" "$dir/private_SKILL.md" "$dir/encrypted_SKILL.md.age"; do
+    [[ -f "$candidate" ]] || continue
+    if [[ -n "$selected" ]]; then
+      err "duplicate canonical skill sources: $skill"
+      return
+    fi
+    selected="$candidate"
+  done
+  if [[ -z "$selected" ]]; then
+    err "canonical skill source missing: $skill"
+    return
+  fi
+  if [[ "$selected" == *.age ]]; then
+    head="$(set +o pipefail; chezmoi "${SRC[@]}" decrypt "$selected" 2>/dev/null | head -n 20)"
+  else
+    head="$(head -n 20 "$selected")"
+  fi
+  pass "canonical source exists: $skill"
+  if [[ -z "$head" ]]; then
+    err "canonical source unreadable: $skill"
+    return
+  fi
+  if [[ "$head" != ---$'\n'* ]]; then
+    err "frontmatter missing for $skill"
+    return
+  fi
+  name="$(awk 'BEGIN{fm=0} /^---$/{fm++; next} fm==1 && /^name:/{sub(/^name:[[:space:]]*/,""); print; exit}' <<<"$head")"
+  if [[ "$name" == "$skill" ]]; then
+    pass "frontmatter name=$skill"
+  else
+    err "frontmatter name mismatch for $skill (got: ${name:-empty})"
+  fi
+}
+
+check_skill_symlink_sources() {
+  local skill harness src_root rel_prefix expected link_src got
   # Every link on disk is a registry entry, so check each one directly.
-  local got
   while IFS=$'\t' read -r harness src_root rel_prefix; do
     for link_src in "$ROOT/$src_root"/symlink_*; do
       [[ -e "$link_src" ]] || continue
       skill="${link_src##*/symlink_}"
       expected="${rel_prefix}/${skill}"
-      if [[ ! -f "$ROOT/dot_agents/skills/$skill/SKILL.md" ]]; then
+      if [[ ! -f "$ROOT/dot_agents/skills/$skill/SKILL.md" && ! -f "$ROOT/dot_agents/skills/$skill/private_SKILL.md" ]]; then
         err "skill link has no canonical skill: ${link_src#"$ROOT/"}"
         continue
       fi

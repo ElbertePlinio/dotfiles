@@ -122,7 +122,11 @@ def attempt(case, rules, model):
 def case_context(source, rules, case):
     """Use the skill bodies from the same checkout as the rendered instructions."""
     folder = source / "dot_agents/skills"
-    bodies = [(folder / skill / "SKILL.md").read_text() for skill in getattr(case, "SKILLS", ())]
+    bodies = []
+    for skill in getattr(case, "SKILLS", ()):
+        private = folder / skill / "private_SKILL.md"
+        doc = private if private.is_file() else folder / skill / "SKILL.md"
+        bodies.append(doc.read_text())
     return "\n\n".join([rules, *bodies])
 
 

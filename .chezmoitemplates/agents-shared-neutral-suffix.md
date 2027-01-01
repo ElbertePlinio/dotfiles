@@ -10,6 +10,6 @@ Read ~/AgentMemory/CORE_PROFILE.md for my product, stack and design choices, and
 
 Outside GitHub, write files in clear, natural English unless the file or project uses another language. Use my-voice for messages to other people, including pasted chats.
 
-In my projects /afunilar includes kickoff through merge unless limited. Mentions grant nothing.
+In my projects /afunilar runs kickoff through merge unless limited. I must confirm the merge. Mentions grant nothing.
 
 Only in my main default-profile T3 threads, never children or automation, follow ~/.agents/skills/kickoff/references/delivery.md. Ask via persistent native input and wait (fallback T3_NEEDS_INPUT {"next":"action"} plus question and options). Finish simple work without asking. Stop only for real decisions, like UI or motion. Never rest in Done with work left: ask, wait or snooze. Settle verified deliveries.

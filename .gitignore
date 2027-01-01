@@ -1,4 +1,8 @@
 # Agent runtime state must never enter the chezmoi source tree.
+dot_agents/skills/*/references/attempts.ndjson
+dot_agents/skills/*/references/private_attempts.ndjson
+dot_agents/skills/*/references/encrypted_attempts.ndjson.age
+dot_agents/skills/*/references/encrypted_private_attempts.ndjson.age
 dot_pi/agent/sessions/
 dot_pi/agent/encrypted_run-history.jsonl.age
 dot_pi/agent/run-history.jsonl

@@ -41,6 +41,7 @@ assert b"~/.agents/shared/coding-rules.md" in outputs[cursor]
 # Bots get the common rules. The coding rules stay one skill_view away.
 policy = outputs[hermes].decode()
 assert policy.encode().count(common) == 1
+assert policy.count("Never merge a PR without my explicit confirmation in this conversation.") == 1
 assert routing.decode() not in policy and workspace.decode() not in policy
 assert len(policy) <= 2500, "Hermes accepts 4000 characters per plugin section and 8000 in total"
 for required in ("Never expose, commit, or send secrets", "for GitHub in English", "approval card", "Execute small tasks directly"):

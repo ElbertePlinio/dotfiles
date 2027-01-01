@@ -5,7 +5,7 @@ ROOT="$(mktemp -d "${TMPDIR:-/tmp}/agent-harness-preflight-test.XXXXXX")" || exi
 trap 'rm -rf "$ROOT"' EXIT HUP INT TERM
 SOURCE_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SCRIPT="$SOURCE_ROOT/dot_local/bin/executable_agent-harness-preflight"
-BASHRC="$SOURCE_ROOT/dot_bashrc"
+BASHRC="$SOURCE_ROOT/private_dot_bashrc"
 ZSH_COMMON="$SOURCE_ROOT/.chezmoitemplates/zshrc-common"
 HOME_DIR="$ROOT/home"
 LOG="$ROOT/calls.log"

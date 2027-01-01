@@ -16,7 +16,7 @@
   "pi" (dict "skills_root" "~/.pi/agent/skills" "source_root" "dot_pi/agent/skills" "discovery" "symlink" "relative_prefix" "../../../.agents/skills")
 -}}
 {{- $skills := dict -}}
-{{- range $skill_file := glob (joinPath .chezmoi.sourceDir "dot_agents/skills/*/SKILL.md") -}}
+{{- range $skill_file := includeTemplate "skill-files" . | fromJson -}}
 {{-   $skill := base (dir $skill_file) -}}
 {{-   $targets := list -}}
 {{-   range $harness := keys $harnesses | sortAlpha -}}
