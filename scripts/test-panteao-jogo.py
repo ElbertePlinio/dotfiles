@@ -18,6 +18,19 @@ class GameMode(unittest.TestCase):
             self.mode = runpy.run_path(str(BIN / "executable_panteao-jogo"))
             self.steer = runpy.run_path(str(BIN / "executable_panteao-steer"))["steer"]
 
+    def test_manual_toggle_updates_the_widget_without_a_watcher(self):
+        flag, state = self.mode["FLAG"], self.mode["STATE"]
+        state.write_text("on\n")
+        self.mode["init"]()
+        self.assertEqual(state.read_text(), "off\n")
+        with patch("subprocess.run"):
+            flag.touch()
+            self.mode["choose"](True)
+            self.assertEqual(state.read_text(), "on\n")
+            flag.unlink()
+            self.mode["choose"](False)
+            self.assertEqual(state.read_text(), "off\n")
+
     def test_restore_only_the_limit_we_own(self):
         for old, after, expected in [("infinity", "2s", ["200%", ""]),
                                      ("1s", "1s", []), ("infinity", "1s", ["200%"])]:
