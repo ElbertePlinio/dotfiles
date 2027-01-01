@@ -85,7 +85,9 @@ STARTERS = RUST_FILES["starters.yml"]
 UBUNTU = "ubuntu@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09"
 
 UV = "ghcr.io/astral-sh/uv@sha256:b1e699368d24c57cda93c338a57a8c5a119009ba809305cc8e86986d4a006754"
-PICKDECK_BUN = "oven/bun@sha256:1d22548f177f4ff38e0c15baa3c2c46c6c2060ba2d1bc573bb4720b407548f1d"  # 1.4.4
+BUN_1_4_4 = "oven/bun@sha256:1d22548f177f4ff38e0c15baa3c2c46c6c2060ba2d1bc573bb4720b407548f1d"  # 1.4.4
+NIMBO_POSTGRES = "pgvector/pgvector@sha256:63e9cea029fb69c2afb405eadc3e39e40d0619028d7745d203c04fd3352d3f2d"  # 1.0.0-pg18-trixie
+NIMBO_CHECK = "dc72b3f516c8e774ebae283ee4b49571c9d1d4b2"
 PICKDECK_FILES = {
     "app.yml": "d8bb2a4c19a76ac4bbd19e3625194906943442e4",
     "check.yml": "4cea6219a90960f9041878682ee3206fed625799",
@@ -145,6 +147,11 @@ def flutter_machine(steps):
 
 # Each leg gets its own clean container, including the two generated Rust projects.
 PLATFORM = {
+    NIMBO_CHECK: [
+        ("check", "nimbo", """export NIMBO_TEST_POSTGRES=local
+bun install --frozen-lockfile
+bun run check"""),
+    ],
     GALLERY: [
         ("web", "gtk", BRAND + """cd examples/web-brand
 bun install --frozen-lockfile
@@ -227,7 +234,8 @@ kill -KILL -- "-$job" 2>/dev/null || true
 kill -KILL -- "-$guard" 2>/dev/null || true
 exit "$rc"
 """
-MIXED.update({blob: PICKDECK_FILES if blob in PICKDECK_FILES.values() else RUST_FILES for blob in PLATFORM})
+MIXED.update({blob: PICKDECK_FILES if blob in PICKDECK_FILES.values() else RUST_FILES
+              for blob in PLATFORM if blob != NIMBO_CHECK})
 
 
 # Exact reviewed Git blobs. Never execute workflow YAML or interpolate repository input into SSH.
@@ -338,6 +346,8 @@ def describe(repo, workflow):
     path = ".github/workflows/" + workflow
     blob = api(f"{prefix}/contents/{path}?ref={sha}")["sha"]
     require(blob in JOBS and JOBS[blob][2] == branch, "unreviewed workflow or branch")
+    if blob == NIMBO_CHECK:
+        require((repo, workflow) == ("ElbertePlinio/nimbo", "check.yml"), "unreviewed workflow location")
     wf = api(f"{prefix}/actions/workflows/{workflow}")
     require(wf["path"] == path, "workflow moved")
     return dict(repo=repo, repo_id=meta["id"], workflow=workflow, workflow_id=wf["id"],
@@ -468,6 +478,22 @@ def prepared_images():
 
 # Build tools only. No checkout or project script runs in a layer that we keep.
 def platform_recipe(profile):
+    if profile == "nimbo":
+        return (f"""FROM {BUN_1_4_4} AS bun
+FROM {NIMBO_POSTGRES}
+COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
+RUN apt-get update && apt-get install -y --no-install-recommends age && rm -rf /var/lib/apt/lists/*
+RUN useradd --uid 1000 --user-group --no-create-home ci
+USER 1000:1000
+""", """test "$(bun --version)" = 1.4.4
+server_version=$(postgres --version | awk '{print $3}')
+test "${server_version%%.*}" = 18
+test "$(pg_dump --version | awk '{print $3}')" = "$server_version"
+test "$(pg_restore --version | awk '{print $3}')" = "$server_version"
+grep -Eq "^default_version = '1[.]0[.]0'$" "$(pg_config --sharedir)/extension/vector.control"
+age --version >/dev/null
+age-keygen --version >/dev/null
+""")
     if profile == "flutter":
         return (f"""FROM {NODE} AS node
 FROM {RUST}
@@ -485,7 +511,7 @@ fvm --version
 node --version""")
     if profile == "pickdeck":
         # clang, lld and llvm: flutter test compiles the native code of pdfium_dart.
-        return (f"""FROM {PICKDECK_BUN} AS bun
+        return (f"""FROM {BUN_1_4_4} AS bun
 FROM {NODE} AS node
 FROM {UV} AS uv
 FROM {UBUNTU}
@@ -545,7 +571,7 @@ def platform_id(profile):
 
 
 # Keep unrelated work moving. Siblings share one provisioning attempt per poll.
-profile_locks = {key: threading.Lock() for key in ("gtk", "flutter", "pickdeck")}
+profile_locks = {key: threading.Lock() for key in ("gtk", "flutter", "pickdeck", "nimbo")}
 failed_profiles = {}
 
 

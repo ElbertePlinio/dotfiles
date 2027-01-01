@@ -190,6 +190,26 @@ billing refused while that is still the current base. The release process still 
 this repository. Review the recipe when a workflow or `app/.fvmrc` changes. If
 Boat is off and over its daily pace, the next poll tries again.
 
+## Nimbo
+
+The reviewed `check.yml` runs `bun install --frozen-lockfile` and `bun run check`
+on Linux. The job uses Bun 1.4.4 and PostgreSQL 18 with pgvector 1.0.0 from
+pinned images. With `NIMBO_TEST_POSTGRES=local`, the tests start private clusters
+under the job user and use the matching `pg_dump` and `pg_restore`. GitHub Actions
+uses the tests' default Docker path.
+
+Once the reviewed workflow is on Nimbo's default branch and the updated
+controller is installed, track it with GitHub Actions still active:
+
+```sh
+devloop-ci track ElbertePlinio/nimbo check.yml
+```
+
+To stop tracking, run `devloop-ci rollback --repo ElbertePlinio/nimbo --apply`.
+The first run prepares the Nimbo image on the worker and uses a normal Linux job
+slot. Installing the controller changes the shared recipe fingerprint, so
+previous results may need to be refreshed.
+
 ## Shared package updates
 
 `devloop-packages` keeps one update PR open per app when `ui_tokens`, `cli_ui`
