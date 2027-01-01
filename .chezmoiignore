@@ -9,6 +9,9 @@ scripts
 # The age identity decrypts every encrypted file here. Never manage it.
 .config/chezmoi
 
+# Per-run skill history belongs to the machine that recorded it.
+.agents/skills/*/references/attempts.ndjson
+
 # Live OAuth state stays machine-owned.
 .pi/agent/auth.json
 .pi/agent/mcp-oauth

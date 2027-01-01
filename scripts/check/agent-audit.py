@@ -34,7 +34,7 @@ def count_hooks(path):
 
 def skills():
     root = ROOT / "dot_agents/skills"
-    docs = list(root.glob("*/SKILL.md"))
+    docs = [*root.glob("*/SKILL.md"), *root.glob("*/private_SKILL.md")]
     descriptions = []
     manual = 0
     for doc in docs:

@@ -72,7 +72,13 @@ check_manifest_and_sources() {
   for skill in "${skills[@]}"; do
     local age="$ROOT/dot_agents/skills/${skill}/encrypted_SKILL.md.age"
     local plain="$ROOT/dot_agents/skills/${skill}/SKILL.md"
+    local private="$ROOT/dot_agents/skills/${skill}/private_SKILL.md"
     local head name
+    if [[ -f "$private" && -f "$plain" ]]; then
+      err "duplicate canonical skill sources: $skill"
+      continue
+    fi
+    if [[ -f "$private" ]]; then plain="$private"; fi
     if [[ -f "$age" && -f "$plain" ]]; then
       err "duplicate canonical skill sources: $skill"
       continue
@@ -114,7 +120,7 @@ check_manifest_and_sources() {
       [[ -e "$link_src" ]] || continue
       skill="${link_src##*/symlink_}"
       expected="${rel_prefix}/${skill}"
-      if [[ ! -f "$ROOT/dot_agents/skills/$skill/SKILL.md" ]]; then
+      if [[ ! -f "$ROOT/dot_agents/skills/$skill/SKILL.md" && ! -f "$ROOT/dot_agents/skills/$skill/private_SKILL.md" ]]; then
         err "skill link has no canonical skill: ${link_src#"$ROOT/"}"
         continue
       fi

@@ -16,7 +16,7 @@ harness_scoped_skills = {
 canonical_root = root / manifest["canonical_source"]
 policy = (root / ".chezmoitemplates/agents-shared.md").read_text()
 canonical_names = set()
-for skill_file in canonical_root.glob("*/SKILL.md"):
+for skill_file in (*canonical_root.glob("*/SKILL.md"), *canonical_root.glob("*/private_SKILL.md")):
     match = re.search(r"(?m)^name:\s*([^\s]+)\s*$", skill_file.read_text())
     if not match:
         raise SystemExit(f"canonical skill has no frontmatter name: {skill_file.relative_to(root)}")

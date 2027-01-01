@@ -57,14 +57,13 @@ def ensure_expected_link(
 
 
 def sync_skill_links(root: Path, manifest: dict, check_only: bool) -> int:
-    canonical_root = root / manifest["canonical_source"]
     harnesses = manifest["harnesses"]
     symlink_harnesses = [
         (name, meta)
         for name, meta in sorted(harnesses.items())
         if meta["discovery"] == "symlink"
     ]
-    skills = sorted(p.parent.name for p in canonical_root.glob("*/SKILL.md"))
+    skills = sorted(manifest["skills"])
 
     changed = 0
     all_names = set(harnesses.keys())

@@ -366,7 +366,7 @@ bash_claude_wrapper="$(awk '
   /^claude\(\) \{/ { in_function=1 }
   in_function { print }
   in_function && /^}/ { exit }
-' dot_bashrc)"
+' private_dot_bashrc)"
 if grep -Fq 'command claude --dangerously-skip-permissions "$@"' <<<"$zsh_claude_wrapper" \
   && grep -Fq 'command codex --yolo "$@"' <<<"$zsh_codex_wrapper" \
   && grep -Fq 'command claude --dangerously-skip-permissions "$@"' <<<"$bash_claude_wrapper"; then
@@ -377,7 +377,7 @@ fi
 unset zsh_claude_wrapper zsh_codex_wrapper bash_claude_wrapper
 
 launch_preflight_ok=1
-for shell_source in .chezmoitemplates/zshrc-common dot_bashrc; do
+for shell_source in .chezmoitemplates/zshrc-common private_dot_bashrc; do
   grep -Fq '"$HOME/.local/bin/agent-harness-preflight" "$harness"' "$shell_source" \
     || launch_preflight_ok=0
   for harness in claude codex grok pi omp; do
