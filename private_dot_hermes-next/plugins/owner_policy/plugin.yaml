@@ -1,0 +1,3 @@
+name: owner_policy
+version: "1.0.0"
+description: Load the owner's shared instructions and require a separate approval for each external send.

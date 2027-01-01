@@ -67,17 +67,14 @@ def choose(active):
                    check=True, timeout=10)
     for _ in range(50):
         if FLAG.exists() == active:
+            publish("on" if active else "off")
             return
         time.sleep(.1)
     sys.exit("O modo de jogo não mudou. Verifique modo-jogo.service.")
 
 
 def init():
-    try:
-        with STATE.open("x") as f:
-            f.write("on\n" if FLAG.exists() else "off\n")
-    except FileExistsError:
-        pass
+    publish("on" if FLAG.exists() else "off")
 
 
 if __name__ == "__main__":

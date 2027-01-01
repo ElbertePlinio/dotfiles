@@ -48,6 +48,7 @@ for required in ("Never expose, commit, or send secrets", "for GitHub in English
 for path, source in guides.items():
     assert outputs[path] == source.read_bytes(), path + " is not its source"
 listing = outputs[index].decode()
+assert "owner_policy:<name>" in listing and "pickdeck:<name>" not in listing
 for path in [coding, *guides]:
     assert f"`{Path(path).name.removesuffix('.tmpl')}`" in listing, path
 for link in (ROOT / "dot_hermes/skills").glob("symlink_*"):

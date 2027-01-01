@@ -16,7 +16,7 @@ Files in this folder. In Hermes, call `skill_view` with this skill and the file 
 
 ## Skills
 
-Each one lives in `~/.agents/skills/<name>`. Clients with skill support list them natively. In Hermes, load `pickdeck:<name>` with `skill_view`, and pass `file_path` for its references.
+Each one lives in `~/.agents/skills/<name>`. Clients with skill support list them natively. In Hermes, load `owner_policy:<name>` with `skill_view`, and pass `file_path` for its references.
 {{ range $file := glob (joinPath .chezmoi.sourceDir "dot_agents/skills/*/SKILL.md") }}
 {{-   $name := base (dir $file) }}
 {{-   if stat (joinPath $.chezmoi.sourceDir "dot_hermes/skills" (printf "symlink_%s" $name)) }}

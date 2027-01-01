@@ -39,6 +39,8 @@ if ! python3 -c 'import tomllib' 2>/dev/null; then
 fi
 
 python3 "$ROOT/scripts/check-hermes-policy.py"
+python3 -IB "$ROOT/scripts/test-hermes-owner-policy.py"
+python3 -IB "$ROOT/scripts/test-panteao-jogo.py"
 
 CHECK_MODULE_DIR="$ROOT/scripts/check"
 for module in \
