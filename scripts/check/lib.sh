@@ -65,6 +65,7 @@ RUNTIME_SOURCE_PATHS=(
 )
 
 RUNTIME_IGNORE_PATHS=(
+  '.agents/skills/*/references/attempts.ndjson'
   .pi/agent/auth.json
   .pi/agent/mcp-oauth
   .context7/credentials.json

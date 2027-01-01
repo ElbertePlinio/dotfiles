@@ -7,7 +7,7 @@ metadata:
 
 The user said "full send" because they are not watching this thread. They read your messages long after you stop. You own the work from its current state to a merged PR. Without a clear full-send request, do not assume this autonomy.
 
-Grant. A full-send request lets you merge the PR when the merge gate passes, and force-push this task's own branch with `--force-with-lease` after a rebase. It also lets you use any test method that proof needs without asking first, such as browser automation, simulators, running the app, or screenshots. That replaces ask-first test rules in project files for this task. Rules about how to test still apply, and a harness approval prompt still applies.
+Grant. Only the user’s explicit confirmation for this PR in this conversation authorizes a merge, auto-merge or entry into a merge queue. Full-send lets you force-push this task's own branch with `--force-with-lease` after a rebase. It also lets you use any test method that proof needs without asking first, such as browser automation, simulators, running the app, or screenshots. That replaces ask-first test rules in project files for this task. Rules about how to test still apply, and a harness approval prompt still applies.
 
 Use [the delivery contract](../kickoff/references/delivery.md) at intake, on every wake and before handback. Follow [Brontes recovery](../kickoff/references/brontes.md) for a suspected lab failure.
 
@@ -20,7 +20,7 @@ Steps.
 3. Use [review-loop](../review-loop/SKILL.md) to select the independent review or council. Run repository checks and PickCheck before publication. Never resume a worker idle for more than 5 minutes; start a fresh worker with the diff and findings instead.
 4. File the PR with the file-pr skill, on the checked head. Update against the target before final checks. Never rebase between validation and filing.
 5. Compact a long thread before watching, then babysit it with the babysit-pr skill. Fix real findings and CI failures. Prove each fix and recheck affected behavior within the tier's cumulative review round budget in [review-loop](../review-loop/SKILL.md) before you push.
-6. Merge when the merge gate passes.
+6. Merge only after the gate passes and the user has confirmed this PR in this conversation.
 7. Report the PR link, the merge commit, your proof, the review verdict, and each decision you made for the user. Use the native format. For changes under review, include [measured impact](../kickoff/references/impact.md) or state what remains unmeasured.
 
 Stay active from step 1 to step 7. If you end your turn while checks or bots are pending, nothing wakes you, unless a watcher from babysit-pr runs. If you stop before the merge, unwatch first.
