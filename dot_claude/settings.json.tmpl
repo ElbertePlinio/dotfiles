@@ -2,6 +2,7 @@
 {{- $tools := includeTemplate "agent-tools.json" . | fromJson -}}
 {
   "theme": "dark",
+  "autoMemoryEnabled": false,
   "cleanupPeriodDays": 36500,
   "attribution": {
     "commit": "",
@@ -93,16 +94,7 @@
             "timeout": 5
           }
         ]
-      }{{ if $tools.aiMemory }},
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "{{ $tools.aiMemory }} --data-dir {{ .chezmoi.homeDir }}/.local/share/ai-memory hook --event pre-tool-use --agent claude-code --server-url http://127.0.0.1:49374",
-            "timeout": 10
-          }
-        ]
-      }{{ end }}
+      }
     ],
     "UserPromptSubmit": [
       {
@@ -112,16 +104,7 @@
             "command": "codegraph prompt-hook"
           }
         ]
-      }{{ if $tools.aiMemory }},
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "{{ $tools.aiMemory }} --data-dir {{ .chezmoi.homeDir }}/.local/share/ai-memory hook --event user-prompt-submit --agent claude-code --server-url http://127.0.0.1:49374",
-            "timeout": 10
-          }
-        ]
-      }{{ end }}
+      }
     ],
     "SessionStart": [
 {{ if $tools.herdr }}      {
@@ -130,59 +113,6 @@
           {
             "type": "command",
             "command": "bash '{{ .chezmoi.homeDir }}/.claude/hooks/herdr-agent-state.sh' session",
-            "timeout": 10
-          }
-        ]
-      }{{ end }}{{ if and $tools.herdr $tools.aiMemory }},{{ end }}
-{{ if $tools.aiMemory }}      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "{{ $tools.aiMemory }} --data-dir {{ .chezmoi.homeDir }}/.local/share/ai-memory hook --event session-start --agent claude-code --server-url http://127.0.0.1:49374",
-            "timeout": 10
-          }
-        ]
-      }{{ end }}
-    ],
-    "PostToolUse": [
-{{ if $tools.aiMemory }}      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "{{ $tools.aiMemory }} --data-dir {{ .chezmoi.homeDir }}/.local/share/ai-memory hook --event post-tool-use --agent claude-code --server-url http://127.0.0.1:49374",
-            "timeout": 10
-          }
-        ]
-      }{{ end }}
-    ],
-    "Stop": [
-{{ if $tools.aiMemory }}      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "{{ $tools.aiMemory }} --data-dir {{ .chezmoi.homeDir }}/.local/share/ai-memory hook --event stop --agent claude-code --server-url http://127.0.0.1:49374",
-            "timeout": 10
-          }
-        ]
-      }{{ end }}
-    ],
-    "PreCompact": [
-{{ if $tools.aiMemory }}      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "{{ $tools.aiMemory }} --data-dir {{ .chezmoi.homeDir }}/.local/share/ai-memory hook --event pre-compact --agent claude-code --server-url http://127.0.0.1:49374",
-            "timeout": 10
-          }
-        ]
-      }{{ end }}
-    ],
-    "SessionEnd": [
-{{ if $tools.aiMemory }}      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "{{ $tools.aiMemory }} --data-dir {{ .chezmoi.homeDir }}/.local/share/ai-memory hook --event session-end --agent claude-code --server-url http://127.0.0.1:49374",
             "timeout": 10
           }
         ]

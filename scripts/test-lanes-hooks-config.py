@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Retiring Lanes must keep memory and terminal state hooks independent."""
+"""Memory stays explicit while terminal state and coding safeguards stay available."""
+from itertools import product
 import json
 from pathlib import Path
 import subprocess
@@ -20,27 +21,27 @@ def render(source, memory="", herdr=""):
 
 
 class LaneHookConfigurationTests(unittest.TestCase):
-    def test_codex_only_registers_available_integrations(self):
-        for memory in ("", "/bin/ai-memory"):
-            for herdr in ("", "/bin/herdr"):
-                with self.subTest(memory=memory, herdr=herdr):
-                    self.check_hooks(memory, herdr)
-
-    def check_hooks(self, memory, herdr):
-        events = {
-            "PreToolUse": "pre-tool-use", "PostToolUse": "post-tool-use",
-            "SessionStart": "session-start", "Stop": "stop",
-            "UserPromptSubmit": "user-prompt-submit",
-            "PreCompact": "pre-compact", "SessionEnd": "session-end",
-        }
-        hooks = render("dot_codex/hooks.json.tmpl", memory, herdr)["hooks"]
+    def assert_session_hooks(self, hooks, herdr):
         self.assertNotIn("pickforge-lanes", json.dumps(hooks))
-        for event, name in events.items():
-            commands = [hook["command"] for group in hooks[event] for hook in group["hooks"]]
-            self.assertEqual(sum(f"--event {name} --agent codex" in cmd for cmd in commands),
-                             int(bool(memory)))
-            self.assertEqual(sum("herdr-agent-state.sh" in cmd for cmd in commands),
-                             int(bool(herdr) and event == "SessionStart"))
+        self.assertNotIn("ai-memory", json.dumps(hooks))
+        commands = [hook["command"] for group in hooks.get("SessionStart", [])
+                    for hook in group["hooks"]]
+        self.assertEqual(sum("herdr-agent-state.sh" in cmd for cmd in commands), int(bool(herdr)))
+
+    def test_coding_hooks_are_independent_of_memory_installation(self):
+        for memory, herdr in product(("", "/bin/ai-memory"), ("", "/bin/herdr")):
+            with self.subTest(memory=memory, herdr=herdr):
+                codex = render("dot_codex/hooks.json.tmpl", memory, herdr)
+                claude = render("dot_claude/settings.json.tmpl", memory, herdr)
+                self.assert_session_hooks(codex["hooks"], herdr)
+                self.assert_session_hooks(claude["hooks"], herdr)
+                self.assertIs(claude["autoMemoryEnabled"], False)
+                self.assertIn("ai-memory", claude["mcpServers"])
+                self.assertIn("agentmemory-vault", claude["mcpServers"])
+                self.assertIn("codegraph prompt-hook", json.dumps(claude["hooks"]["UserPromptSubmit"]))
+                pre_tool = json.dumps(claude["hooks"]["PreToolUse"])
+                self.assertIn("ai-attribution-gate.sh", pre_tool)
+                self.assertIn("foreground-wait-guard.sh", pre_tool)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,1 @@
+For project calls to ai-memory, verify `workspace` and `project` from the checkout. Pass that pair in `scopes` alone for `memory_query` to exclude personal results. Pass both fields directly for other project calls. Never assume the last active project is correct.
