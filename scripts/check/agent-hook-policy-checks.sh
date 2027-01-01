@@ -110,14 +110,14 @@ check_agent_hook_policy() {
   if chezmoi "${SRC[@]}" execute-template "${AGENT_TOOLS_ON[@]}" --file "$ROOT/dot_claude/settings.json.tmpl" >"$claude"; then
     check_hook_document_policy 'Claude settings' "$claude" \
       'ai-attribution-gate.sh' 'foreground-wait-guard.sh' 'codegraph prompt-hook' \
-      '--event stop --agent claude-code' 'herdr-agent-state.sh'
+      'herdr-agent-state.sh'
   else
     err 'Claude settings render failed'
   fi
   check_foreground_wait_guard
   if chezmoi "${SRC[@]}" execute-template "${AGENT_TOOLS_ON[@]}" --file "$ROOT/dot_codex/hooks.json.tmpl" >"$codex"; then
     check_hook_document_policy 'Codex hooks' "$codex" \
-      '--event pre-tool-use --agent codex' '--event stop --agent codex' 'herdr-agent-state.sh'
+      'herdr-agent-state.sh'
   else
     err 'Codex hooks render failed'
   fi
@@ -320,8 +320,30 @@ check_managed_workflow_mode() {
   fi
 }
 
+check_live_coding_memory() {
+  local live
+  for live in "$HOME/.claude/settings.json" "$HOME/.codex/hooks.json"; do
+    [[ -f "$live" ]] && ! mcp_ignored "$live" || continue
+    # Exclude explicit server commands outside the hooks object.
+    if ! jq -e '[.hooks | .. | objects | .command? | strings] | all(contains("ai-memory") | not)' "$live" >/dev/null; then
+      err "live coding hooks still invoke automatic memory: $live"
+    fi
+    if [[ "$live" == "$HOME/.claude/settings.json" ]] && ! jq -e '.autoMemoryEnabled == false' "$live" >/dev/null; then
+      err 'Claude auto memory is not disabled'
+    fi
+  done
+  # The user owns config.toml. Inspect the effective default without printing it.
+  if active_harness codex && command -v codex >/dev/null && [[ -f "$HOME/.codex/config.toml" ]]; then
+    if ! (cd "$HOME" && codex features list 2>/dev/null) \
+        | awk '$1 == "memories" { off = ($NF == "false") } END { exit !off }'; then
+      err 'Could not verify that Codex memories are disabled'
+    fi
+  fi
+}
+
 check_live_agent_hook_policy() {
   local live commands
+  check_live_coding_memory
 
   for live in "$HOME/.claude/settings.json" "$HOME/.codex/hooks.json" "$HOME/.cursor/hooks.json"; do
     [[ -f "$live" ]] || continue

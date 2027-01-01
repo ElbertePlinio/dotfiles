@@ -45,6 +45,34 @@ For rollback, revert the source change and reapply only verified managed targets
 Remove only registrations added in this run using the client's user scope. Compare with the private backup first.
 Restore a whole file only when you can prove it has no newer local changes.
 
+## Memory in coding sessions
+
+New Claude Code and Codex sessions start with their instructions and current request.
+Their managed hooks no longer send lifecycle events to ai-memory or load a previous session.
+This also stops automatic cross-client handoffs and post-compaction recaps from those hooks.
+Keep explicit project queries available. Specify the workspace and project instead of assuming
+the last active project belongs to this session. Resume by task or session ID and confirm a
+past decision against the current request, code or test. Existing history stays on disk.
+
+The Claude settings template sets `autoMemoryEnabled` to `false`. For a locally owned
+settings file, set that key in the active user profile. Keep any managed settings intact.
+Codex owns its own `~/.codex/config.toml`. Merge these keys into the existing tables of each
+intended profile without replacing other settings or copying the file into this repository.
+
+```toml
+[features]
+memories = false
+
+[memories]
+use_memories = false
+generate_memories = false
+```
+
+Check `codex features list` and the effective user settings in a new session.
+Profile, project or organization overrides can change the effective result.
+To undo the change, restore just the previous values, including absent keys, and the prior
+hook templates. Review the scoped diff and apply guard before restoring any managed target.
+
 ## Shared behavior
 
 Codex supports [hooks](https://developers.openai.com/codex/hooks/) and [plugins](https://developers.openai.com/plugins/build/plugins).
@@ -53,7 +81,7 @@ chapters 07, 09 and 10. Verify the installed format with `grok mcp add --help` a
 Inspect locally. Raw output can contain private data.
 
 Use shared model and effort guidance. Query the live catalog instead of copying a model table.
-Keep automatic delegation and complexity hooks retired. Preserve capture and workflow checks where supported.
+Keep automatic delegation and complexity hooks retired. Keep workflow checks and the other clients’ capture settings intact.
 Use the same Context7 lookup procedure across adapters. Keep native reviewer definitions where the client supports them.
 Portable skills supply the common roles and commands. Do not mirror every native subagent or add parallel slash commands.
 
