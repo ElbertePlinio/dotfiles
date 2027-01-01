@@ -1302,6 +1302,26 @@ with f.ThreadPoolExecutor(1) as pool:
                 ci["run_container"](self.source, blob, self.sha, "img", "true", repo="pickforge/x")
             self.assertIn("PUB_CACHE=/cache/pub", run.call_args.args[0][-1])
 
+    def test_execute_separates_queue_wait_from_worker_exec_time(self):
+        # Simulate 45s waiting for Boat/slot, followed by 12s actual worker execution.
+        ticks = iter([100.0, 145.0, 157.0])
+        receipt = {}
+        with patch.dict(module, ensure_boat=Mock(), require_boat=Mock(), run_worker=Mock(),
+                        boat_slot=lambda: ci["contextlib"].nullcontext(),
+                        cross_process_worker_lock=lambda *a, **kw: ci["contextlib"].nullcontext()), \
+                patch.object(ci["time"], "monotonic", side_effect=ticks):
+            ci["execute"](self.source, ci["CLI_UI"], self.sha, receipt=receipt)
+        self.assertEqual((receipt["duration_s"], receipt["queue_s"], receipt["exec_s"], receipt["budget_s"]),
+                         (57.0, 45.0, 12.0, 120))
+        # Failure before run_worker starts records exec_s=0.0 and attributes wall time to queue_s.
+        ticks = iter([200.0, 230.0])
+        failed = {}
+        with patch.dict(module, ensure_boat=Mock(side_effect=ci["Unavailable"]("offline"))), \
+                patch.object(ci["time"], "monotonic", side_effect=ticks):
+            with self.assertRaises(ci["Unavailable"]):
+                ci["execute"](self.source, ci["CLI_UI"], self.sha, receipt=failed)
+        self.assertEqual((failed["duration_s"], failed["queue_s"], failed["exec_s"]), (30.0, 30.0, 0.0))
+
 
 if __name__ == "__main__":
     unittest.main()

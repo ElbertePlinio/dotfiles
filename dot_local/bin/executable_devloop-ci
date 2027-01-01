@@ -1305,10 +1305,14 @@ def cross_process_worker_lock(host, max_slots=1, timeout=60):
 
 def execute(source, blob, revision, receipt=None, repo=None, trusted=False, slot_timeout=60):
     started = time.monotonic()
+    exec_started = None
     host = "brontes-mac" if blob == PICKDECK_APP else None
     try:
-        if host and run_mac(source, revision, receipt):
-            return
+        if host:
+            exec_started = time.monotonic()
+            if run_mac(source, revision, receipt):
+                return
+            exec_started = None
         host = remote()[-1]
         with boat_step():
             ensure_boat()
@@ -1316,14 +1320,21 @@ def execute(source, blob, revision, receipt=None, repo=None, trusted=False, slot
             max_slots = 1 if slot in (single_slot, worker_state(host)["single"]) else 2
         with slot, cross_process_worker_lock(host, max_slots, slot_timeout), boat_step():
             require_boat()  # It can stop while this job waits for the slot.
+            exec_started = time.monotonic()
             run_worker(source, blob, revision, repo=repo, trusted=trusted, receipt=receipt)
     finally:
         # A failed job must be identifiable even if the next poll uses another worker.
         if receipt is not None and host:
+            finished = time.monotonic()
+            total_s = round(max(0.0, finished - started), 2)
+            exec_s = round(max(0.0, finished - exec_started), 2) if exec_started is not None else 0.0
+            queue_s = round(max(0.0, (exec_started - started) if exec_started is not None else total_s), 2)
             mac = host == "brontes-mac"
             receipt.update(platform="macos" if mac else "linux", worker=host,
                            mac_fallback=blob == PICKDECK_APP and not mac,
-                           duration_s=round(time.monotonic() - started, 2),
+                           duration_s=total_s,
+                           exec_s=exec_s,
+                           queue_s=queue_s,
                            budget_s=job_budget(blob))
 
 
