@@ -8,6 +8,7 @@ import contextlib
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
@@ -131,7 +132,8 @@ bun run build"""
 
 def scaffold(target):
     return f"""export GITHUB_WORKSPACE="$PWD"
-RUNNER_TEMP="$(mktemp -d)"
+RUNNER_TEMP="/tmp/devloop-work/starter"
+rm -rf "$RUNNER_TEMP" && mkdir -p "$RUNNER_TEMP"
 node scripts/scaffold-starter.mjs --target {target} --name "Pickforge Probe" --slug pickforge-probe --symbol "Ψ" --portrait Probe --out "$RUNNER_TEMP/app"
 cd "$RUNNER_TEMP/app"
 """
@@ -259,6 +261,32 @@ bun mcp/server.ts </dev/null""", "main", True),
     "83849cf54b9d115b0bf9eee3bcd4a42c1287e590": (WEB, WEB_STEPS, "main", False),
     "496ac814ebdd19e8c66f93b943036c9448458e96": (WEB, WEB_STEPS, "main", False),
 }
+
+# Human-owned hard wall-time limits per reviewed workflow (seconds).
+# Only a human-reviewed edit here can raise a budget so agents cannot silently bloat CI.
+DEFAULT_JOB_BUDGET_S = 180
+JOB_BUDGETS = {
+    CLI_UI: 120,
+    UI_TOKENS: 180,
+    LINT: 180,
+    COVERAGE: 300,
+    FLUTTER: 480,
+    GALLERY: 1080,
+    STARTERS: 1080,
+    PICKDECK_APP: 1080,
+    PICKDECK_CHECK: 1080,
+    "3ccdb84c0a3c1c054a65bd6acc8712ec2b12f228": 120,
+    "964d449959b4c84ae991813c6d0db08c97da3f20": 120,
+    "99d4cccdf9ec270a2f9460f903781f81a22c5528": 120,
+    "701dda6f0fc614eb38789972282a6a9b7020e9f3": 120,
+    "b924dfd1a9295135acdca503306b65b6ecba1822": 120,
+    "83849cf54b9d115b0bf9eee3bcd4a42c1287e590": 180,
+    "496ac814ebdd19e8c66f93b943036c9448458e96": 180,
+}
+
+
+def job_budget(blob):
+    return JOB_BUDGETS.get(blob, DEFAULT_JOB_BUDGET_S)
 
 # The reviewed pull_request paths filter of each workflow above that has one. Only * and ** have a meaning.
 PULL_PATHS = {
@@ -856,9 +884,13 @@ RUN node --version && bun --version
     return result
 
 
-def worker_passed(code, what="worker", step=""):
+def worker_passed(code, what="worker", step="", budget=None):
     if code:
-        error = ValueError(f"{what} failed ({code})" + (f" at: {step}" if step else ""))
+        if code == 124 and budget is not None:
+            msg = f"{what} time budget exceeded ({budget}s)"
+        else:
+            msg = f"{what} failed ({code})"
+        error = ValueError(msg + (f" at: {step}" if step else ""))
         error.code = code
         raise error
 
@@ -1024,7 +1056,7 @@ def flutter_receipt(stream, code, diagnostics=None):
     return dict(version=1, complete=True, cases=cases)
 
 
-def run_logged(prefix, cmd, source, timeout, name, what="worker", blob=None, receipt=None):
+def run_logged(prefix, cmd, source, timeout, name, what="worker", blob=None, receipt=None, budget=None):
     """Run a job. Of a failed one, keep the end of the output on this PC and name the step in the error."""
     machine = blob in (FLUTTER, PICKDECK_APP)
     # Drain both pipes to EOF so large output cannot SIGPIPE the test or mask its status.
@@ -1065,8 +1097,8 @@ def run_logged(prefix, cmd, source, timeout, name, what="worker", blob=None, rec
             if is_infra_oom_or_disk(code, tail):
                 raise Lost(f"{what} infrastructure fault (exit {code}, OOM or disk full), retry on clean worker")
             # The job writes this text. Show it only when it is a command of the reviewed recipe.
-            worker_passed(code, what, step if step in cmd[-1] else "")
-    worker_passed(code, what)
+            worker_passed(code, what, step if step in cmd[-1] else "", budget=budget)
+    worker_passed(code, what, budget=budget)
 
 
 log_lock = threading.Lock()
@@ -1089,14 +1121,14 @@ def save_log(raw, name):
     return step.removeprefix("devloop step: ")[:120]
 
 
-def collect_coverage(argv, source, revision):
+def collect_coverage(argv, source, revision, timeout=1320, budget=None):
     # Never unpack worker files here. Limit the local SSH writer even if the worker misbehaves.
     import tarfile
     require(re.fullmatch("[a-f0-9]{40}", revision), "invalid coverage revision")
     with tempfile.TemporaryDirectory(dir=STATE) as work, (Path(work) / "report").open("w+b") as output:
         os.fchmod(output.fileno(), 0o600)
         result = sp.run(["prlimit", "--fsize=33554432", "--", *argv], stdin=source,
-                        stdout=output, stderr=sp.DEVNULL, timeout=1320)
+                        stdout=output, stderr=sp.DEVNULL, timeout=timeout)
         size = output.tell()
         output.seek(0)
         valid = 20 < size < 33554432 and output.read(2) == bytes.fromhex("1f8b")
@@ -1115,7 +1147,7 @@ def collect_coverage(argv, source, revision):
                 non_empty_lcov = False
         if valid and non_empty_lcov and 0 <= result.returncode < 124:
             os.replace(output.name, STATE / f"coverage-{revision}.tar.gz")
-        worker_passed(result.returncode)
+        worker_passed(result.returncode, budget=budget)
         require(valid, "missing or oversized coverage archive")
         require(non_empty_lcov, "zero-work guard: coverage archive has 0 instrumented lines")
 
@@ -1185,19 +1217,35 @@ def boat_step():
         raise Lost("Boat stopped during the job, will try once more") from None
 
 
-def ensure_worker_cache(repo=None, trusted=False):
+def ensure_worker_cache(repo=None, trusted=False, leg=None):
     """Create per-repo trust-isolated build cache dirs on the worker with active-bucket-safe LRU cap."""
     if os.environ.get("DEVLOOP_CI_NO_CACHE") == "1" or not repo:
         return [], None
     trust = "trusted" if trusted else "candidate"
+    slot = leg if (leg and re.fullmatch(r"[a-z0-9_-]{1,32}", leg)) else "default"
     bucket = hashlib.sha256(f"{repo}:{trust}".encode()).hexdigest()[:16]
     bucket_dir = f"{CACHE_DIR}/{bucket}"
+    target_dir = f"{bucket_dir}/target/{slot}"
+    seed = ""
+    if not trusted:
+        trusted_bucket = hashlib.sha256(f"{repo}:trusted".encode()).hexdigest()[:16]
+        trusted_dir = f"{CACHE_DIR}/{trusted_bucket}"
+        trusted_target = f"{trusted_dir}/target/{slot}"
+        # One-way copy (never hardlinks) from warm trusted main build into an empty candidate target dir.
+        seed = (
+            f"if [ -d \"{trusted_target}\" ] && [ -z \"$(ls -A \"{target_dir}\" 2>/dev/null)\" ] "
+            f"&& [ -n \"$(ls -A \"{trusted_target}\" 2>/dev/null)\" ] "
+            f"&& [ \"${{used:-0}}\" -lt {CACHE_MAX_MIB} ]; then "
+            f"  flock -sn \"{trusted_dir}/.inuse\" cp -a --reflink=auto \"{trusted_target}/.\" \"{target_dir}/\" 2>/dev/null || true; "
+            f"fi; "
+        )
     # Active-bucket-safe LRU pruning: only evict buckets whose .inuse lock can be acquired exclusively!
     prep = (
         f"mkdir -p {CACHE_DIR} && "
         f"(flock -x 9; "
-        f"mkdir -p {bucket_dir}/cargo {bucket_dir}/bun {bucket_dir}/pub {bucket_dir}/go {bucket_dir}/uv && "
-        f"chmod 0700 {bucket_dir} {bucket_dir}/cargo {bucket_dir}/bun {bucket_dir}/pub {bucket_dir}/go {bucket_dir}/uv && "
+        f"mkdir -p {bucket_dir}/cargo {target_dir} {bucket_dir}/bun {bucket_dir}/pub {bucket_dir}/go {bucket_dir}/uv && "
+        f"chmod 0700 {bucket_dir} {bucket_dir}/cargo {bucket_dir}/target {target_dir} "
+        f"{bucket_dir}/bun {bucket_dir}/pub {bucket_dir}/go {bucket_dir}/uv && "
         f"touch {bucket_dir} && "
         f"used=$(du -sm {CACHE_DIR} 2>/dev/null | awk '{{print $1}}'); "
         f"if [ \"${{used:-0}}\" -gt {CACHE_MAX_MIB} ]; then "
@@ -1210,16 +1258,20 @@ def ensure_worker_cache(repo=None, trusted=False):
         f"  done; "
         f"  if [ \"${{used:-0}}\" -gt {CACHE_MAX_MIB} ]; then "
         f"    flock -nx \"{bucket_dir}/.inuse\" sh -c 'rm -rf \"$1\"/*/*' _ \"{bucket_dir}\" 2>/dev/null || true; "
+        f"    mkdir -p {target_dir} && chmod 0700 {target_dir}; "
+        f"    used=$(du -sm {CACHE_DIR} 2>/dev/null | awk '{{print $1}}'); "
         f"  fi; "
-        f"fi) 9>{CACHE_DIR}/.lock"
+        f"fi; "
+        f"{seed}) 9>{CACHE_DIR}/.lock"
     )
     try:
-        call(*remote(), prep, timeout=20)
+        call(*remote(), prep, timeout=30)
     except (ValueError, OSError, TypeError, sp.SubprocessError):
         return [], None
     return [
         "-v", f"{bucket_dir}:/cache:rw",
         "-e", "CARGO_HOME=/cache/cargo",
+        "-e", f"CARGO_TARGET_DIR=/cache/target/{slot}",
         "-e", "CARGO_INCREMENTAL=0",
         "-e", "BUN_INSTALL_CACHE_DIR=/cache/bun",
         "-e", "GOCACHE=/cache/go",
@@ -1271,48 +1323,60 @@ def execute(source, blob, revision, receipt=None, repo=None, trusted=False, slot
             mac = host == "brontes-mac"
             receipt.update(platform="macos" if mac else "linux", worker=host,
                            mac_fallback=blob == PICKDECK_APP and not mac,
-                           duration_s=round(time.monotonic() - started, 2))
+                           duration_s=round(time.monotonic() - started, 2),
+                           budget_s=job_budget(blob))
 
 
 def run_worker(source, blob, revision, repo=None, trusted=False, receipt=None):
+    budget = job_budget(blob)
     if blob in PLATFORM:
+        deadline = time.monotonic() + budget
         images = {}
         for name, profile, steps in PLATFORM[blob]:
             if profile not in images:
                 images[profile] = platform_image(profile)
+            remaining = min(budget, math.ceil(deadline - time.monotonic()))
+            if remaining < 1:
+                worker_passed(124, "worker", name, budget=budget)
             print("Checking", name, flush=True)
-            run_container(source, blob, revision, images[profile], steps, repo=repo, trusted=trusted, receipt=receipt)
+            run_container(source, blob, revision, images[profile], steps, repo=repo, trusted=trusted,
+                          receipt=receipt, leg=name, timeout=remaining, budget=budget)
         return
     image = job_image(blob)
     require(image is not None, "run devloop-ci prepare")
-    run_container(source, blob, revision, image, JOBS[blob][1], repo=repo, trusted=trusted)
+    run_container(source, blob, revision, image, JOBS[blob][1], repo=repo, trusted=trusted,
+                  timeout=budget, budget=budget)
 
 
-def run_container(source, blob, revision, image, steps, repo=None, trusted=False, receipt=None):
+def run_container(source, blob, revision, image, steps, repo=None, trusted=False, receipt=None,
+                  leg=None, timeout=None, budget=None):
+    limit = job_budget(blob) if timeout is None else max(1, int(timeout))
+    reported_budget = job_budget(blob) if budget is None else budget
     if blob == COVERAGE:
         steps = """trap 'if test -s coverage/lcov.info; then tar -czf - coverage || exit 125; fi' EXIT
 (
 """ + steps + "\n) >/dev/null"
     script = """set -eo pipefail
-cd "$(mktemp -d)"
-mkdir src && cd src
+rm -rf /tmp/devloop-work && mkdir -p /tmp/devloop-work/src && cd /tmp/devloop-work/src
 tar -xzf -
 """ + (steps if blob == COVERAGE else STEP_TRAP + steps)
-    cache_args, bucket_dir = ensure_worker_cache(repo=repo, trusted=trusted)
-    if cache_args and blob in (PICKDECK_APP, PICKDECK_CHECK):
+    cache_args, bucket_dir = ensure_worker_cache(repo=repo, trusted=trusted, leg=leg)
+    if cache_args and blob in (FLUTTER, STARTERS, PICKDECK_APP, PICKDECK_CHECK):
         cache_args = [*cache_args, "-e", "PUB_CACHE=/cache/pub"]
     cmd = ["docker", "run", "--rm", "-i", "--init", "--network=devloop-ci", "--user", "1000:1000",
            "--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit=512",
            *limits(JOB_SIZE), *cache_args, "-e", "HOME=/tmp", "-e", "CI=true",
-           "--entrypoint", "/usr/bin/timeout", image, "1200", "bash", "-c", script]
+           "--entrypoint", "/usr/bin/timeout", image, str(limit), "bash", "-c", script]
     if bucket_dir:
         # Hold shared per-bucket lock for the container lifetime so concurrent LRU pruning skips active buckets.
         cmd = ["flock", "-s", f"{bucket_dir}/.inuse", *cmd]
     source.seek(0)
     if blob == COVERAGE:
-        return collect_coverage([*remote(), shlex.join(cmd)], source, revision)
+        return collect_coverage([*remote(), shlex.join(cmd)], source, revision,
+                                timeout=limit + 120, budget=reported_budget)
     # The worker receives the archive on stdin, never a GitHub token or .git directory.
-    run_logged(remote(), cmd, source, 1320, f"{blob[:12]}-{revision[:12]}", blob=blob, receipt=receipt)
+    run_logged(remote(), cmd, source, limit + 120, f"{blob[:12]}-{revision[:12]}",
+               blob=blob, receipt=receipt, budget=reported_budget)
 
 
 def checkout(directory, info, pull, local_repo_dir=None):
