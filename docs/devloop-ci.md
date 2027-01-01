@@ -22,8 +22,14 @@ and builds the scanner, Rust and Node coverage images.
 When `DEVLOOP_CI_HOST` is unset and multiple Boat workers are configured in
 `~/.config/t3-workers.json`, `poll` distributes jobs across available Boat VMs
 (preferring already-running/idle VMs first, keeping 1 container per 8 GB VM).
-Build caches persist under `/var/tmp/devloop-ci-cache` (LRU-capped at 15 GiB;
-set `DEVLOOP_CI_NO_CACHE=1` to disable). Exit 137 (OOM) and `ENOSPC` classify
+Build caches persist under `/var/tmp/devloop-ci-cache` (LRU-capped at 15 GiB,
+trust-isolated per repo into `trusted` and `candidate` buckets including per-leg
+`CARGO_TARGET_DIR` and `PUB_CACHE`; empty `candidate` target directories seed
+one-way via `cp -a --reflink=auto` from a warm `trusted` `main` build; set
+`DEVLOOP_CI_NO_CACHE=1` to disable). Each reviewed workflow has a human-owned
+hard wall-time budget in `JOB_BUDGETS` enforced via container `timeout` (exit
+`124` fails as `time budget exceeded` and records `budget_s` on the receipt).
+Exit 137 (OOM) and `ENOSPC` classify
 as retryable infrastructure faults (`Lost`), and test recipes fail closed on
 zero executed tests. Use `devloop-ci test-ref OWNER/REPO WORKFLOW --base SHA --head SHA --json`
 to verify candidate refs without a GitHub PR (used by `devloop-land`).

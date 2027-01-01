@@ -859,7 +859,7 @@ class Routing(unittest.TestCase):
                 stdout.write(b"archive")
                 return Mock(returncode=0)
             self.assertIn("--machine", argv[-1])
-            self.assertEqual(kwargs["timeout"], 1200 if argv[0] == "tailscale" else 1320)
+            self.assertEqual(kwargs["timeout"], 1200 if argv[0] == "tailscale" else ci["job_budget"](self.job["blob"]) + 120)
             code = next(codes)
             stdout.write(self.flutter_bytes(self.flutter_stream("failure" if code == 1 else "success")))
             return Mock(returncode=code)
@@ -1256,6 +1256,51 @@ with f.ThreadPoolExecutor(1) as pool:
         # Untested shadow SHA fails closed
         with self.assertRaisesRegex(ValueError, "untested shadow"):
             ci["gate"](self.job["repo"], "d" * 40, allow_shadow=True)
+
+    def test_every_job_has_explicit_budget_and_timeout_reports_budget_exceeded(self):
+        self.assertEqual(set(ci["JOB_BUDGETS"]), set(ci["JOBS"]))
+        self.assertTrue(all(isinstance(v, int) and 30 <= v <= 1080 for v in ci["JOB_BUDGETS"].values()))
+        # Timeout exit code 124 reports a clear budget-exceeded failure rather than generic worker failure.
+        with self.assertRaisesRegex(ValueError, r"worker time budget exceeded \(120s\) at: cargo test"):
+            ci["worker_passed"](124, "worker", "cargo test", budget=120)
+        # run_container passes per-job budget to timeout and budget+120 to SSH subprocess timeout.
+        with patch.dict(module, ensure_worker_cache=lambda **_: ([], None),
+                        limits=lambda _: ["--cpus=2", "--memory=2g"]), \
+                patch("subprocess.run", return_value=Mock(returncode=124)) as run:
+            with self.assertRaisesRegex(ValueError, r"worker time budget exceeded \(120s\)"):
+                ci["run_container"](self.source, ci["CLI_UI"], self.sha, "img", "cargo test")
+        self.assertEqual(run.call_args.kwargs["timeout"], 240)
+        self.assertIn("/usr/bin/timeout img 120 bash -c", run.call_args.args[0][-1])
+        self.assertIn("/tmp/devloop-work/src", run.call_args.args[0][-1])
+        # Multi-leg PLATFORM jobs fail fast with code 124 when total workflow budget is exhausted.
+        times = iter([1000.0, 1000.0, 2100.0])
+        step = Mock()
+        with patch.dict(module, platform_image=lambda p: p, run_container=step), \
+                patch.object(ci["time"], "monotonic", side_effect=times):
+            with self.assertRaisesRegex(ValueError, r"worker time budget exceeded \(1080s\) at: gtk"):
+                ci["run_worker"](self.source, ci["GALLERY"], self.sha)
+        step.assert_called_once()
+
+    def test_worker_cache_isolates_cargo_target_and_seeds_candidate_one_way(self):
+        calls = []
+        with patch.dict(module, call=lambda *a, **kw: calls.append(a[-1]) or ""):
+            t_args, t_dir = ci["ensure_worker_cache"](repo="pickforge/pickforge-platform", trusted=True, leg="gtk")
+            c_args, c_dir = ci["ensure_worker_cache"](repo="pickforge/pickforge-platform", trusted=False, leg="gtk")
+        self.assertNotEqual(t_dir, c_dir)
+        self.assertIn("CARGO_TARGET_DIR=/cache/target/gtk", t_args)
+        self.assertIn("CARGO_TARGET_DIR=/cache/target/gtk", c_args)
+        # Trusted build never copies from candidate; candidate one-way seeds from trusted via reflink copy (no hardlinks).
+        self.assertNotIn("cp -a --reflink=auto", calls[0])
+        self.assertIn("cp -a --reflink=auto", calls[1])
+        self.assertIn(f'flock -sn "{t_dir}/.inuse"', calls[1])
+        self.assertNotIn("cp -al", calls[1])
+        # PUB_CACHE is mounted for FLUTTER and STARTERS, not only PICKDECK.
+        for blob in (ci["FLUTTER"], ci["STARTERS"]):
+            with patch.dict(module, ensure_worker_cache=lambda **_: (["-v", "/c:/cache:rw"], "/c"),
+                            limits=lambda _: ["--cpus=2", "--memory=2g"]), \
+                    patch("subprocess.run", return_value=Mock(returncode=0)) as run:
+                ci["run_container"](self.source, blob, self.sha, "img", "true", repo="pickforge/x")
+            self.assertIn("PUB_CACHE=/cache/pub", run.call_args.args[0][-1])
 
 
 if __name__ == "__main__":
