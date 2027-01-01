@@ -323,7 +323,11 @@ check_managed_workflow_mode() {
 check_live_coding_memory() {
   local live
   for live in "$HOME/.claude/settings.json" "$HOME/.codex/hooks.json"; do
-    [[ -f "$live" ]] && ! mcp_ignored "$live" || continue
+    [[ -f "$live" ]] || continue
+    if mcp_ignored "$live"; then
+      echo "SKIP memory settings ignored locally, verify manually: $live"
+      continue
+    fi
     # Exclude explicit server commands outside the hooks object.
     if ! jq -e '[.hooks | .. | objects | .command? | strings] | all(contains("ai-memory") | not)' "$live" >/dev/null; then
       err "live coding hooks still invoke automatic memory: $live"

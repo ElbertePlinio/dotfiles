@@ -50,9 +50,15 @@ Restore a whole file only when you can prove it has no newer local changes.
 New Claude Code and Codex sessions start with their instructions and current request.
 Their managed hooks no longer send lifecycle events to ai-memory or load a previous session.
 This also stops automatic cross-client handoffs and post-compaction recaps from those hooks.
-Keep explicit project queries available. Specify the workspace and project instead of assuming
-the last active project belongs to this session. Resume by task or session ID and confirm a
-past decision against the current request, code or test. Existing history stays on disk.
+Let older sessions finish and check that their queued events have been delivered.
+An interrupted client can leave records in the local hook queue that search cannot see yet.
+Other clients can still capture events and import local history for an empty project.
+
+Keep explicit project queries available. For `memory_query`, supply a single verified
+workspace and project pair in `scopes`. Passing the pair directly can include personal
+profile matches. Use the direct pair for other project operations, including writes.
+Resume by task or session ID and confirm a past decision against the current request,
+code or test. Existing history stays on disk.
 
 The Claude settings template sets `autoMemoryEnabled` to `false`. For a locally owned
 settings file, set that key in the active user profile. Keep any managed settings intact.
