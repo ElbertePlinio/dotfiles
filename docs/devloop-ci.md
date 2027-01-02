@@ -28,7 +28,9 @@ trust-isolated per repo into `trusted` and `candidate` buckets including per-leg
 one-way via `cp -a --reflink=auto` from a warm `trusted` `main` build; set
 `DEVLOOP_CI_NO_CACHE=1` to disable). Each reviewed workflow has a human-owned
 hard wall-time budget in `JOB_BUDGETS` enforced via container `timeout` (exit
-`124` fails as `time budget exceeded` and records `budget_s` on the receipt).
+`124` fails as `time budget exceeded` and records `budget_s`, `exec_s`, and
+`queue_s` alongside total `duration_s` on the receipt so worker/slot queue wait
+does not inflate measured execution time).
 Exit 137 (OOM) and `ENOSPC` classify
 as retryable infrastructure faults (`Lost`), and test recipes fail closed on
 zero executed tests. Use `devloop-ci test-ref OWNER/REPO WORKFLOW --base SHA --head SHA --json`
